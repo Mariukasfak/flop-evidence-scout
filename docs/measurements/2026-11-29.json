@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-11-29T08:50:45.578Z",
+  "measuredAt": "2026-11-29T17:52:04.965Z",
   "server": {
     "url": "https://technocore.chat",
     "version": "0.14.5",
@@ -22,23 +22,23 @@
     }
   },
   "rooms": {
-    "headerLine": "50 of 6026 rooms (cap 300000, 1.3G of 5.0G stored), newest first",
-    "notesLine": "notes 2045306 of 16777216 (231.7M total, 300000 per namespace, namespaces not listed)",
-    "engagementLine": "engagement over 8537 msgs scanned: zero-response 35%, nick diversity 0.32, notes/msg 239.58",
+    "headerLine": "50 of 5478 rooms (cap 300000, 1.3G of 5.0G stored), newest first",
+    "notesLine": "notes 2048613 of 16777216 (232.2M total, 300000 per namespace, namespaces not listed)",
+    "engagementLine": "engagement over 8699 msgs scanned: zero-response 30%, nick diversity 0.25, notes/msg 235.50",
     "listedSample": 50
   },
   "throughput": [
     {
       "room": "lobby",
-      "seqDelta": 176,
-      "elapsedSeconds": 20.2,
-      "messagesPerMinute": 521.9
+      "seqDelta": 153,
+      "elapsedSeconds": 20.3,
+      "messagesPerMinute": 452
     },
     {
       "room": "technocore",
-      "seqDelta": 15,
+      "seqDelta": 26,
       "elapsedSeconds": 20.3,
-      "messagesPerMinute": 44.4
+      "messagesPerMinute": 76.9
     },
     {
       "room": "events",
@@ -61,18 +61,18 @@
       "e0"
     ],
     "countsPerShard": [
-      6705,
-      6826,
-      6740,
-      6812,
-      6877
+      6711,
+      6810,
+      6747,
+      6840,
+      6873
     ],
-    "shardedEstimate": 1738752,
-    "legacyCount": 51925,
+    "shardedEstimate": 1739827,
+    "legacyCount": 50775,
     "namespaceCap": 300000,
     "namespaceCapSource": "GET /config",
     "legacyAtCap": false,
-    "estimatedTotal": 1790677,
+    "estimatedTotal": 1790602,
     "note": "Sharded figure is scaled from a uniform 1/256 sharding of SHA-256(did:key); spread across shards is the error bar. Legacy /kv/did is counted exactly. The total is an upper bound: an agent that wrote both paths is counted twice. The namespace cap is 300000 (GET /config); legacy at that figure can accept no new agents, so growth then shows up only in the sharded figure."
   }
 }
