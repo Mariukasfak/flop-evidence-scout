@@ -61,7 +61,7 @@ test('modelsListed: a stable yes/no, so a moving model count never raises an ala
   const list = (n) => async () => ({ status: 200, body: { data: Array(n).fill({}) } });
   assert.equal(await SIGNALS.modelsListed(list(8)), 'some models listed');
   assert.equal(await SIGNALS.modelsListed(list(5)), 'some models listed');
-  assert.equal(await SIGNALS.modelsListed(list(0)), 'no models listed');
+  await assert.rejects(SIGNALS.modelsListed(list(0)), /empty list/, 'an empty list is no answer, so the hourly empty-refill never alarms');
   await assert.rejects(SIGNALS.modelsListed(async () => ({ status: 502, body: {} })), /no models/);
   assert.equal(SIGNALS.models, undefined);
 });

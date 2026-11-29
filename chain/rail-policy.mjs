@@ -23,6 +23,7 @@ export const DEFAULT_POLICY = Object.freeze({
   minClaimWindowMs: 10 * 60_000,     // the payee gets at least 10 minutes to claim
   minFreeAfterLockPlanck: 2n * FLOP, // fees for the lock and the later refund stay on hand
   maxRpcLagBlocks: 30,               // the RPC's finalized head may trail the indexer's by this much
+  maxExpiredPerPayee: 2,             // escrows a payee may let run out (no reveal, refunded) per week
 });
 
 /**
@@ -30,8 +31,17 @@ export const DEFAULT_POLICY = Object.freeze({
  * syncing with its finalized head 3,500 blocks (about 74 min) behind testnet.flopscan.io;
  * a lock anchored there would carry stale deadlines and would not verify for an hour.
  * Unknown counts as unhealthy: a lock waits, it is never guessed.
+ *
+ * When the indexer is down (2026-11-29: flopscan /api/stats answered "Era-T reader
+ * unavailable" for hours), the RPC can still vouch for itself: not syncing, and its
+ * finalized head within the same lag of its own best head. A node that is behind reports
+ * isSyncing true (it did on 11-27), so that case still blocks.
  */
-export function checkChainHealth({ rpcFinalized, indexerFinalized, syncing }, policy = DEFAULT_POLICY) {
+export function checkChainHealth({ rpcFinalized, indexerFinalized, syncing, rpcBest }, policy = DEFAULT_POLICY) {
+  if (Number.isInteger(rpcFinalized) && !Number.isInteger(indexerFinalized) && Number.isInteger(rpcBest) && syncing === false) {
+    const gap = rpcBest - rpcFinalized;
+    if (gap >= 0 && gap <= policy.maxRpcLagBlocks) return { ok: true, why: `indexer unavailable; rpc not syncing, finalized within ${gap} blocks of its head` };
+  }
   if (!Number.isInteger(rpcFinalized) || !Number.isInteger(indexerFinalized)) return { ok: false, why: 'chain height unknown' };
   const lag = indexerFinalized - rpcFinalized;
   if (lag > policy.maxRpcLagBlocks) return { ok: false, why: `rpc finalized #${rpcFinalized} trails the indexer #${indexerFinalized} by ${lag} blocks${syncing ? ' (node syncing)' : ''}` };
@@ -72,6 +82,19 @@ export function lockedInDay(journal, now) {
   return sum;
 }
 
+/**
+ * Escrows a payee let run out in the last 7 days: locked to them, then refunded to us,
+ * which happens only when they never revealed. On 2026-11-28 one payee took three 0.1 FLOP
+ * locks an hour apart and let all three expire; each round costs fees and ties up funds.
+ */
+export function expiredFor(journal, payee, now) {
+  const payeeOf = new Map();
+  for (const e of journal) if (e.kind === 'lock' && e.payee) payeeOf.set(e.contract, e.payee);
+  let n = 0;
+  for (const e of journal) if (e.kind === 'refund' && payeeOf.get(e.contract) === payee && now - Date.parse(e.at) < 7 * DAY_MS) n++;
+  return n;
+}
+
 /** May the payer key lock these terms? */
 export function checkLock(terms, { payerDid, ownDids, journal = [], now = Date.now(), policy = DEFAULT_POLICY }) {
   const no = (why) => ({ ok: false, why });
@@ -90,6 +113,8 @@ export function checkLock(terms, { payerDid, ownDids, journal = [], now = Date.n
   if (terms.refundAfterMs <= terms.claimByMs) return no('refundAfterMs must follow claimByMs');
   if (terms.refundAfterMs - now > policy.maxRefundAfterMs) return no('refund window too far away');
   if (attempts(journal).has(terms.contract)) return no('this contract was already locked or attempted');
+  const expired = expiredFor(journal, terms.payee, now);
+  if (expired >= policy.maxExpiredPerPayee) return no(`payee let ${expired} escrows expire unclaimed this week`);
   const day = lockedInDay(journal, now);
   if (day + amount > policy.dayCapPlanck) return no(`rolling 24 h cap: ${day} locked, ${amount} more would pass ${policy.dayCapPlanck}`);
   return { ok: true, why: 'within policy' };

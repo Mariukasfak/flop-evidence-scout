@@ -44,7 +44,7 @@ test('capWaitMs: waits for a near reset of the daily cap, not for a far one or a
   const capped = (at) => ({ faucet: { status: 'daily_cap_reached', dailyCap: { nextFreeAt: at } } });
   assert.equal(capWaitMs(capped('2026-11-28T14:35:51.852Z'), now), 35 * 60_000 + 51_852 + 5_000);
   assert.equal(capWaitMs(capped('2026-11-28T16:00:00Z'), now), null);
-  assert.equal(capWaitMs(capped('2026-11-28T13:59:00Z'), now), 0);
+  assert.equal(capWaitMs(capped('2026-11-28T13:59:00Z'), now), 60_000, 'a passed reset still waits a minute');
   assert.equal(capWaitMs(capped(undefined), now), null);
   assert.equal(capWaitMs({ faucet: { status: 'open' } }, now), null);
 });
@@ -57,4 +57,26 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   assert.equal(busyRetrySeconds(429, { reason: 'address_cooldown', retryAfterSeconds: 86289 }), null);
   assert.equal(busyRetrySeconds(200, { txHash: '0x1' }), null);
   assert.equal(busyRetrySeconds(503, null), null);
+});
+
+test('claimGate: the 24 h rest counts from the answer, cooldowns are waited out, unfinished claims re-checked', async () => {
+  const { claimGate } = await import('../chain/faucet-lib.mjs');
+  const now = Date.parse('2026-11-28T20:00:00Z');
+  // The 11-28 bug: first sent 11-25, paid 11-28 19:00; a new claim at 20:00 must rest.
+  const paid = { at: '2026-11-25T13:36:33Z', doneAt: '2026-11-28T19:00:13Z', nonce: '1', result: 'funded' };
+  assert.deepEqual(claimGate(paid, now), { action: 'rest', until: '2026-11-29T19:00:13.000Z' });
+  assert.equal(claimGate(paid, Date.parse('2026-11-29T19:00:14Z')).action, 'new');
+  assert.equal(claimGate({ at: '2026-11-28T10:00:00Z', result: 'refused' }, now).action, 'rest', 'old states without doneAt fall back to at');
+  assert.deepEqual(claimGate({ nonce: '7', result: 'sent', retryAt: '2026-11-29T06:00:00Z' }, now), { action: 'wait', until: '2026-11-29T06:00:00Z' });
+  assert.deepEqual(claimGate({ nonce: '7', result: 'sent', retryAt: '2026-11-28T19:00:00Z' }, now), { action: 'recheck', nonce: '7' });
+  assert.deepEqual(claimGate({ nonce: '7', result: 'sent' }, now), { action: 'recheck', nonce: '7' });
+  assert.deepEqual(claimGate(undefined, now), { action: 'new' });
+});
+
+test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async () => {
+  const { retryAtFor } = await import('../chain/faucet-lib.mjs');
+  const now = Date.parse('2026-11-29T06:01:33Z');
+  assert.equal(retryAtFor(429, { reason: 'ip_cooldown', retryAfterSeconds: 43488 }, now), '2026-11-29T18:06:21.000Z');
+  assert.equal(retryAtFor(503, { reason: 'faucet_busy', retryAfterSeconds: 60 }, now), null);
+  assert.equal(retryAtFor(429, {}, now), null);
 });

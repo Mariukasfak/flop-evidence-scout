@@ -80,14 +80,15 @@ async function chainView(agent) {
     const pair = await agentSigner(agent, 42);
     const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
     const rpcFinalized = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();
+    const rpcBest = (await api.rpc.chain.getHeader()).number.toNumber();
     const syncing = (await api.rpc.system.health()).isSyncing.isTrue;
     let indexerFinalized = null;
     try {
       const r = await fetch(`${INDEXER}/api/stats`, { signal: AbortSignal.timeout(20_000) });
       indexerFinalized = (await r.json())?.finality?.finalizedBlock ?? null;
     } catch { /* unknown, so unhealthy */ }
-    const health = checkChainHealth({ rpcFinalized, indexerFinalized, syncing });
-    return { free, rpcFinalized, indexerFinalized, syncing, health };
+    const health = checkChainHealth({ rpcFinalized, indexerFinalized, syncing, rpcBest });
+    return { free, rpcFinalized, rpcBest, indexerFinalized, syncing, health };
   } finally { await api.disconnect().catch(() => {}); }
 }
 
@@ -101,7 +102,7 @@ async function handle(method, url, body) {
     // and the RPC is in sync enough to anchor it. The payer offers nothing otherwise.
     const funded = payerFree !== null && checkFunds(payerFree, DEFAULT_POLICY.maxLockPlanck).ok && view.health.ok;
     return { payer: payerDid, payee: payeeDid, payerFree: payerFree === null ? null : String(payerFree), funded, balanceError,
-      chain: view ? { rpcFinalized: view.rpcFinalized, indexerFinalized: view.indexerFinalized, syncing: view.syncing, health: view.health.why } : null,
+      chain: view ? { rpcFinalized: view.rpcFinalized, rpcBest: view.rpcBest, indexerFinalized: view.indexerFinalized, syncing: view.syncing, health: view.health.why } : null,
       policy: Object.fromEntries(Object.entries(DEFAULT_POLICY).map(([k, v]) => [k, String(v)])),
       lockedToday: String(lockedInDay(j, Date.now())), journal: j.slice(-10) };
   }

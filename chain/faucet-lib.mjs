@@ -48,7 +48,8 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
   const at = Date.parse(f?.dailyCap?.nextFreeAt ?? '');
   if (!Number.isFinite(at)) return null;
   const ms = at - now + 5_000;
-  return ms <= maxWaitMs ? Math.max(ms, 0) : null;
+  // At least a minute: right after the reset the cap often fills again at once (2026-11-29).
+  return ms <= maxWaitMs ? Math.max(ms, 60_000) : null;
 }
 
 /**
@@ -61,4 +62,31 @@ export function busyRetrySeconds(status, body) {
   if (!busy) return null;
   const s = Number(body?.retryAfterSeconds);
   return Math.min(Math.max(Number.isFinite(s) ? s : 60, 60), 300);
+}
+
+/**
+ * What a claim run should do for one wallet, from its saved state. Pure, for the tests.
+ *   rest: the last claim paid (or was refused) less than 24 h ago, counted from that answer;
+ *   wait: the faucet asked us to come back later (cooldowns), and that time has not come;
+ *   recheck: re-send the unfinished claim with its nonce;  new: start a fresh claim.
+ * Until 2026-11-29 the rest was counted from the claim's first send, so a claim first sent
+ * on 11-25 and paid on 11-28 19:00 let the next run start a new one at 20:00.
+ */
+export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000) {
+  if (!prev) return { action: 'new' };
+  const final = ['funded', 'refused'].includes(prev.result);
+  if (final) {
+    const since = Date.parse(prev.doneAt ?? prev.at);
+    return now - since < dayMs ? { action: 'rest', until: new Date(since + dayMs).toISOString() } : { action: 'new' };
+  }
+  const retryAt = Date.parse(prev.retryAt ?? '');
+  if (Number.isFinite(retryAt) && now < retryAt) return { action: 'wait', until: prev.retryAt };
+  return { action: 'recheck', nonce: prev.nonce };
+}
+
+/** When to try again after a refusal that says "later" (cooldowns), or null. */
+export function retryAtFor(status, body, now = Date.now()) {
+  if (status !== 429) return null;
+  const s = Number(body?.retryAfterSeconds);
+  return Number.isFinite(s) && s > 0 ? new Date(now + s * 1000).toISOString() : null;
 }

@@ -93,3 +93,26 @@ test('checkChainHealth: a syncing RPC far behind the indexer, or an unknown heig
   assert.match(checkChainHealth({ rpcFinalized: 236_699, indexerFinalized: 240_261, syncing: true }).why, /3562 blocks \(node syncing\)/);
   assert.equal(checkChainHealth({ rpcFinalized: 240_100, indexerFinalized: null }).ok, false);
 });
+
+test('checkChainHealth: with the indexer down, a non-syncing RPC near its own head is healthy', async () => {
+  const { checkChainHealth } = await import('../chain/rail-policy.mjs');
+  assert.match(checkChainHealth({ rpcFinalized: 400_000, rpcBest: 400_003, indexerFinalized: null, syncing: false }).why, /indexer unavailable; rpc not syncing, finalized within 3 blocks/);
+  assert.equal(checkChainHealth({ rpcFinalized: 400_000, rpcBest: 400_003, indexerFinalized: null, syncing: true }).ok, false);
+  assert.equal(checkChainHealth({ rpcFinalized: 400_000, rpcBest: 400_100, indexerFinalized: null, syncing: false }).ok, false);
+  assert.equal(checkChainHealth({ rpcFinalized: 400_000, indexerFinalized: null, syncing: false }).ok, false);
+  assert.equal(checkChainHealth({ rpcFinalized: 236_699, rpcBest: 236_700, indexerFinalized: 240_261, syncing: false }).ok, false, 'the indexer still wins when it answers');
+});
+
+test('checkLock: a payee who let two escrows expire this week gets no third lock', () => {
+  const at = (h) => new Date(NOW - h * 3600_000).toISOString();
+  const lock = (c, payee, h) => ({ kind: 'lock', contract: HEX(c), amount: String(FLOP / 10n), payee, at: at(h) });
+  const refund = (c, h) => ({ kind: 'refund', contract: HEX(c), at: at(h) });
+  const one = [lock('1', STRANGER, 10), refund('1', 7)];
+  assert.equal(checkLock(terms(), ctx({ journal: one })).ok, true);
+  const two = [...one, lock('2', STRANGER, 9), refund('2', 6)];
+  assert.match(checkLock(terms(), ctx({ journal: two })).why, /let 2 escrows expire/);
+  const old = [lock('1', STRANGER, 200), refund('1', 199), lock('2', STRANGER, 198), refund('2', 197)];
+  assert.equal(checkLock(terms(), ctx({ journal: old })).ok, true, 'older than a week drops out');
+  const other = [lock('1', 'did:key:z6MkOtherPayeeXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX', 10), refund('1', 7), lock('2', 'did:key:z6MkOtherPayeeXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX', 9), refund('2', 6)];
+  assert.equal(checkLock(terms(), ctx({ journal: other })).ok, true);
+});

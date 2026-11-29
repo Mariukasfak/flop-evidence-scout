@@ -11,7 +11,8 @@
  *   4. POST {address, nonce, signature} to the claim path; keep txHash.
  * Repeating a request with the same nonce returns the same transaction and never pays
  * twice, so an unfinished claim is re-checked with its nonce; a new nonce is used only
- * after the previous claim reached a final result and 24 h have passed. Refusals are
+ * after the previous claim reached a final result and 24 h have passed since that result
+ * (doneAt), and a "retry later" cooldown (retryAt) is waited out without sending. Refusals are
  * logged and final. The TechnoCore room is NOT a Testnet claim path.
  *
  * Two waits (2026-11-28), both on the faucet's own instructions: when /limits says
@@ -25,7 +26,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -60,12 +61,15 @@ const stateFile = path.join(DATA, 'data/local', 'flop-testnet-claim-state.json')
 let state = {};
 try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
 const prev = state[agent];
-const prevFinal = prev && ['funded', 'refused'].includes(prev.result);
-let nonce;
-if (prev && !prevFinal) nonce = prev.nonce; // re-check the unfinished claim, never a second one
-else if (prev && Date.now() - Date.parse(prev.at) < DAY_MS) {
-  console.log(`${agent} ${address}: last claim ${prev.at} ended ${prev.result}; next one after 24 h; nothing sent`); process.exit(0);
-} else nonce = String(Date.now());
+const gate = claimGate(prev, Date.now(), DAY_MS);
+if (gate.action === 'rest') {
+  console.log(`${agent} ${address}: last claim ended ${prev.result} at ${prev.doneAt ?? prev.at}; next one after ${gate.until}; nothing sent`); process.exit(0);
+}
+if (gate.action === 'wait') {
+  console.log(`${agent} ${address}: the faucet said ${prev.reason ?? 'retry later'}; nonce ${prev.nonce} waits until ${gate.until}; nothing sent`); process.exit(0);
+}
+const prevFinal = gate.action === 'new';
+const nonce = gate.action === 'recheck' ? gate.nonce : String(Date.now()); // never a second claim beside an unfinished one
 
 // Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
 const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
@@ -119,7 +123,9 @@ const { status, body, error } = answer;
 const txHash = body?.txHash ?? body?.tx ?? null;
 // address_cooldown: this wallet was already paid in the last 24 h (an earlier claim), a final answer.
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : body?.reason === 'address_cooldown' ? 'refused' : status >= 400 && status < 500 && status !== 429 ? 'refused' : 'sent';
-state[agent] = { ...state[agent], result, status, txHash, reason: body?.reason ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null };
+const now = new Date().toISOString();
+state[agent] = { ...state[agent], result, status, txHash, reason: body?.reason ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
+  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null };
 fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
