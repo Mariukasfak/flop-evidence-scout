@@ -1,5 +1,5 @@
 {
-  "checkedAt": "2026-11-28T20:04:25.832Z",
+  "checkedAt": "2026-11-29T01:17:19.898Z",
   "stale": 0,
   "combined": {
     "cycles": 250,
@@ -9,17 +9,17 @@
     "totals": {
       "lo": 5642,
       "gh": 1,
-      "xx": 113795
+      "xx": 114108
     },
     "spend": {
       "flop": 0,
-      "sessions": 1210651
+      "sessions": 1214640
     },
-    "windowHours": 4.166666666666667,
+    "windowHours": 4.15,
     "expected": 17,
     "dutyCycle": 1,
     "medianGapMin": 1,
-    "worstGapMin": 2,
+    "worstGapMin": 1,
     "ageMin": 0,
     "share": {
       "xx": 1
@@ -32,19 +32,19 @@
       "file": "docs/measurements/timeseries.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-11-28T20:03:00.000Z",
-      "ageMin": 1.41835,
+      "newest": "2026-11-29T01:16:00.000Z",
+      "ageMin": 1.3264166666666666,
       "blockedBy": null,
       "state": "FRESH",
       "duty": {
-        "records": 436,
-        "spanHours": 2286.05,
-        "expected": 980,
-        "ratio": 0.4448979591836735,
-        "meanGapMin": 315.31724137931036,
+        "records": 437,
+        "spanHours": 2291.266666666667,
+        "expected": 982,
+        "ratio": 0.445010183299389,
+        "meanGapMin": 315.3119266055046,
         "medianGapMin": 301,
         "worstGapMin": 1262,
-        "apparentlyMissed": 542
+        "apparentlyMissed": 543
       }
     },
     {
@@ -53,8 +53,8 @@
       "file": "docs/watch/state.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-11-28T20:03:04.443Z",
-      "ageMin": 1.3443333333333334,
+      "newest": "2026-11-29T01:16:01.403Z",
+      "ageMin": 1.30305,
       "blockedBy": null,
       "state": "FRESH",
       "duty": null
@@ -65,21 +65,21 @@
       "file": "docs/audit-history.json",
       "cadenceMin": 15,
       "toleranceMin": 90,
-      "newest": "2026-11-28T12:25:15.082Z",
-      "ageMin": 459.16703333333334,
+      "newest": "2026-11-28T20:28:36.754Z",
+      "ageMin": 288.71388333333334,
       "blockedBy": null,
       "state": "STANDING DOWN",
       "duty": {
-        "records": 99,
-        "spanHours": 671.4657977777778,
-        "expected": 2686,
-        "ratio": 0.036857781087118395,
-        "meanGapMin": 411.10150884353743,
+        "records": 100,
+        "spanHours": 679.5218177777778,
+        "expected": 2718,
+        "ratio": 0.03679175864606328,
+        "meanGapMin": 411.8314047138047,
         "medianGapMin": 398.08981666666665,
         "worstGapMin": 1697.7088,
-        "apparentlyMissed": 2586
+        "apparentlyMissed": 2617
       },
-      "detail": "this machine's log is 459 min old, but the shared record shows a cycle 0 min ago — another holder has the lease"
+      "detail": "this machine's log is 289 min old, but the shared record shows a cycle 0 min ago — another holder has the lease"
     },
     {
       "id": "feed",
@@ -88,7 +88,7 @@
       "cadenceMin": 240,
       "toleranceMin": 2880,
       "newest": "2026-08-28T00:00:46.187Z",
-      "ageMin": 133683.64861666667,
+      "ageMin": 133996.55666666667,
       "blockedBy": null,
       "state": "QUIET",
       "duty": null
