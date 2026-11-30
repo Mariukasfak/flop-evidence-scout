@@ -56,7 +56,12 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   assert.equal(busyRetrySeconds(503, { reason: 'faucet_busy', retryAfterSeconds: 9999 }), 300);
   assert.equal(busyRetrySeconds(429, { reason: 'address_cooldown', retryAfterSeconds: 86289 }), null);
   assert.equal(busyRetrySeconds(200, { txHash: '0x1' }), null);
-  assert.equal(busyRetrySeconds(503, null), null);
+  assert.equal(busyRetrySeconds(503, null), 60);
+  assert.equal(busyRetrySeconds(503, { error: 'Faucet busy; retry with the same nonce' }), 60);
+  assert.equal(busyRetrySeconds(502, { raw: '<html>Bad gateway</html>' }), 60);
+  assert.equal(busyRetrySeconds(504, { raw: '' }), 60);
+  assert.equal(busyRetrySeconds(500, { error: 'boom' }), null);
+  assert.equal(busyRetrySeconds(403, { reason: 'agent_spend_missing', error: 'retry later' }), null);
 });
 
 test('claimGate: the 24 h rest counts from the answer, cooldowns are waited out, unfinished claims re-checked', async () => {
