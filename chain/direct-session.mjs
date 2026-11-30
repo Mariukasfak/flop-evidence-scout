@@ -14,7 +14,8 @@
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
  * FLOP_RPC / FLOP_INDEXER_URL, devnet fallback); the faucet's /chain must report
  * the same genesis as the RPC, and a mismatch stops before signing.
- * Escrow is capped at 0.1 FLOP per run; a cooperative settle pays the escrow.
+ * Escrow is capped at 0.1 FLOP per run (9.5 with --scored); a cooperative settle pays
+ * the escrow. --max-tokens 1..2048 (default 64).
  *
  * Only open channels to miners whose operator agreed to outside buyers: an open
  * reserves the miner's capacity (flop-labs/network#255). Results append to
@@ -49,9 +50,17 @@ const milli = BigInt(opt('escrow-milli', '10'));
 const lifetime = opt('lifetime') ? Number(opt('lifetime')) : undefined;
 if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 || lifetime > 3600 || via !== 'force')) { console.log('--lifetime must be 60..3600 seconds and needs --via force'); process.exit(1); }
 const prompt = opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?');
+const maxTokens = Number(opt('max-tokens', '64'));
 if (!miner || !endpoint) { console.log('need --miner <ss58> and --endpoint https://…'); process.exit(1); }
-if (milli <= 0n || milli > 100n) { console.log('escrow must be 1..100 milli-FLOP (0.001..0.1)'); process.exit(1); }
+if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 2048) { console.log('--max-tokens must be 1..2048'); process.exit(1); }
+// Scored phase (vouchers live since testnet block 448,896, @flop_labs 2026-11-30): an agent's
+// voucher equals the escrow it spends in a settled session, so --scored lifts the 0.1 FLOP
+// rehearsal cap to 9.5 FLOP and keeps FEE_RESERVE free for open and settle fees.
+const scored = args.includes('--scored');
+const capMilli = scored ? 9500n : 100n;
+if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 9500)'}`); process.exit(1); }
 const maxFlop = milli * 10n ** 15n;
+const FEE_RESERVE = 300n * 10n ** 15n;
 
 const logPath = path.join(DATA, 'data/local/flop-direct-sessions.jsonl');
 // Receipts carry bigint fields (completionTokens and others). 2026-11-23 a settled,
@@ -68,12 +77,13 @@ try { ({ api, info: chainInfo, rpc: RPC } = await connect(cfg)); } catch (err) {
 const free = async () => (await api.query.system.account(signer.address)).data.free.toBigInt();
 const before = await free();
 console.log(`${new Date().toISOString()} ${agent} ${signer.address} free ${before} escrow ${maxFlop} model ${model} miner ${miner} (${chainInfo.chain})`);
+if (before < maxFlop + FEE_RESERVE) { console.log(`free ${before} is below escrow ${maxFlop} + fee reserve ${FEE_RESERVE}: nothing signed`); await api.disconnect(); process.exit(1); }
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
 log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString() });
 
 let exit = 0;
 try {
-  const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens: 64, via, indexerUrl: INDEXER, prompt, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
+  const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
   const after = await free();
   const rc = r.receipts[0] ?? {};
   const out = {
@@ -81,7 +91,7 @@ try {
     minerPaid: r.settlement.minerPaid?.toString() ?? null, burned: r.settlement.burned?.toString() ?? null,
     aggregateGn: r.settlement.aggregateGn?.toString() ?? null, cooperative: r.settlement.cooperative ?? null,
     finishReason: rc.finishReason ?? null, completionTokens: rc.completionTokens?.toString() ?? null,
-    freeAfter: after.toString(), spentTotal: (before - after).toString(), reply: r.reply.slice(0, 300)
+    freeAfter: after.toString(), spentTotal: (before - after).toString(), reply: r.reply.slice(0, 4000)
   };
   log(out);
   console.log(JSON.stringify(out, jsonSafe, 2));
