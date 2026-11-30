@@ -71,17 +71,35 @@ export function busyRetrySeconds(status, body) {
  *   recheck: re-send the unfinished claim with its nonce;  new: start a fresh claim.
  * Until 2026-11-29 the rest was counted from the claim's first send, so a claim first sent
  * on 11-25 and paid on 11-28 19:00 let the next run start a new one at 20:00.
+ *
+ * A refusal for `agent_spend_missing` (the faucet's action is fix_request) ends its rest as soon
+ * as the wallet has a settled session after that refusal (`lastSpendAt`): the cause is fixed, so
+ * one new request follows. On 2026-11-30 both agents were refused at 03:07 / 05:14 UTC, spent at
+ * 08:00 UTC, and the 24 h rest would have kept them from asking until the next morning.
  */
-export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000) {
+export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000, lastSpendAt = null) {
   if (!prev) return { action: 'new' };
   const final = ['funded', 'refused'].includes(prev.result);
   if (final) {
     const since = Date.parse(prev.doneAt ?? prev.at);
+    const spent = Date.parse(lastSpendAt ?? '');
+    if (prev.result === 'refused' && prev.reason === 'agent_spend_missing' && Number.isFinite(spent) && spent > since) return { action: 'new', why: 'spent since the refusal' };
     return now - since < dayMs ? { action: 'rest', until: new Date(since + dayMs).toISOString() } : { action: 'new' };
   }
   const retryAt = Date.parse(prev.retryAt ?? '');
   if (Number.isFinite(retryAt) && now < retryAt) return { action: 'wait', until: prev.retryAt };
   return { action: 'recheck', nonce: prev.nonce };
+}
+
+/** Time of the agent's newest settled session in flop-direct-sessions.jsonl text, or null. */
+export function lastSettledAt(jsonl, agent) {
+  let last = null;
+  for (const line of String(jsonl ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.agent === agent && e.event === 'settled' && Number.isFinite(Date.parse(e.at)) && (!last || Date.parse(e.at) > Date.parse(last))) last = e.at;
+  }
+  return last;
 }
 
 /** When to try again after a refusal that says "later" (cooldowns), or null. */

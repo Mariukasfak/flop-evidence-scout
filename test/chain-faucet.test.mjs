@@ -80,3 +80,24 @@ test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async
   assert.equal(retryAtFor(503, { reason: 'faucet_busy', retryAfterSeconds: 60 }, now), null);
   assert.equal(retryAtFor(429, {}, now), null);
 });
+
+test('claimGate: an agent_spend_missing refusal ends its rest once the wallet settled a session after it', async () => {
+  const { claimGate, lastSettledAt } = await import('../chain/faucet-lib.mjs');
+  const refused = { result: 'refused', reason: 'agent_spend_missing', at: '2026-11-28T18:07:15.369Z', doneAt: '2026-11-30T05:14:38.663Z', nonce: '1' };
+  const now = Date.parse('2026-11-30T21:00:00Z');
+  assert.equal(claimGate(refused, now).action, 'rest');
+  assert.equal(claimGate(refused, now, undefined, '2026-11-30T04:00:00Z').action, 'rest');
+  assert.deepEqual(claimGate(refused, now, undefined, '2026-11-30T08:26:59.523Z'), { action: 'new', why: 'spent since the refusal' });
+  assert.equal(claimGate({ ...refused, reason: 'ip_cooldown' }, now, undefined, '2026-11-30T08:26:59Z').action, 'rest');
+  assert.equal(claimGate({ ...refused, result: 'funded', reason: undefined }, now, undefined, '2026-11-30T08:26:59Z').action, 'rest');
+  const jsonl = [
+    '{"at":"2026-11-30T07:51:57.597Z","agent":"scout","event":"settled"}',
+    'garbage',
+    '{"at":"2026-11-30T08:22:54.613Z","agent":"scout","event":"failed"}',
+    '{"at":"2026-11-30T08:46:17.808Z","agent":"scribe","event":"settled"}',
+    '{"at":"2026-11-30T08:26:59.523Z","agent":"scout","event":"settled"}', ''
+  ].join('\r\n');
+  assert.equal(lastSettledAt(jsonl, 'scout'), '2026-11-30T08:26:59.523Z');
+  assert.equal(lastSettledAt(jsonl, 'scribe'), '2026-11-30T08:46:17.808Z');
+  assert.equal(lastSettledAt('', 'scout'), null);
+});

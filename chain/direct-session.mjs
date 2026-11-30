@@ -14,7 +14,7 @@
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
  * FLOP_RPC / FLOP_INDEXER_URL, devnet fallback); the faucet's /chain must report
  * the same genesis as the RPC, and a mismatch stops before signing.
- * Escrow is capped at 0.1 FLOP per run (9.5 with --scored); a cooperative settle pays
+ * Escrow is capped at 0.1 FLOP per run (12 with --scored); a cooperative settle pays
  * the escrow. --max-tokens 1..2048 (default 64).
  *
  * Only open channels to miners whose operator agreed to outside buyers: an open
@@ -57,8 +57,9 @@ if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 2048) { con
 // voucher equals the escrow it spends in a settled session, so --scored lifts the 0.1 FLOP
 // rehearsal cap to 9.5 FLOP and keeps FEE_RESERVE free for open and settle fees.
 const scored = args.includes('--scored');
-const capMilli = scored ? 9500n : 100n;
-if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 9500)'}`); process.exit(1); }
+// 12 FLOP: a refill grant is 10 FLOP (faucet /limits refillFlop), plus leftovers.
+const capMilli = scored ? 12000n : 100n;
+if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 12000)'}`); process.exit(1); }
 const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
 

@@ -26,7 +26,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor, lastSettledAt } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -61,7 +61,10 @@ const stateFile = path.join(DATA, 'data/local', 'flop-testnet-claim-state.json')
 let state = {};
 try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
 const prev = state[agent];
-const gate = claimGate(prev, Date.now(), DAY_MS);
+let sessions = '';
+try { sessions = fs.readFileSync(path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl'), 'utf8'); } catch { /* no sessions yet */ }
+const gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+if (gate.why) console.log(`${agent} ${address}: last claim was refused (${prev.reason}) at ${prev.doneAt}; ${gate.why}, so one new request`);
 if (gate.action === 'rest') {
   console.log(`${agent} ${address}: last claim ended ${prev.result} at ${prev.doneAt ?? prev.at}; next one after ${gate.until}; nothing sent`); process.exit(0);
 }
