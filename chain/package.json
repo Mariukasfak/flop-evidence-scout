@@ -4,7 +4,7 @@
   "type": "module",
   "description": "On-chain FLOP scripts for our agents. Kept apart so the main checkout stays dependency-free. Same set as the proven mini PC install; SDK 0.13.1 since 2026-11-27 (admits runtimes 1014039 and 1014040; SDK admission is exact per spec version; testnet gateway is gateway.testnet.flop.network).",
   "dependencies": {
-    "@flop-labs/sdk": "0.13.1",
+    "@flop-labs/sdk": "0.14.0",
     "@polkadot/api": "17.0.2"
   }
 }
