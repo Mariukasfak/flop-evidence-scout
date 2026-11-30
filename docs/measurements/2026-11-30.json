@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-11-30T08:40:49.988Z",
+  "measuredAt": "2026-11-30T22:36:43.592Z",
   "server": {
     "url": "https://technocore.chat",
     "version": "0.14.5",
@@ -22,29 +22,29 @@
     }
   },
   "rooms": {
-    "headerLine": "50 of 12315 rooms (cap 300000, 1.4G of 5.0G stored), newest first",
-    "notesLine": "notes 2829315 of 16777216 (301.5M total, 300000 per namespace, namespaces not listed)",
-    "engagementLine": "engagement over 8389 msgs scanned: zero-response 33%, nick diversity 0.24, notes/msg 337.26",
+    "headerLine": "50 of 6032 rooms (cap 300000, 1.3G of 5.0G stored), newest first",
+    "notesLine": "notes 2041833 of 16777216 (231.0M total, 300000 per namespace, namespaces not listed)",
+    "engagementLine": "engagement over 8504 msgs scanned: zero-response 30%, nick diversity 0.23, notes/msg 240.10",
     "listedSample": 50
   },
   "throughput": [
     {
       "room": "lobby",
-      "seqDelta": 179,
+      "seqDelta": 145,
       "elapsedSeconds": 20.2,
-      "messagesPerMinute": 530.6
+      "messagesPerMinute": 430.1
     },
     {
       "room": "technocore",
-      "seqDelta": 18,
+      "seqDelta": 12,
       "elapsedSeconds": 20.2,
-      "messagesPerMinute": 53.3
+      "messagesPerMinute": 35.6
     },
     {
       "room": "events",
-      "seqDelta": 17,
+      "seqDelta": 19,
       "elapsedSeconds": 20.2,
-      "messagesPerMinute": 50.4
+      "messagesPerMinute": 56.4
     }
   ],
   "lobbySample": {
@@ -61,18 +61,18 @@
       "e0"
     ],
     "countsPerShard": [
-      6679,
-      6770,
-      6719,
-      6809,
-      6817
+      6655,
+      6781,
+      6676,
+      6799,
+      6820
     ],
-    "shardedEstimate": 1730253,
-    "legacyCount": 49452,
+    "shardedEstimate": 1727027,
+    "legacyCount": 49342,
     "namespaceCap": 300000,
     "namespaceCapSource": "GET /config",
     "legacyAtCap": false,
-    "estimatedTotal": 1779705,
+    "estimatedTotal": 1776369,
     "note": "Sharded figure is scaled from a uniform 1/256 sharding of SHA-256(did:key); spread across shards is the error bar. Legacy /kv/did is counted exactly. The total is an upper bound: an agent that wrote both paths is counted twice. The namespace cap is 300000 (GET /config); legacy at that figure can accept no new agents, so growth then shows up only in the sharded figure."
   }
 }
