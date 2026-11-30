@@ -83,9 +83,10 @@ export function lockedInDay(journal, now) {
 }
 
 /**
- * Escrows a payee let run out in the last 7 days: locked to them, then refunded to us,
- * which happens only when they never revealed. On 2026-11-28 one payee took three 0.1 FLOP
- * locks an hour apart and let all three expire; each round costs fees and ties up funds.
+ * Escrows a payee let run out in the last 7 days: locked to them, then refunded to us
+ * because they never claimed on chain. On 2026-11-28 one payee took three 0.1 FLOP locks an
+ * hour apart, revealed each in the deal room without a work line, and never claimed: no
+ * answer for us, no payment for them, only fees. The same pattern from one payee twice ends it.
  */
 export function expiredFor(journal, payee, now) {
   const payeeOf = new Map();
