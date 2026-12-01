@@ -106,3 +106,17 @@ test('claimGate: an agent_spend_missing refusal ends its rest once the wallet se
   assert.equal(lastSettledAt(jsonl, 'scribe'), '2026-11-30T08:46:17.808Z');
   assert.equal(lastSettledAt('', 'scout'), null);
 });
+
+test('claimOrder: the agent funded longest ago claims first (one grant per IP per 24 h)', async () => {
+  const { claimOrder, lastFundedAt } = await import('../chain/faucet-lib.mjs');
+  const jsonl = [
+    '{"at":"2026-11-29T07:00:16.633Z","agent":"scout","result":"funded"}',
+    '{"at":"2026-12-01T01:08:14.410Z","agent":"scribe","result":"funded"}',
+    '{"at":"2026-12-01T03:08:08.691Z","agent":"scout","result":"sent","body":"This IP funded recently"}', 'junk', ''
+  ].join('\n');
+  assert.equal(lastFundedAt(jsonl, 'scout'), '2026-11-29T07:00:16.633Z');
+  assert.deepEqual(claimOrder(jsonl), ['scout', 'scribe']);
+  assert.deepEqual(claimOrder(jsonl.replace('2026-11-29', '2026-12-02')), ['scribe', 'scout']);
+  assert.deepEqual(claimOrder(''), ['scribe', 'scout'], 'no history keeps the given order');
+  assert.deepEqual(claimOrder('{"at":"2026-11-25T13:36:33Z","agent":"scribe","result":"funded"}'), ['scout', 'scribe'], 'never funded goes first');
+});

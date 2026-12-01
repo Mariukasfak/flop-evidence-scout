@@ -106,6 +106,28 @@ export function lastSettledAt(jsonl, agent) {
   return last;
 }
 
+/** Time of the agent's newest funded claim in flop-testnet-claim.jsonl text, or null. */
+export function lastFundedAt(jsonl, agent) {
+  let last = null;
+  for (const line of String(jsonl ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.agent === agent && e.result === 'funded' && Number.isFinite(Date.parse(e.at)) && (!last || Date.parse(e.at) > Date.parse(last))) last = e.at;
+  }
+  return last;
+}
+
+/**
+ * Which agent claims first in a run: the one funded longest ago (never funded = first), ties
+ * keep the given order. The faucet pays one grant per IP per 24 h (2026-12-01 03:00 UTC: Scout's
+ * claim got 429 ip_cooldown "This IP funded recently" after Scribe was paid at 01:08), and both
+ * wallets come free at about the same hour, so a fixed Scribe-first order would starve Scout.
+ */
+export function claimOrder(jsonl, agents = ['scribe', 'scout']) {
+  const t = (a) => { const at = lastFundedAt(jsonl, a); return at ? Date.parse(at) : -Infinity; };
+  return agents.map((a, i) => ({ a, i, t: t(a) })).sort((x, y) => x.t - y.t || x.i - y.i).map((x) => x.a);
+}
+
 /** When to try again after a refusal that says "later" (cooldowns), or null. */
 export function retryAtFor(status, body, now = Date.now()) {
   if (status !== 429) return null;

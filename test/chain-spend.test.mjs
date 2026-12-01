@@ -26,6 +26,12 @@ test('spendGate: in-flight start, two failures a day and the pause after a failu
   assert.equal(spendGate([{ at: at(50), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(1500), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
+  // 2026-12-01: two failures followed by a settle no longer block the next grant's spend.
+  const healed = [{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(280), agent: 'scout', event: 'failed' }, { at: at(276), agent: 'scout', event: 'start' }, { at: at(273), agent: 'scout', event: 'settled' }];
+  assert.equal(spendGate(healed, 'scout', now).ok, true);
+  assert.equal(spendGate([...healed, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
+  assert.equal(spendGate([...healed, { at: at(100), agent: 'scout', event: 'failed' }, { at: at(60), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
+  assert.equal(spendGate([...healed.slice(0, 2), { at: at(200), agent: 'scribe', event: 'settled' }], 'scout', now).ok, false, "another agent's settle does not count");
 });
 
 test('avoidMiners and checkPick: only tensormesh edges, allowed models, within escrow, not a miner that failed us', () => {

@@ -48,7 +48,11 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event === 'start' && now - Date.parse(last.at) < policy.inflightMs) return { ok: false, why: `a session started ${last.at} has no result yet` };
-  const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS);
+  // A settled session after a failure shows the path works again, so only failures since the
+  // agent's last settle count (2026-12-01: Scribe's 10 FLOP grant sat 7.5 h because of two
+  // failures on 11-30 08:22 / 08:42 that a settle at 08:46 had already followed).
+  const lastSettle = Math.max(-Infinity, ...mine.filter((e) => e.event === 'settled').map((e) => Date.parse(e.at)));
+  const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS && Date.parse(e.at) > lastSettle);
   if (fails.length >= policy.maxFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
   const lastFail = fails[fails.length - 1];
   if (lastFail && now - Date.parse(lastFail.at) < policy.failPauseMs) return { ok: false, why: `last session failed at ${lastFail.at}; pausing` };
