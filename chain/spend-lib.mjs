@@ -73,6 +73,8 @@ const MODEL = /^qwen\/qwen3-(8b|14b)$/;
 /** Is a /api/pick answer one we may open a channel to, for this escrow? */
 export function checkPick(pick, escrow, avoid = new Set()) {
   if (!pick || typeof pick !== 'object') return { ok: false, why: 'no pick' };
+  // The picker's own refusal (e.g. its chain-fee gate) is the reason to log, not the missing miner.
+  if (pick.miner === undefined && typeof pick.error === 'string') return { ok: false, why: `picker refused: ${pick.error.slice(0, 200)}` };
   if (!SS58.test(String(pick.miner))) return { ok: false, why: 'miner is not an ss58 address' };
   if (!ENDPOINT.test(String(pick.endpoint))) return { ok: false, why: `endpoint ${pick.endpoint} is not a tensormesh edge` };
   if (!MODEL.test(String(pick.model))) return { ok: false, why: `model ${pick.model} not allowed` };

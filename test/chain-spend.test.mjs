@@ -47,6 +47,10 @@ test('avoidMiners and checkPick: only tensormesh edges, allowed models, within e
   assert.equal(checkPick({ ...pick, miner: 'x' }, 1059n).ok, false);
   assert.equal(checkPick(pick, 1059n, new Set([MINER])).ok, false);
   assert.equal(checkPick(null, 1059n).ok, false);
+  // The picker's fee gate, exact body of 2026-12-02 14:40 UTC (HTTP 503): refused, and the log says why.
+  const gate = checkPick({ error: 'chain fees are 11.7 times normal right now; sessions under 37 FLOP are not served until they fall. Ask again in a few minutes.', fee_multiplier: 11.728753, min_flop_now: 37, retry_after_seconds: 120 }, 9991n);
+  assert.equal(gate.ok, false);
+  assert.match(gate.why, /^picker refused: chain fees are 11\.7 times normal/);
 });
 
 test('readJournal and buildPrompt: real session numbers go into the prompt', () => {
