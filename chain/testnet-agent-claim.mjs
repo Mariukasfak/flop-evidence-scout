@@ -21,12 +21,16 @@
  * claim is re-sent after retryAfterSeconds (at least 60 s), at most 40 times. On 2026-11-27
  * every Scribe run hit the spent cap or the busy queue once and gave up for the hour.
  *
+ * Since 2026-12-02 (llms.txt text of 12-01): a structured `faucet_busy` or `transfer_failed`
+ * answer means that nonce is unpaid and may be recorded as failed, so the next POST signs a
+ * higher nonce (nextClaimNonce); every unknown outcome still keeps its nonce.
+ *
  * User consent 2026-11-23: one official faucet request per agent (Scout, Scribe) per day.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor, lastSettledAt } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor, lastSettledAt, nextClaimNonce } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -72,7 +76,10 @@ if (gate.action === 'wait') {
   console.log(`${agent} ${address}: the faucet said ${prev.reason ?? 'retry later'}; nonce ${prev.nonce} waits until ${gate.until}; nothing sent`); process.exit(0);
 }
 const prevFinal = gate.action === 'new';
-const nonce = gate.action === 'recheck' ? gate.nonce : String(Date.now()); // never a second claim beside an unfinished one
+// Never a second claim beside an unfinished one: a re-check keeps its nonce unless the faucet's
+// last answer for it was a definite unpaid refusal (faucet_busy, transfer_failed).
+let nonce = gate.action === 'recheck' ? nextClaimNonce(gate.nonce, prev.reason) : String(Date.now());
+const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 
 // Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
 const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
@@ -90,16 +97,21 @@ if (limits?.faucet?.status !== 'open' || claimPath !== '/v1/testnet/agent-claims
   console.log(`faucet status ${limits?.faucet?.status}${next ? ` (frees ${next})` : ''}, claimPath ${claimPath}; nothing sent`); process.exit(2);
 }
 
-console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${prev && !prevFinal ? ' (re-check)' : ''}`);
+console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${rechecked ? ' (re-check)' : gate.action === 'recheck' ? ` (higher nonce: ${gate.nonce} was refused ${prev.reason})` : ''}`);
 if (check) { console.log('check only: nothing sent'); process.exit(0); }
 
 const { u8aToHex, stringToU8a } = await import('@polkadot/util');
-const signature = u8aToHex(signer.sign(stringToU8a(`flop-faucet-agent/v1|${GENESIS}|${address}|${nonce}`)));
+const sign = (n) => u8aToHex(signer.sign(stringToU8a(`flop-faucet-agent/v1|${GENESIS}|${address}|${n}`)));
+let signature = sign(nonce);
 
 // Record the nonce BEFORE sending: a lost answer is re-checked with the same nonce.
-state[agent] = { at: prev && !prevFinal ? prev.at : new Date().toISOString(), nonce, address, result: 'sent' };
-fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+const firstAt = prev && !prevFinal ? prev.at : new Date().toISOString();
+const saveSent = () => {
+  state[agent] = { at: firstAt, nonce, address, result: 'sent' };
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+};
+saveSent();
 
 async function post() {
   try {
@@ -118,8 +130,10 @@ for (let attempt = 1; ; attempt++) {
   answer = await post();
   const wait = answer.error ? null : busyRetrySeconds(answer.status, answer.body);
   if (wait === null || attempt >= MAX_POSTS) break;
-  console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; same signed claim again in ${wait} s`);
+  const rotate = nextClaimNonce(nonce, answer.body?.reason) !== nonce;
+  console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
   await sleep(wait * 1000);
+  if (rotate) { nonce = nextClaimNonce(nonce, answer.body?.reason); signature = sign(nonce); saveSent(); }
 }
 const { status, body, error } = answer;
 
@@ -132,4 +146,4 @@ state[agent] = { ...state[agent], result, status, txHash, reason: body?.reason ?
 fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
-console.log(`result: ${result === 'sent' ? `pending, not paid (the next run re-sends nonce ${nonce})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
+console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);

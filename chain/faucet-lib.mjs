@@ -69,6 +69,22 @@ export function busyRetrySeconds(status, body) {
 }
 
 /**
+ * The nonce for the next POST of an unfinished claim. llms.txt "Get Testnet FLOP" (text of
+ * 2026-12-01): a `faucet_busy` refusal means nothing was paid; a full queue can reject before
+ * reservation or withdraw an unsigned grant and record its nonce as failed, so "wait
+ * retryAfterSeconds, then sign a higher nonce"; `transfer_failed` is final and unpaid, also a
+ * higher nonce. Every other unfinished answer (the bare 503 "retry with the same nonce", a
+ * gateway error, a lost body, signing_held, daily_cap) keeps the nonce, because its outcome is
+ * unknown. From 2026-11-30 21:00 to 2026-12-02 12:00 UTC Scout re-sent nonce 1796072406699
+ * about 700 times and was never paid (network#2374: a parked nonce can answer busy forever).
+ */
+export function nextClaimNonce(prevNonce, reason, now = Date.now()) {
+  if (!['faucet_busy', 'transfer_failed'].includes(reason)) return String(prevNonce);
+  const prev = Number(prevNonce);
+  return String(Number.isFinite(prev) && prev >= now ? prev + 1 : now);
+}
+
+/**
  * What a claim run should do for one wallet, from its saved state. Pure, for the tests.
  *   rest: the last claim paid (or was refused) less than 24 h ago, counted from that answer;
  *   wait: the faucet asked us to come back later (cooldowns), and that time has not come;

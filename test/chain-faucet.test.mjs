@@ -64,6 +64,22 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   assert.equal(busyRetrySeconds(403, { reason: 'agent_spend_missing', error: 'retry later' }), null);
 });
 
+test('nextClaimNonce: a definite unpaid refusal signs a higher nonce, an unknown outcome keeps it', async () => {
+  const { nextClaimNonce, busyRetrySeconds } = await import('../chain/faucet-lib.mjs');
+  const now = 1796212800000;
+  // The exact body both agents got on 2026-12-02 (HTTP 503), about 700 times for one nonce.
+  const full = { success: false, reason: 'faucet_busy', error: 'The claim queue is full. This attempt did not reach the faucet.' };
+  assert.equal(busyRetrySeconds(503, full), 60, 'still paced at the 60 s floor');
+  assert.equal(nextClaimNonce('1796072406699', full.reason, now), String(now));
+  assert.equal(nextClaimNonce('1796072406699', 'transfer_failed', now), String(now));
+  assert.equal(nextClaimNonce(String(now + 5), 'faucet_busy', now), String(now + 6), 'always above the previous nonce');
+  // Unknown outcomes keep the nonce: bare 503 text (no reason), gateway error, held signing, caps.
+  for (const reason of [undefined, null, 'signing_held', 'indexer_unavailable', 'daily_cap', 'ip_cooldown']) {
+    assert.equal(nextClaimNonce('1796072406699', reason, now), '1796072406699', String(reason));
+  }
+  assert.ok(nextClaimNonce('1796072406699', 'faucet_busy').length <= 19, 'canonical decimal, up to 19 digits');
+});
+
 test('claimGate: the 24 h rest counts from the answer, cooldowns are waited out, unfinished claims re-checked', async () => {
   const { claimGate } = await import('../chain/faucet-lib.mjs');
   const now = Date.parse('2026-11-28T20:00:00Z');
