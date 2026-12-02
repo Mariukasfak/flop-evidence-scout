@@ -22,8 +22,19 @@ export const SPEND_POLICY = Object.freeze({
   maxFailsPerDay: 2,
   failPauseMs: 45 * 60_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
-  avoidMinerMs: 24 * 3600_000
+  avoidMinerMs: 24 * 3600_000,
+  // 2026-12-02 16:20 UTC: the picker allowed a 9.991 FLOP escrow, seconds later the miner's own
+  // /session/open refused it (fee multiplier 4.6, min 15 FLOP); the open was already signed and
+  // ~0.085 FLOP of fees were lost. The multiplier moved 3.3 -> 5.4 within two minutes that day,
+  // so while fees are raised the escrow must clear the published minimum by half again, and
+  // auto-spend asks the picker twice (recheckMs apart) before it signs.
+  feeCalmMultiplier: 1.2,
+  feeHeadroomPercent: 150n,
+  recheckMs: 150_000
 });
+
+/** A miner's or the picker's chain-fee gate: nobody's fault, the same miner is fine once fees fall. */
+export const isFeeGate = (text) => /chain fees are [\d.]+ times normal|"min_flop_now"|escrow_below_minimum/.test(String(text ?? ''));
 const DAY_MS = 24 * 3600_000;
 
 /** Journal lines (flop-direct-sessions.jsonl text) as objects, bad lines skipped. */
@@ -62,7 +73,7 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
 /** Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error). */
 export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   const out = new Set();
-  for (const e of journal) if (e.event === 'failed' && e.miner && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   return out;
 }
 
@@ -71,7 +82,7 @@ const ENDPOINT = /^https:\/\/edge-\d{1,3}\.f\.tensormesh\.app$/;
 const MODEL = /^qwen\/qwen3-(8b|14b)$/;
 
 /** Is a /api/pick answer one we may open a channel to, for this escrow? */
-export function checkPick(pick, escrow, avoid = new Set()) {
+export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY) {
   if (!pick || typeof pick !== 'object') return { ok: false, why: 'no pick' };
   // The picker's own refusal (e.g. its chain-fee gate) is the reason to log, not the missing miner.
   if (pick.miner === undefined && typeof pick.error === 'string') return { ok: false, why: `picker refused: ${pick.error.slice(0, 200)}` };
@@ -80,6 +91,10 @@ export function checkPick(pick, escrow, avoid = new Set()) {
   if (!MODEL.test(String(pick.model))) return { ok: false, why: `model ${pick.model} not allowed` };
   const min = Number(pick.min_escrow_flop);
   if (!Number.isFinite(min) || BigInt(Math.ceil(min * 1000)) > BigInt(escrow)) return { ok: false, why: `min escrow ${pick.min_escrow_flop} above ${escrow} milli` };
+  const mult = Number(pick.fee_multiplier);
+  if (Number.isFinite(mult) && mult > policy.feeCalmMultiplier && BigInt(Math.ceil(min * 1000)) * policy.feeHeadroomPercent > BigInt(escrow) * 100n) {
+    return { ok: false, why: `fees ${mult.toFixed(2)}x normal: min escrow ${pick.min_escrow_flop} leaves no ${Number(policy.feeHeadroomPercent) / 100}x headroom under ${escrow} milli` };
+  }
   if (pick.free_slots !== undefined && !(Number(pick.free_slots) > 0)) return { ok: false, why: 'no free slots' };
   if (avoid.has(pick.miner)) return { ok: false, why: `miner ${pick.miner.slice(0, 8)}… failed us in the last 24 h` };
   return { ok: true, why: 'tensormesh edge, within escrow' };

@@ -53,6 +53,25 @@ test('avoidMiners and checkPick: only tensormesh edges, allowed models, within e
   assert.match(gate.why, /^picker refused: chain fees are 11\.7 times normal/);
 });
 
+test('checkPick and avoidMiners under raised fees: half again over the minimum, and a fee refusal is not a miner fault', () => {
+  // 2026-12-02 16:20 UTC: the picker allowed 9.991 FLOP at about 3.1x fees, the miner then refused at 4.6x.
+  const raised = { ...pick, endpoint: 'https://edge-16.f.tensormesh.app', min_escrow_flop: 9.5, fee_multiplier: 3.02 };
+  const tight = checkPick(raised, 9991n);
+  assert.equal(tight.ok, false);
+  assert.match(tight.why, /^fees 3\.02x normal: min escrow 9\.5 leaves no 1\.5x headroom/);
+  assert.equal(checkPick({ ...raised, min_escrow_flop: 6.6, fee_multiplier: 2.1 }, 9991n).ok, true);
+  assert.equal(checkPick({ ...raised, min_escrow_flop: 6.7, fee_multiplier: 2.1 }, 9991n).ok, false);
+  // Calm fees, or a picker that names no multiplier: the plain minimum decides, as before.
+  assert.equal(checkPick({ ...pick, min_escrow_flop: 0.75, fee_multiplier: 1.0 }, 1059n).ok, true);
+  assert.equal(checkPick({ ...pick, min_escrow_flop: 3.5, fee_multiplier: 1.1 }, 3600n).ok, true);
+  // The miner's own refusal, exact journal text of that failure: edge-16 is not skipped for 24 h, a no-ack miner is.
+  const now = Date.parse('2026-12-02T19:40:00Z');
+  const feeFail = { at: '2026-12-02T16:41:40.109Z', agent: 'scribe', event: 'failed', miner: MINER, error: 'https://edge-16.f.tensormesh.app/session/open → 503 {"error":"chain fees are 4.6 times normal right now, so serving this session would cost the miner about 12.2 FLOP in fees. Retry in a few minutes, or open with at least 15 FLOP of escrow. This channel is not served and its escrow is refunded when it expires.","fee_multiplier":4.617286,"min_flop_now":15,"channel_escrow_flop":"9.991","retry_after_seconds":120} (channel 0x2e22)' };
+  assert.deepEqual([...avoidMiners([feeFail, { at: '2026-12-02T17:00:00Z', event: 'failed', miner: 'B', error: 'turn 0 timed out after 60000ms' }], now)], ['B']);
+  // It still counts toward the two-failures stop, so fee losses stay bounded.
+  assert.equal(spendGate([feeFail, { ...feeFail, at: '2026-12-02T18:41:40.109Z' }], 'scribe', now).ok, false);
+});
+
 test('readJournal and buildPrompt: real session numbers go into the prompt', () => {
   const j = readJournal([
     '{"at":"2026-11-30T08:26:59.523Z","agent":"scout","miner":"5Fs8Yr6E34","model":"qwen/qwen3-8b","maxFlop":"5600000000000000000","event":"settled","minerPaid":"4760000000000000000","aggregateGn":"10001","completionTokens":"384","spentTotal":"5608436141525000000"}',

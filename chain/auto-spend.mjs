@@ -22,7 +22,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, buildPrompt } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -66,14 +66,26 @@ try {
     const gate = spendGate(j, a);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     const avoid = avoidMiners(j);
-    let pick = null; const why = [];
-    for (const model of MODELS) {
-      try {
-        const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
-        const c = checkPick(r.body, escrow, avoid);
-        if (r.status === 200 && c.ok) { pick = r.body; break; }
-        why.push(`${model}: ${r.status} ${c.why}`);
-      } catch (err) { why.push(`${model}: ${err.message}`); }
+    const why = [];
+    const ask = async (models) => {
+      for (const model of models) {
+        try {
+          const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          const c = checkPick(r.body, escrow, avoid);
+          if (r.status === 200 && c.ok) return r.body;
+          why.push(`${model}: ${r.status} ${c.why}`);
+        } catch (err) { why.push(`${model}: ${err.message}`); }
+      }
+      return null;
+    };
+    let pick = await ask(MODELS);
+    // Raised fees swing within minutes (3.3x -> 5.4x in two minutes on 2026-12-02), and the miner
+    // refuses after the open is signed. So the picker must allow the escrow twice in a row.
+    if (pick && !check && Number(pick.fee_multiplier) > SPEND_POLICY.feeCalmMultiplier) {
+      const first = Number(pick.fee_multiplier);
+      await new Promise((r) => setTimeout(r, SPEND_POLICY.recheckMs));
+      pick = await ask([pick.model]);
+      if (!pick) why.unshift(`fees were ${first.toFixed(2)}x, second look ${SPEND_POLICY.recheckMs / 1000} s later refused`);
     }
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     console.log(`${a}: free ${flop(free[a])} FLOP -> escrow ${Number(escrow) / 1000} FLOP to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
