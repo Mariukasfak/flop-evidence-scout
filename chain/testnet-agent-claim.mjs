@@ -35,10 +35,13 @@ import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor, lastSettledAt, next
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const DAY_MS = 24 * 3600 * 1000;
-const MAX_POSTS = 40;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const args = process.argv.slice(2);
+// faucet-claims.ps1 runs both agents side by side with --max-posts 50, so each wallet's open
+// claim is tried about once a minute through most of every hour (2026-12-02: the queue was full
+// all day and the old one-after-the-other runs covered each wallet 40 minutes of every 120).
+const MAX_POSTS = Math.min(Math.max(Number(opt(args, 'max-posts', 40)) || 40, 1), 58);
 const agent = opt(args, 'agent', 'scout');
 const check = args.includes('--check');
 if (!['scout', 'scribe'].includes(agent)) { console.log('agent must be scout or scribe'); process.exit(2); }
@@ -105,12 +108,20 @@ const sign = (n) => u8aToHex(signer.sign(stringToU8a(`flop-faucet-agent/v1|${GEN
 let signature = sign(nonce);
 
 // Record the nonce BEFORE sending: a lost answer is re-checked with the same nonce.
-const firstAt = prev && !prevFinal ? prev.at : new Date().toISOString();
-const saveSent = () => {
-  state[agent] = { at: firstAt, nonce, address, result: 'sent' };
+// Both agents' runs share the state file and may run at once: re-read it and replace only this
+// agent's entry (written to a temp file, then renamed), so neither run writes back a stale copy
+// of the other's entry.
+function saveMine(entry) {
+  let fresh = {};
+  try { fresh = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
+  fresh[agent] = entry;
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-};
+  const tmp = `${stateFile}.${agent}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fresh, null, 2));
+  try { fs.renameSync(tmp, stateFile); } catch { fs.writeFileSync(stateFile, JSON.stringify(fresh, null, 2)); fs.rmSync(tmp, { force: true }); }
+}
+const firstAt = prev && !prevFinal ? prev.at : new Date().toISOString();
+const saveSent = () => saveMine({ at: firstAt, nonce, address, result: 'sent' });
 saveSent();
 
 async function post() {
@@ -141,9 +152,8 @@ const txHash = body?.txHash ?? body?.tx ?? null;
 // address_cooldown: this wallet was already paid in the last 24 h (an earlier claim), a final answer.
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : body?.reason === 'address_cooldown' ? 'refused' : status >= 400 && status < 500 && status !== 429 ? 'refused' : 'sent';
 const now = new Date().toISOString();
-state[agent] = { ...state[agent], result, status, txHash, reason: body?.reason ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
-  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null };
-fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+saveMine({ at: firstAt, nonce, address, result, status, txHash, reason: body?.reason ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
+  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null });
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
 console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
