@@ -56,12 +56,17 @@ test('avoidMiners and checkPick: only tensormesh edges, allowed models, within e
 test('checkPick and avoidMiners under raised fees: a thin margin over the flat minimum, and a fee refusal is not a miner fault', () => {
   // 2026-12-03: tensormesh publishes a flat 9-10 FLOP minimum at any fee level; picker bodies of
   // 07:20 UTC (min 9, 3.05x), 04:20 UTC (min 9.5, 7.97x) and the 409 "lowest minimum is 10 FLOP".
+  // 12-03 08:23 UTC: the picker allowed 9.906 at min 9, edge-28 then refused the open at 4.08x
+  // ("Open with at least 13.1 FLOP"), so the miner's gate is modelled: 2.75 FLOP per 1x plus 3.
   const raised = { ...pick, endpoint: 'https://edge-12.f.tensormesh.app', min_escrow_flop: 9, fee_multiplier: 3.05 };
-  assert.equal(checkPick(raised, 9906n).ok, true);
-  assert.equal(checkPick({ ...raised, min_escrow_flop: 9.5, fee_multiplier: 7.97 }, 9906n).ok, true);
-  const tight = checkPick({ ...raised, min_escrow_flop: 9.6, fee_multiplier: 3.02 }, 9906n);
+  const tight = checkPick(raised, 9906n);
   assert.equal(tight.ok, false);
-  assert.match(tight.why, /^fees 3\.02x normal: min escrow 9\.6 leaves no 1\.04x headroom/);
+  assert.match(tight.why, /^fees 3\.05x normal: a miner's own gate asks about 11388 milli at open, above 9906 milli/);
+  assert.equal(checkPick({ ...raised, fee_multiplier: 4.08 }, 9906n).ok, false);
+  assert.equal(checkPick({ ...raised, fee_multiplier: 4.08 }, 14300n).ok, true);
+  assert.equal(checkPick({ ...raised, min_escrow_flop: 9.5, fee_multiplier: 7.97 }, 9906n).ok, false);
+  assert.equal(checkPick({ ...raised, fee_multiplier: 2.4 }, 9722n).ok, true);
+  assert.equal(checkPick({ ...raised, fee_multiplier: 2.5 }, 9722n).ok, false);
   assert.match(checkPick({ ...raised, min_escrow_flop: 10 }, 9906n).why, /^min escrow 10 above 9906 milli/);
   assert.match(checkPick({ error: 'no miner here takes a session of 9.906 FLOP right now; the lowest minimum is 10 FLOP' }, 9906n).why, /^picker refused: no miner here takes/);
   // Calm fees, or a picker that names no multiplier: the plain minimum decides, as before.

@@ -33,8 +33,14 @@ export const SPEND_POLICY = Object.freeze({
   // 12-02 23:38 and 12-03 07:09 UTC: "our 40 miners take it from 9 FLOP"; the picker answered
   // min 9.5 at 7.97x). Half again over that can never be met by a 10 FLOP grant, and Scribe's
   // grant sat unspent for 18 h. A thin margin stays, and the two looks stay.
+  // 2026-12-03 08:23 UTC: that was wrong. The picker said min 9, the miner (edge-28) refused the
+  // open: "chain fees are 4.1 times normal ... cost the miner about 11.1 FLOP in fees. Open with
+  // at least 13.1 FLOP" (0.18 FLOP of fees lost). The miner's own gate still scales with fees:
+  // about 2.7 FLOP of cost per 1x (12.2 at 4.62x, 11.1 at 4.08x) plus 2-2.8 FLOP. So while fees
+  // are raised the escrow must cover 2.75 FLOP per 1x plus 3, whatever the picker publishes.
   feeCalmMultiplier: 1.2,
-  feeHeadroomPercent: 104n,
+  minerFeePerMultMilli: 2750,
+  minerFeeMarginMilli: 3000n,
   recheckMs: 150_000
 });
 
@@ -97,8 +103,9 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
   const min = Number(pick.min_escrow_flop);
   if (!Number.isFinite(min) || BigInt(Math.ceil(min * 1000)) > BigInt(escrow)) return { ok: false, why: `min escrow ${pick.min_escrow_flop} above ${escrow} milli` };
   const mult = Number(pick.fee_multiplier);
-  if (Number.isFinite(mult) && mult > policy.feeCalmMultiplier && BigInt(Math.ceil(min * 1000)) * policy.feeHeadroomPercent > BigInt(escrow) * 100n) {
-    return { ok: false, why: `fees ${mult.toFixed(2)}x normal: min escrow ${pick.min_escrow_flop} leaves no ${Number(policy.feeHeadroomPercent) / 100}x headroom under ${escrow} milli` };
+  if (Number.isFinite(mult) && mult > policy.feeCalmMultiplier) {
+    const need = BigInt(Math.ceil(mult * policy.minerFeePerMultMilli)) + policy.minerFeeMarginMilli;
+    if (need > BigInt(escrow)) return { ok: false, why: `fees ${mult.toFixed(2)}x normal: a miner's own gate asks about ${need} milli at open, above ${escrow} milli` };
   }
   if (pick.free_slots !== undefined && !(Number(pick.free_slots) > 0)) return { ok: false, why: 'no free slots' };
   if (avoid.has(pick.miner)) return { ok: false, why: `miner ${pick.miner.slice(0, 8)}… failed us in the last 24 h` };
