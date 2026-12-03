@@ -28,8 +28,13 @@ export const SPEND_POLICY = Object.freeze({
   // ~0.085 FLOP of fees were lost. The multiplier moved 3.3 -> 5.4 within two minutes that day,
   // so while fees are raised the escrow must clear the published minimum by half again, and
   // auto-spend asks the picker twice (recheckMs apart) before it signs.
+  // 2026-12-03: since 12-02 ~21:00 UTC tensormesh no longer scales the minimum with the fee
+  // multiplier; it publishes a flat 9-10 FLOP at any fee level (operator, network#1884,
+  // 12-02 23:38 and 12-03 07:09 UTC: "our 40 miners take it from 9 FLOP"; the picker answered
+  // min 9.5 at 7.97x). Half again over that can never be met by a 10 FLOP grant, and Scribe's
+  // grant sat unspent for 18 h. A thin margin stays, and the two looks stay.
   feeCalmMultiplier: 1.2,
-  feeHeadroomPercent: 150n,
+  feeHeadroomPercent: 104n,
   recheckMs: 150_000
 });
 

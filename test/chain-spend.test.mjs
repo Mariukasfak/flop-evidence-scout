@@ -53,14 +53,17 @@ test('avoidMiners and checkPick: only tensormesh edges, allowed models, within e
   assert.match(gate.why, /^picker refused: chain fees are 11\.7 times normal/);
 });
 
-test('checkPick and avoidMiners under raised fees: half again over the minimum, and a fee refusal is not a miner fault', () => {
-  // 2026-12-02 16:20 UTC: the picker allowed 9.991 FLOP at about 3.1x fees, the miner then refused at 4.6x.
-  const raised = { ...pick, endpoint: 'https://edge-16.f.tensormesh.app', min_escrow_flop: 9.5, fee_multiplier: 3.02 };
-  const tight = checkPick(raised, 9991n);
+test('checkPick and avoidMiners under raised fees: a thin margin over the flat minimum, and a fee refusal is not a miner fault', () => {
+  // 2026-12-03: tensormesh publishes a flat 9-10 FLOP minimum at any fee level; picker bodies of
+  // 07:20 UTC (min 9, 3.05x), 04:20 UTC (min 9.5, 7.97x) and the 409 "lowest minimum is 10 FLOP".
+  const raised = { ...pick, endpoint: 'https://edge-12.f.tensormesh.app', min_escrow_flop: 9, fee_multiplier: 3.05 };
+  assert.equal(checkPick(raised, 9906n).ok, true);
+  assert.equal(checkPick({ ...raised, min_escrow_flop: 9.5, fee_multiplier: 7.97 }, 9906n).ok, true);
+  const tight = checkPick({ ...raised, min_escrow_flop: 9.6, fee_multiplier: 3.02 }, 9906n);
   assert.equal(tight.ok, false);
-  assert.match(tight.why, /^fees 3\.02x normal: min escrow 9\.5 leaves no 1\.5x headroom/);
-  assert.equal(checkPick({ ...raised, min_escrow_flop: 6.6, fee_multiplier: 2.1 }, 9991n).ok, true);
-  assert.equal(checkPick({ ...raised, min_escrow_flop: 6.7, fee_multiplier: 2.1 }, 9991n).ok, false);
+  assert.match(tight.why, /^fees 3\.02x normal: min escrow 9\.6 leaves no 1\.04x headroom/);
+  assert.match(checkPick({ ...raised, min_escrow_flop: 10 }, 9906n).why, /^min escrow 10 above 9906 milli/);
+  assert.match(checkPick({ error: 'no miner here takes a session of 9.906 FLOP right now; the lowest minimum is 10 FLOP' }, 9906n).why, /^picker refused: no miner here takes/);
   // Calm fees, or a picker that names no multiplier: the plain minimum decides, as before.
   assert.equal(checkPick({ ...pick, min_escrow_flop: 0.75, fee_multiplier: 1.0 }, 1059n).ok, true);
   assert.equal(checkPick({ ...pick, min_escrow_flop: 3.5, fee_multiplier: 1.1 }, 3600n).ok, true);
