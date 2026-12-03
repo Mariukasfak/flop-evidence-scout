@@ -102,6 +102,18 @@ test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async
   assert.equal(retryAtFor(429, {}, now), null);
 });
 
+test('gateWaitMs: a rest or cooldown ending before the next hourly run is waited out, longer ones are not', async () => {
+  const { gateWaitMs } = await import('../chain/faucet-lib.mjs');
+  const now = Date.parse('2026-12-03T13:00:02Z');
+  assert.equal(gateWaitMs({ action: 'wait', until: '2026-12-03T13:10:32.556Z' }, now), 630_556);
+  assert.equal(gateWaitMs({ action: 'rest', until: '2026-12-03T13:10:37.404Z' }, now), 635_404);
+  assert.equal(gateWaitMs({ action: 'rest', until: '2026-12-03T14:30:00Z' }, now), null, 'the next run handles it');
+  assert.equal(gateWaitMs({ action: 'wait', until: '2026-12-03T12:59:00Z' }, now), 0);
+  assert.equal(gateWaitMs({ action: 'recheck', nonce: '7' }, now), null);
+  assert.equal(gateWaitMs({ action: 'new' }, now), null);
+  assert.equal(gateWaitMs({ action: 'wait' }, now), null);
+});
+
 test('claimGate: an agent_spend_missing refusal ends its rest once the wallet settled a session after it', async () => {
   const { claimGate, lastSettledAt } = await import('../chain/faucet-lib.mjs');
   const refused = { result: 'refused', reason: 'agent_spend_missing', at: '2026-11-28T18:07:15.369Z', doneAt: '2026-11-30T05:14:38.663Z', nonce: '1' };

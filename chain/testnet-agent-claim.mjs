@@ -30,7 +30,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds, claimGate, retryAtFor, lastSettledAt, nextClaimNonce } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, gateWaitMs, retryAtFor, lastSettledAt, nextClaimNonce } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -70,7 +70,18 @@ try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first
 const prev = state[agent];
 let sessions = '';
 try { sessions = fs.readFileSync(path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl'), 'utf8'); } catch { /* no sessions yet */ }
-const gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+let gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+// A rest or cooldown that ends before the next hourly run is waited out here (2026-12-03: the
+// grant otherwise slid up to an hour later every day); the POST budget shrinks by the wait so the
+// run still ends within the hour and the task's 80 min limit.
+let posts = MAX_POSTS;
+const early = check ? null : gateWaitMs(gate);
+if (early !== null) {
+  console.log(`${agent} ${address}: ${gate.action === 'rest' ? 'the 24 h rest' : `the faucet's ${prev.reason ?? 'retry later'}`} ends ${gate.until}; waiting ${Math.round(early / 1000)} s in this run`);
+  await sleep(early + 5000);
+  posts = Math.max(MAX_POSTS - Math.ceil((early + 5000) / 60_000), 5);
+  gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+}
 if (gate.why) console.log(`${agent} ${address}: last claim was refused (${prev.reason}) at ${prev.doneAt}; ${gate.why}, so one new request`);
 if (gate.action === 'rest') {
   console.log(`${agent} ${address}: last claim ended ${prev.result} at ${prev.doneAt ?? prev.at}; next one after ${gate.until}; nothing sent`); process.exit(0);
@@ -140,7 +151,7 @@ let answer;
 for (let attempt = 1; ; attempt++) {
   answer = await post();
   const wait = answer.error ? null : busyRetrySeconds(answer.status, answer.body);
-  if (wait === null || attempt >= MAX_POSTS) break;
+  if (wait === null || attempt >= posts) break;
   const rotate = nextClaimNonce(nonce, answer.body?.reason) !== nonce;
   console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
   await sleep(wait * 1000);

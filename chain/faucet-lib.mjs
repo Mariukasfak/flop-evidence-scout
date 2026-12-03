@@ -111,6 +111,17 @@ export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000, lastSpe
   return { action: 'recheck', nonce: prev.nonce };
 }
 
+/**
+ * Milliseconds to wait when a claimGate 'rest' or 'wait' ends within maxMs, else null. The claim
+ * task starts hourly, so a rest ending at 13:10 was first tried at 14:00 and every daily grant
+ * slid up to an hour later (2026-12-03); a run that waits out a short rest keeps the time.
+ */
+export function gateWaitMs(gate, now = Date.now(), maxMs = 58 * 60_000) {
+  if (!['rest', 'wait'].includes(gate?.action)) return null;
+  const ms = Date.parse(gate.until ?? '') - now;
+  return Number.isFinite(ms) && ms <= maxMs ? Math.max(ms, 0) : null;
+}
+
 /** Time of the agent's newest settled session in flop-direct-sessions.jsonl text, or null. */
 export function lastSettledAt(jsonl, agent) {
   let last = null;
