@@ -57,6 +57,24 @@ test('rpcSync: in sync within 30 blocks of the indexer, otherwise behind', async
   await assert.rejects(SIGNALS.rpcSync(fake(240_100, null, false)), /height unknown/);
 });
 
+test('runtimeSpec: name and spec version from state_getRuntimeVersion; a bad answer is no answer', async () => {
+  const rpc = (result) => async (url, init) => {
+    assert.equal(JSON.parse(init.body).method, 'state_getRuntimeVersion');
+    return { status: 200, body: { jsonrpc: '2.0', id: 1, result } };
+  };
+  assert.equal(await SIGNALS.runtimeSpec(rpc({ specName: 'flop-testnet', specVersion: 1014047, implVersion: 0 })), 'flop-testnet 1014047');
+  await assert.rejects(SIGNALS.runtimeSpec(rpc(undefined)), /no runtime version/);
+  await assert.rejects(SIGNALS.runtimeSpec(async () => ({ status: 200, body: { error: { code: -32000, message: 'busy' } } })), /no runtime version/);
+});
+
+test('rewardGuidance: the faucet text that says what earns vouchers, whitespace-normalized', async () => {
+  const limits = (g) => async () => ({ status: 200, body: { faucet: { agent: { rewardGuidance: g } } } });
+  const g = 'Spend Testnet FLOP on inference from an independent miner.\n During the voucher campaign, your account earns Agent vouchers when the payment settles.';
+  assert.equal(await SIGNALS.rewardGuidance(limits(g)), g.replace(/\s+/g, ' '));
+  await assert.rejects(SIGNALS.rewardGuidance(limits(undefined)), /no rewardGuidance/);
+  await assert.rejects(SIGNALS.rewardGuidance(async () => ({ status: 503, body: { error: 'busy' } })), /no rewardGuidance/);
+});
+
 test('modelsListed: a stable yes/no, so a moving model count never raises an alarm', async () => {
   const list = (n) => async () => ({ status: 200, body: { data: Array(n).fill({}) } });
   assert.equal(await SIGNALS.modelsListed(list(8)), 'some models listed');

@@ -89,6 +89,26 @@ export const SIGNALS = {
     if (!Number.isInteger(rpcFinalized) || !Number.isInteger(indexer)) throw new Error('height unknown');
     return indexer - rpcFinalized <= 30 ? 'in sync' : `behind${syncing ? ' (syncing)' : ''}`;
   },
+  // The Testnet runtime spec. Spend gates and the installed SDK's supported range were
+  // measured on one spec; a spec change re-measures them first (mistakes log #25, #35:
+  // 1014042 and 1014047 were only noticed through an SDK bump).
+  runtimeSpec: async (get = json) => {
+    const r = await get('https://testnet.flop.network/', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'state_getRuntimeVersion', params: [] })
+    });
+    const v = r.body?.result;
+    if (!v?.specName || !Number.isInteger(v.specVersion)) throw new Error('no runtime version');
+    return `${v.specName} ${v.specVersion}`;
+  },
+  // What the faucet says earns Agent vouchers. The announced "no self-mining" rule
+  // (@flop_labs 2026-12-02) would change who an agent may pay; this text is where the
+  // faucet states it, so any change to it is read in full before the next spend.
+  rewardGuidance: async (get = json) => {
+    const r = await get('https://faucet.flop.network/limits'); const g = r.body?.faucet?.agent?.rewardGuidance;
+    if (typeof g !== 'string' || g.length < 20) throw new Error('no rewardGuidance');
+    return g.replace(/\s+/g, ' ').trim().slice(0, 600);
+  },
   releases: async (get = json) => { const r = await get('https://api.github.com/repos/flop-labs/network/releases?per_page=3'); if (!Array.isArray(r.body)) throw new Error('no list'); return r.body.map((x) => x.tag_name).join(' '); },
 };
 
