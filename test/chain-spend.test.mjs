@@ -103,24 +103,24 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   assert.ok(Number(p20.reserveMilli) >= (0.176 + 1.470 * 20.26 / 100.66) * 1.3 * 1000);
   assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9205n);
   // Just under the ceiling the slack is cut at the ceiling, and both agents still clear tensormesh's 8 FLOP minimum.
-  // auto-spend enters at 30x or lower: the plan a third above that is not cut by the ceiling.
+  // auto-spend enters at 40x or lower: the plan a third above that is not cut by the ceiling.
   const enter = feePlan(SPEND_POLICY.enterMultiplier);
-  assert.equal(SPEND_POLICY.enterMultiplier, 30);
-  assert.equal(enter.planMult, 40);
+  assert.equal(SPEND_POLICY.enterMultiplier, 40);
+  assert.equal(enter.planMult, 52);
   assert.ok(enter.planMult <= SPEND_POLICY.maxChainMultiplier);
-  assert.equal(enter.openMilli, 300n);
-  assert.equal(enter.reserveMilli, 1060n);
-  const p39 = feePlan(39.9);
+  assert.equal(enter.openMilli, 390n);
+  assert.equal(enter.reserveMilli, 1360n);
+  const p39 = feePlan(51.9);
   assert.equal(p39.ok, true);
-  assert.equal(p39.planMult, 40);
-  assert.equal(p39.reserveMilli, 1060n);
-  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p39.reserveMilli), 8962n);
-  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p39.reserveMilli), 9299n);
+  assert.equal(p39.planMult, 52);
+  assert.equal(p39.reserveMilli, 1360n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p39.reserveMilli), 8662n);
+  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p39.reserveMilli), 8999n);
   // 09:20 UTC that day the chain stood at 188.24x: nothing is signed, and the log says what an open would burn.
   const high = feePlan(188.241676);
   assert.equal(high.ok, false);
-  assert.match(high.why, /^chain fees 188\.2x normal, above the 40x ceiling \(our open alone would burn about 1725 milli\)/);
-  assert.equal(feePlan(40.01).ok, false);
+  assert.match(high.why, /^chain fees 188\.2x normal, above the 52x ceiling \(our open alone would burn about 1725 milli\)/);
+  assert.equal(feePlan(52.01).ok, false);
   for (const bad of [NaN, undefined, null, 0, -3, 'x']) assert.equal(feePlan(bad).ok, false, `multiplier ${bad} is unknown`);
   // A 1 FLOP starter grant cannot carry a raised-fee reserve: no escrow, so no session.
   assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, p20.reserveMilli), null);
