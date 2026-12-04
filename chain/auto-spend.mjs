@@ -64,19 +64,42 @@ try {
       return { bal, mult };
     } finally { await api.disconnect(); }
   };
+  // The multiplier saws: a minute or two of climbing, then a drop to its low (2026-12-04:
+  // 16x-740x, a dip under 30x every few minutes). One look per run met a dip a third of the
+  // time, so a run that has something to spend watches the chain for a dip instead.
+  const waitCalm = async () => {
+    const { api } = await connect(cfg);
+    try {
+      const until = Date.now() + SPEND_POLICY.calmWaitMs;
+      let low = Infinity; let last = NaN;
+      for (;;) {
+        try { last = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { last = NaN; }
+        if (Number.isFinite(last) && last > 0) low = Math.min(low, last);
+        if (last > 0 && last <= SPEND_POLICY.enterMultiplier) return { ok: true, mult: last };
+        if (Date.now() >= until) return { ok: false, low, last };
+        await new Promise((r) => setTimeout(r, SPEND_POLICY.calmPollMs));
+      }
+    } finally { await api.disconnect(); }
+  };
   const free = {};
 
   for (const a of agents) {
     const now = await read(a);
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
-    const plan = feePlan(now.mult);
-    if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
-    const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
-    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const j = journal();
     const gate = spendGate(j, a);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
+    let mult = now.mult;
+    if (!check && !(mult > 0 && mult <= SPEND_POLICY.enterMultiplier)) {
+      const calm = await waitCalm();
+      if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${SPEND_POLICY.enterMultiplier}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
+      mult = calm.mult;
+    }
+    const plan = feePlan(mult);
+    if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
+    const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
+    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const avoid = avoidMiners(j);
     const why = [];
     const ask = async (models) => {

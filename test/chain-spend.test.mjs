@@ -90,17 +90,26 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   }
   const calm = feePlan(1.0);
   assert.equal(calm.ok, true);
-  assert.equal(calm.reserveMilli, 300n, 'calm fees keep the old 0.3 reserve');
-  assert.equal(escrowMilli(10_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 10059n);
+  assert.equal(calm.planMult, 11);
+  assert.equal(calm.reserveMilli, 335n, 'calm fees: close to the old 0.3 reserve');
+  assert.equal(escrowMilli(10_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 10024n);
+  assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 1024n, 'a 1 FLOP starter grant still fits in calm fees');
   const p20 = feePlan(20.26);
   assert.equal(p20.ok, true);
   assert.equal(p20.openMilli, 213n);
-  assert.ok(Math.abs(p20.planMult - 26.338) < 0.001);
-  assert.equal(p20.reserveMilli, 719n);
+  assert.ok(Math.abs(p20.planMult - 30.26) < 0.001);
+  assert.equal(p20.reserveMilli, 817n);
   // The reserve pays a forceOpen and a timeout at the measured prices even if fees rise by 30%.
   assert.ok(Number(p20.reserveMilli) >= (0.176 + 1.470 * 20.26 / 100.66) * 1.3 * 1000);
-  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9303n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9205n);
   // Just under the ceiling the slack is cut at the ceiling, and both agents still clear tensormesh's 8 FLOP minimum.
+  // auto-spend enters at 30x or lower: the plan a third above that is not cut by the ceiling.
+  const enter = feePlan(SPEND_POLICY.enterMultiplier);
+  assert.equal(SPEND_POLICY.enterMultiplier, 30);
+  assert.equal(enter.planMult, 40);
+  assert.ok(enter.planMult <= SPEND_POLICY.maxChainMultiplier);
+  assert.equal(enter.openMilli, 300n);
+  assert.equal(enter.reserveMilli, 1060n);
   const p39 = feePlan(39.9);
   assert.equal(p39.ok, true);
   assert.equal(p39.planMult, 40);

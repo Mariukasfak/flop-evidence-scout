@@ -47,7 +47,13 @@ export const SPEND_POLICY = Object.freeze({
   buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
   buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
   maxChainMultiplier: 40,
-  multiplierSlack: 1.3
+  // auto-spend waits inside a run for the multiplier to dip to enterMultiplier or lower; a third
+  // on top of it (multiplierSlack) still fits under the ceiling.
+  enterMultiplier: 30,
+  calmWaitMs: 8 * 60_000,
+  calmPollMs: 6_000,
+  multiplierSlack: 1.3,
+  multiplierRoom: 10
 });
 
 /**
@@ -59,7 +65,9 @@ export function feePlan(chainMult, policy = SPEND_POLICY) {
   if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
   const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * policy.buyerOpenFeePerMult));
   if (m > policy.maxChainMultiplier) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${policy.maxChainMultiplier}x ceiling (our open alone would burn about ${open} milli)` };
-  const planMult = Math.min(policy.maxChainMultiplier, m * policy.multiplierSlack);
+  // Room for the climb between this look and the signature a few blocks later (+3% a block):
+  // a third, and never less than 10x, so a look at the bottom of a dip is not refused seconds later.
+  const planMult = Math.min(policy.maxChainMultiplier, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
   const need = 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
   return { ok: true, why: `chain fees ${m.toFixed(1)}x`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
