@@ -53,6 +53,8 @@ const prompt = opt('prompt', 'In one sentence, what does a compute channel settl
 const maxTokens = Number(opt('max-tokens', '64'));
 if (!miner || !endpoint) { console.log('need --miner <ss58> and --endpoint https://…'); process.exit(1); }
 if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 2048) { console.log('--max-tokens must be 1..2048'); process.exit(1); }
+const maxFeeMult = opt('max-fee-mult') === undefined ? undefined : Number(opt('max-fee-mult'));
+if (maxFeeMult !== undefined && !(maxFeeMult > 0)) { console.log('--max-fee-mult must be a positive number'); process.exit(1); }
 // Scored phase (vouchers live since testnet block 448,896, @flop_labs 2026-11-30): an agent's
 // voucher equals the escrow it spends in a settled session, so --scored lifts the 0.1 FLOP
 // rehearsal cap to 9.5 FLOP and keeps FEE_RESERVE free for open and settle fees.
@@ -79,8 +81,14 @@ const free = async () => (await api.query.system.account(signer.address)).data.f
 const before = await free();
 console.log(`${new Date().toISOString()} ${agent} ${signer.address} free ${before} escrow ${maxFlop} model ${model} miner ${miner} (${chainInfo.chain})`);
 if (before < maxFlop + FEE_RESERVE) { console.log(`free ${before} is below escrow ${maxFlop} + fee reserve ${FEE_RESERVE}: nothing signed`); await api.disconnect(); process.exit(1); }
+// --max-fee-mult: the chain fee multiplier the caller sized its fee reserve for. Our own open
+// costs about 0.009 FLOP per 1x since runtime 1014047 (0.78 FLOP at 100x) and the multiplier
+// moves within blocks, so it is read once more here, right before signing.
+let feeMult = null;
+try { feeMult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { /* stays unknown */ }
+if (maxFeeMult !== undefined && !(feeMult !== null && feeMult <= maxFeeMult)) { console.log(`chain fee multiplier ${feeMult ?? 'unknown'} is above the allowed ${maxFeeMult}: nothing signed`); await api.disconnect(); process.exit(1); }
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
-log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString() });
+log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
 
 let exit = 0;
 try {

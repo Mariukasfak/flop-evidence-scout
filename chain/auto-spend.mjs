@@ -11,7 +11,9 @@
  * (flop.tensormesh.app/api/pick, operator invites outside buyers in flop-labs/network#1884)
  * for its freest miner, check the answer (tensormesh edge, allowed model, min escrow, not a
  * miner that failed us in 24 h), and run one direct-session.mjs --scored session with
- * escrow = free - reserve, --max-tokens 384, lifetime 1200 s. direct-session.mjs logs the
+ * escrow = free - reserve, --max-tokens 384, lifetime 1200 s. The reserve follows the chain
+ * fee multiplier (spend-lib feePlan: our own open and refund fees scale with it since runtime
+ * 1014047), and above its ceiling nothing is signed. direct-session.mjs logs the
  * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
  *
  * Testnet only: refuses unless the network file is testnet with the pinned genesis.
@@ -22,7 +24,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -49,19 +51,29 @@ const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'u
 
 let exit = 0;
 try {
-  // Balances first, then let go of the RPC: each session opens its own connection.
-  const free = {};
-  const { api } = await connect(cfg);
-  try {
-    for (const a of agents) {
+  // Balance and chain fee multiplier per agent, read just before its turn (the first agent's
+  // session can take 20 minutes and the multiplier moves within blocks), then let go of the
+  // RPC: each session opens its own connection.
+  const read = async (a) => {
+    const { api } = await connect(cfg);
+    try {
       const s = await agentSigner(a);
-      free[a] = (await api.query.system.account(s.address)).data.free.toBigInt();
-    }
-  } finally { await api.disconnect(); }
+      const bal = (await api.query.system.account(s.address)).data.free.toBigInt();
+      let mult = NaN;
+      try { mult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { /* unknown: feePlan refuses */ }
+      return { bal, mult };
+    } finally { await api.disconnect(); }
+  };
+  const free = {};
 
   for (const a of agents) {
-    const escrow = escrowMilli(free[a]);
-    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
+    const now = await read(a);
+    free[a] = now.bal;
+    if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
+    const plan = feePlan(now.mult);
+    if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
+    const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
+    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const j = journal();
     const gate = spendGate(j, a);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
@@ -78,27 +90,24 @@ try {
       }
       return null;
     };
-    let pick = await ask(MODELS);
-    // Raised fees swing within minutes (3.3x -> 5.4x in two minutes on 2026-12-02), and the miner
-    // refuses after the open is signed. So the picker must allow the escrow twice in a row.
-    if (pick && !check && Number(pick.fee_multiplier) > SPEND_POLICY.feeCalmMultiplier) {
-      const first = Number(pick.fee_multiplier);
-      await new Promise((r) => setTimeout(r, SPEND_POLICY.recheckMs));
-      pick = await ask([pick.model]);
-      if (!pick) why.unshift(`fees were ${first.toFixed(2)}x, second look ${SPEND_POLICY.recheckMs / 1000} s later refused`);
-    }
+    // Since runtime 1014047 the miner's gate no longer moves with chain fees (spend-lib), so one
+    // look at the picker is enough; direct-session.mjs reads the multiplier once more itself
+    // and signs nothing above the one the reserve was sized for.
+    const pick = await ask(MODELS);
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
-    console.log(`${a}: free ${flop(free[a])} FLOP -> escrow ${Number(escrow) / 1000} FLOP to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(escrow) / 1000} FLOP to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       '--via', 'force', '--lifetime', '1200', '--escrow-milli', String(escrow), '--scored', '--max-tokens', '384',
-      '--prompt', buildPrompt(j)
+      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 35 * 60_000 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
-    const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below/.test(l)).slice(0, 12);
+    const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed/.test(l)).slice(0, 12);
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
-    if (r.status !== 0) exit = 2;
+    // One agent at a time: after anything but a settle the other agent waits for the next run,
+    // so a path that just broke costs one open fee, not two.
+    if (r.status !== 0) { exit = 2; break; }
   }
 } catch (err) {
   console.log(`auto-spend stopped: ${err.message}`); exit = 2;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, buildPrompt, MILLI } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -58,15 +58,16 @@ test('checkPick and avoidMiners under raised fees: a thin margin over the flat m
   // 07:20 UTC (min 9, 3.05x), 04:20 UTC (min 9.5, 7.97x) and the 409 "lowest minimum is 10 FLOP".
   // 12-03 08:23 UTC: the picker allowed 9.906 at min 9, edge-28 then refused the open at 4.08x
   // ("Open with at least 13.1 FLOP"), so the miner's gate is modelled: 2.75 FLOP per 1x plus 3.
+  // 12-04: runtime 1014047 caps the miner's evidence fee at 0.012 FLOP, so that model is gone
+  // and the picker's minimum decides at any multiplier. Picker body of 12-04 09:01 UTC
+  // (edge-39, min 8, 36.9x); the same miner settled 24 of 25 sessions of 8-9.7 FLOP that hour.
   const raised = { ...pick, endpoint: 'https://edge-12.f.tensormesh.app', min_escrow_flop: 9, fee_multiplier: 3.05 };
-  const tight = checkPick(raised, 9906n);
-  assert.equal(tight.ok, false);
-  assert.match(tight.why, /^fees 3\.05x normal: a miner's own gate asks about 11388 milli at open, above 9906 milli/);
-  assert.equal(checkPick({ ...raised, fee_multiplier: 4.08 }, 9906n).ok, false);
-  assert.equal(checkPick({ ...raised, fee_multiplier: 4.08 }, 14300n).ok, true);
-  assert.equal(checkPick({ ...raised, min_escrow_flop: 9.5, fee_multiplier: 7.97 }, 9906n).ok, false);
-  assert.equal(checkPick({ ...raised, fee_multiplier: 2.4 }, 9722n).ok, true);
-  assert.equal(checkPick({ ...raised, fee_multiplier: 2.5 }, 9722n).ok, false);
+  assert.equal(checkPick(raised, 9906n).ok, true);
+  assert.equal(checkPick({ ...raised, fee_multiplier: 4.08 }, 9906n).ok, true);
+  assert.equal(checkPick({ ...raised, min_escrow_flop: 9.5, fee_multiplier: 7.97 }, 9906n).ok, true);
+  const today = { model: 'qwen/qwen3-8b', miner: '5CXjZWqHyo836Cxskk3Y7QtYfxaHx87XiMW6uMC8tvVK1vHw', endpoint: 'https://edge-39.f.tensormesh.app', max_flop: 10.05, min_escrow_flop: 8, free_slots: 12, in_progress: 4, fee_multiplier: 36.9059339 };
+  assert.equal(checkPick(today, 8799n).ok, true);
+  assert.match(checkPick(today, 7999n).why, /^min escrow 8 above 7999 milli/);
   assert.match(checkPick({ ...raised, min_escrow_flop: 10 }, 9906n).why, /^min escrow 10 above 9906 milli/);
   assert.match(checkPick({ error: 'no miner here takes a session of 9.906 FLOP right now; the lowest minimum is 10 FLOP' }, 9906n).why, /^picker refused: no miner here takes/);
   // Calm fees, or a picker that names no multiplier: the plain minimum decides, as before.
@@ -78,6 +79,42 @@ test('checkPick and avoidMiners under raised fees: a thin margin over the flat m
   assert.deepEqual([...avoidMiners([feeFail, { at: '2026-12-02T17:00:00Z', event: 'failed', miner: 'B', error: 'turn 0 timed out after 60000ms' }], now)], ['B']);
   // It still counts toward the two-failures stop, so fee losses stay bounded.
   assert.equal(spendGate([feeFail, { ...feeFail, at: '2026-12-02T18:41:40.109Z' }], 'scribe', now).ok, false);
+});
+
+test('feePlan: our own open fee grows with the chain multiplier; reserve covers open plus refund, nothing above the ceiling', () => {
+  // Measured on Testnet 2026-12-04 (runtime 1014047): forceOpen 0.176 FLOP at 20.26x, 0.213 at
+  // 26.15x, 0.775 at 100.66x; computeChannel.timeout 1.470 at 100.66x. The estimate must not undershoot.
+  for (const [mult, paidMilli] of [[20.26, 176], [26.15, 213], [100.66, 776], [102.87, 791]]) {
+    const open = 30 + Math.ceil(mult * 9);
+    assert.ok(open >= paidMilli, `open estimate ${open} covers ${paidMilli} at ${mult}x`);
+  }
+  const calm = feePlan(1.0);
+  assert.equal(calm.ok, true);
+  assert.equal(calm.reserveMilli, 300n, 'calm fees keep the old 0.3 reserve');
+  assert.equal(escrowMilli(10_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 10059n);
+  const p20 = feePlan(20.26);
+  assert.equal(p20.ok, true);
+  assert.equal(p20.openMilli, 213n);
+  assert.ok(Math.abs(p20.planMult - 26.338) < 0.001);
+  assert.equal(p20.reserveMilli, 719n);
+  // The reserve pays a forceOpen and a timeout at the measured prices even if fees rise by 30%.
+  assert.ok(Number(p20.reserveMilli) >= (0.176 + 1.470 * 20.26 / 100.66) * 1.3 * 1000);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9303n);
+  // Just under the ceiling the slack is cut at the ceiling, and both agents still clear tensormesh's 8 FLOP minimum.
+  const p59 = feePlan(59.9);
+  assert.equal(p59.ok, true);
+  assert.equal(p59.planMult, 60);
+  assert.equal(p59.reserveMilli, 1560n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p59.reserveMilli), 8462n);
+  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p59.reserveMilli), 8799n);
+  // 09:20 UTC that day the chain stood at 188.24x: nothing is signed, and the log says what an open would burn.
+  const high = feePlan(188.241676);
+  assert.equal(high.ok, false);
+  assert.match(high.why, /^chain fees 188\.2x normal, above the 60x ceiling \(our open alone would burn about 1725 milli\)/);
+  assert.equal(feePlan(60.01).ok, false);
+  for (const bad of [NaN, undefined, null, 0, -3, 'x']) assert.equal(feePlan(bad).ok, false, `multiplier ${bad} is unknown`);
+  // A 1 FLOP starter grant cannot carry a raised-fee reserve: no escrow, so no session.
+  assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, p20.reserveMilli), null);
 });
 
 test('readJournal and buildPrompt: real session numbers go into the prompt', () => {

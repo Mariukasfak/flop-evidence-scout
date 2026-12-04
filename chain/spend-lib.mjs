@@ -7,7 +7,8 @@
  * voucher equals the escrow of a cooperatively settled session, and the faucet's next grant
  * waits for a finalized spend of the previous one (403 agent_spend_missing). So every grant
  * is spent the same day, in one session per agent, to an independent miner whose operator
- * invites outside buyers (tensormesh, flop-labs/network#1884), keeping a fee reserve.
+ * invites outside buyers (tensormesh, flop-labs/network#1884), keeping a fee reserve that
+ * grows with the chain fee multiplier (feePlan).
  *
  * Lessons built in (FLOP mistakes log #24): turn timeouts made the SDK file
  * computeChannel.timeout on miners edge-03 / edge-04, so answers stay short (384 tokens),
@@ -23,26 +24,43 @@ export const SPEND_POLICY = Object.freeze({
   failPauseMs: 45 * 60_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
-  // 2026-12-02 16:20 UTC: the picker allowed a 9.991 FLOP escrow, seconds later the miner's own
-  // /session/open refused it (fee multiplier 4.6, min 15 FLOP); the open was already signed and
-  // ~0.085 FLOP of fees were lost. The multiplier moved 3.3 -> 5.4 within two minutes that day,
-  // so while fees are raised the escrow must clear the published minimum by half again, and
-  // auto-spend asks the picker twice (recheckMs apart) before it signs.
-  // 2026-12-03: since 12-02 ~21:00 UTC tensormesh no longer scales the minimum with the fee
-  // multiplier; it publishes a flat 9-10 FLOP at any fee level (operator, network#1884,
-  // 12-02 23:38 and 12-03 07:09 UTC: "our 40 miners take it from 9 FLOP"; the picker answered
-  // min 9.5 at 7.97x). Half again over that can never be met by a 10 FLOP grant, and Scribe's
-  // grant sat unspent for 18 h. A thin margin stays, and the two looks stay.
-  // 2026-12-03 08:23 UTC: that was wrong. The picker said min 9, the miner (edge-28) refused the
-  // open: "chain fees are 4.1 times normal ... cost the miner about 11.1 FLOP in fees. Open with
-  // at least 13.1 FLOP" (0.18 FLOP of fees lost). The miner's own gate still scales with fees:
-  // about 2.7 FLOP of cost per 1x (12.2 at 4.62x, 11.1 at 4.08x) plus 2-2.8 FLOP. So while fees
-  // are raised the escrow must cover 2.75 FLOP per 1x plus 3, whatever the picker publishes.
-  feeCalmMultiplier: 1.2,
-  minerFeePerMultMilli: 2750,
-  minerFeeMarginMilli: 3000n,
-  recheckMs: 150_000
+  // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
+  // chain fee multiplier (about 2.7 FLOP per 1x), so tensormesh miners refused a 10 FLOP open
+  // whenever fees were raised, twice after we had signed (12-02 16:20 and 12-03 08:23 UTC,
+  // ~0.27 FLOP of fees lost). That gate was modelled here as "2.75 FLOP per 1x plus 3".
+  // Runtime 1014047 (2026-12-04, SDK 0.15.0 "session evidence fee upgrade") caps that evidence
+  // fee at 0.012 FLOP: blocks 749,864-751,628 show registerSessionEvidence at exactly 0.012 at
+  // 20x-103x, and tensormesh edge-39 settled 24 of its last 25 sessions of 8-9.7 FLOP in that
+  // span. The miner's side is flat again (the picker's min_escrow_flop decides); what scales
+  // with the multiplier now is OUR OWN fee, measured in the same blocks:
+  //   forceOpen        0.176 at 20.3x, 0.213 at 26.2x, 0.775 at 100.7x, 0.790 at 102.9x
+  //   expireForceOpen  0.143 at 20.3x          timeout  1.470 at 100.7x
+  // A forceOpen that fails in the block still pays its fee, and one whose account cannot cover
+  // escrow plus fee fails exactly so. The multiplier moved 28.9x -> 20.3x in four blocks and
+  // 20x -> 188x within an hour, so the reserve is sized for the open plus the dearer refund
+  // call at a multiplier a third above the one just read, and nothing is signed above the
+  // ceiling: at 60x an open burns about 0.57 FLOP, 6% of a grant, where a day without a spend
+  // costs the whole next 10 FLOP grant.
+  buyerFeeBaseMilli: 30n,
+  buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
+  buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
+  maxChainMultiplier: 60,
+  multiplierSlack: 1.3
 });
+
+/**
+ * Our own fees at this chain fee multiplier (transactionPayment.nextFeeMultiplier, 1 = normal):
+ * may we sign, and how much must stay free beside the escrow.
+ */
+export function feePlan(chainMult, policy = SPEND_POLICY) {
+  const m = Number(chainMult);
+  if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
+  const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * policy.buyerOpenFeePerMult));
+  if (m > policy.maxChainMultiplier) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${policy.maxChainMultiplier}x ceiling (our open alone would burn about ${open} milli)` };
+  const planMult = Math.min(policy.maxChainMultiplier, m * policy.multiplierSlack);
+  const need = 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
+  return { ok: true, why: `chain fees ${m.toFixed(1)}x`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
+}
 
 /** A miner's or the picker's chain-fee gate: nobody's fault, the same miner is fine once fees fall. */
 export const isFeeGate = (text) => /chain fees are [\d.]+ times normal|"min_flop_now"|escrow_below_minimum/.test(String(text ?? ''));
@@ -58,9 +76,9 @@ export function readJournal(jsonl) {
   return out;
 }
 
-/** Escrow in milli-FLOP for this free balance (base units), or null when below the minimum. */
-export function escrowMilli(free, policy = SPEND_POLICY) {
-  const m = BigInt(free) / MILLI - policy.reserveMilli;
+/** Escrow in milli-FLOP for this free balance (base units) after the fee reserve, or null when below the minimum. */
+export function escrowMilli(free, policy = SPEND_POLICY, reserveMilli = policy.reserveMilli) {
+  const m = BigInt(free) / MILLI - BigInt(reserveMilli);
   if (m < policy.minEscrowMilli) return null;
   return m > policy.capMilli ? policy.capMilli : m;
 }
@@ -102,11 +120,6 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
   if (!MODEL.test(String(pick.model))) return { ok: false, why: `model ${pick.model} not allowed` };
   const min = Number(pick.min_escrow_flop);
   if (!Number.isFinite(min) || BigInt(Math.ceil(min * 1000)) > BigInt(escrow)) return { ok: false, why: `min escrow ${pick.min_escrow_flop} above ${escrow} milli` };
-  const mult = Number(pick.fee_multiplier);
-  if (Number.isFinite(mult) && mult > policy.feeCalmMultiplier) {
-    const need = BigInt(Math.ceil(mult * policy.minerFeePerMultMilli)) + policy.minerFeeMarginMilli;
-    if (need > BigInt(escrow)) return { ok: false, why: `fees ${mult.toFixed(2)}x normal: a miner's own gate asks about ${need} milli at open, above ${escrow} milli` };
-  }
   if (pick.free_slots !== undefined && !(Number(pick.free_slots) > 0)) return { ok: false, why: 'no free slots' };
   if (avoid.has(pick.miner)) return { ok: false, why: `miner ${pick.miner.slice(0, 8)}… failed us in the last 24 h` };
   return { ok: true, why: 'tensormesh edge, within escrow' };
