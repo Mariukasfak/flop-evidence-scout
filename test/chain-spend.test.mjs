@@ -101,17 +101,17 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   assert.ok(Number(p20.reserveMilli) >= (0.176 + 1.470 * 20.26 / 100.66) * 1.3 * 1000);
   assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9303n);
   // Just under the ceiling the slack is cut at the ceiling, and both agents still clear tensormesh's 8 FLOP minimum.
-  const p59 = feePlan(59.9);
-  assert.equal(p59.ok, true);
-  assert.equal(p59.planMult, 60);
-  assert.equal(p59.reserveMilli, 1560n);
-  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p59.reserveMilli), 8462n);
-  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p59.reserveMilli), 8799n);
+  const p39 = feePlan(39.9);
+  assert.equal(p39.ok, true);
+  assert.equal(p39.planMult, 40);
+  assert.equal(p39.reserveMilli, 1060n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p39.reserveMilli), 8962n);
+  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p39.reserveMilli), 9299n);
   // 09:20 UTC that day the chain stood at 188.24x: nothing is signed, and the log says what an open would burn.
   const high = feePlan(188.241676);
   assert.equal(high.ok, false);
-  assert.match(high.why, /^chain fees 188\.2x normal, above the 60x ceiling \(our open alone would burn about 1725 milli\)/);
-  assert.equal(feePlan(60.01).ok, false);
+  assert.match(high.why, /^chain fees 188\.2x normal, above the 40x ceiling \(our open alone would burn about 1725 milli\)/);
+  assert.equal(feePlan(40.01).ok, false);
   for (const bad of [NaN, undefined, null, 0, -3, 'x']) assert.equal(feePlan(bad).ok, false, `multiplier ${bad} is unknown`);
   // A 1 FLOP starter grant cannot carry a raised-fee reserve: no escrow, so no session.
   assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, p20.reserveMilli), null);

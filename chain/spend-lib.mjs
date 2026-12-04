@@ -36,15 +36,17 @@ export const SPEND_POLICY = Object.freeze({
   //   forceOpen        0.176 at 20.3x, 0.213 at 26.2x, 0.775 at 100.7x, 0.790 at 102.9x
   //   expireForceOpen  0.143 at 20.3x          timeout  1.470 at 100.7x
   // A forceOpen that fails in the block still pays its fee, and one whose account cannot cover
-  // escrow plus fee fails exactly so. The multiplier moved 28.9x -> 20.3x in four blocks and
-  // 20x -> 188x within an hour, so the reserve is sized for the open plus the dearer refund
-  // call at a multiplier a third above the one just read, and nothing is signed above the
-  // ceiling: at 60x an open burns about 0.57 FLOP, 6% of a grant, where a day without a spend
-  // costs the whole next 10 FLOP grant.
+  // escrow plus fee fails exactly so. Since 07:22 UTC that day the multiplier saws between
+  // about 16x and 740x: it climbs at most 3% a block (x1.41 over 12 blocks, 240 blocks read)
+  // for a minute or two, then drops, and stood at or under 40x in about a third of the blocks.
+  // So the reserve is sized for the open plus the dearer refund call at a multiplier a third
+  // above the one just read, and nothing is signed above the ceiling: at 40x an open burns
+  // about 0.39 FLOP, 4% of a grant, where a day without a spend costs the whole next 10 FLOP
+  // grant (0.42 FLOP an hour).
   buyerFeeBaseMilli: 30n,
   buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
   buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
-  maxChainMultiplier: 60,
+  maxChainMultiplier: 40,
   multiplierSlack: 1.3
 });
 
