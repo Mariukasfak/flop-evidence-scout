@@ -24,7 +24,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -48,6 +48,7 @@ fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
+const claimState = () => { try { return JSON.parse(fs.readFileSync(path.join(DATA, 'data/local', 'flop-testnet-claim-state.json'), 'utf8')); } catch { return {}; } };
 
 let exit = 0;
 try {
@@ -67,7 +68,7 @@ try {
   // The multiplier saws: a minute or two of climbing, then a drop to its low (2026-12-04:
   // 16x-740x, a dip under 30x every few minutes). One look per run met a dip a third of the
   // time, so a run that has something to spend watches the chain for a dip instead.
-  const waitCalm = async () => {
+  const waitCalm = async (enter) => {
     const { api } = await connect(cfg);
     try {
       const until = Date.now() + SPEND_POLICY.calmWaitMs;
@@ -75,13 +76,17 @@ try {
       for (;;) {
         try { last = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { last = NaN; }
         if (Number.isFinite(last) && last > 0) low = Math.min(low, last);
-        if (last > 0 && last <= SPEND_POLICY.enterMultiplier) return { ok: true, mult: last };
+        if (last > 0 && last <= enter) return { ok: true, mult: last };
         if (Date.now() >= until) return { ok: false, low, last };
         await new Promise((r) => setTimeout(r, SPEND_POLICY.calmPollMs));
       }
     } finally { await api.disconnect(); }
   };
   const free = {};
+  // An agent with an overdue grant goes first: one 8-minute wait for a dip fills a run, and a
+  // fresh grant waiting for 40x must not starve the overdue one behind it.
+  const states = claimState(); const j0 = journal();
+  agents.sort((x, y) => Number(grantOverdue(states, j0, y).overdue) - Number(grantOverdue(states, j0, x).overdue));
 
   for (const a of agents) {
     const now = await read(a);
@@ -90,13 +95,17 @@ try {
     const j = journal();
     const gate = spendGate(j, a);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
+    // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
+    const due = grantOverdue(claimState(), j, a);
+    const enter = due.overdue ? SPEND_POLICY.urgentEnterMultiplier : SPEND_POLICY.enterMultiplier;
+    if (due.overdue) console.log(`${a}: ${due.why}; entering at ${enter}x or lower`);
     let mult = now.mult;
-    if (!check && !(mult > 0 && mult <= SPEND_POLICY.enterMultiplier)) {
-      const calm = await waitCalm();
-      if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${SPEND_POLICY.enterMultiplier}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
+    if (!check && !(mult > 0 && mult <= enter)) {
+      const calm = await waitCalm(enter);
+      if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
       mult = calm.mult;
     }
-    const plan = feePlan(mult);
+    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }

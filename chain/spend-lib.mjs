@@ -55,23 +55,54 @@ export const SPEND_POLICY = Object.freeze({
   calmWaitMs: 8 * 60_000,
   calmPollMs: 3_000,
   multiplierSlack: 1.3,
-  multiplierRoom: 10
+  multiplierRoom: 10,
+  // Overdue grant (2026-12-06): from 12-05 16:20 UTC the multiplier never came near 40x again
+  // (lowest per 8-minute run 79-357x for 22 h), so Scout's 10 FLOP grant sat unspent while
+  // other agents settled 5.6-6.2 FLOP sessions with the same tensormesh miners. One grant per
+  // IP per day alternates between the agents, and the faucet refuses the next one until the
+  // previous grant is spent (agent_spend_missing), so an unspent grant costs the WHOLE next
+  // 10 FLOP grant. Once a grant has waited urgentAfterMs, auto-spend enters at
+  // urgentEnterMultiplier or lower and signs up to urgentMaxMultiplier, keeping only the open
+  // fee (at the planned multiplier) plus the base reserve: the refund fee is not reserved, since
+  // a failed channel's escrow stays ours and can be recovered when fees fall (the 2-failure stop
+  // still halts the agent for a person). At 250x an open costs about 2.3 FLOP, the escrow about 7.7.
+  urgentAfterMs: 6 * 3600_000,
+  urgentEnterMultiplier: 250,
+  urgentMaxMultiplier: 330
 });
+
+/**
+ * Has this agent's last faucet grant waited long enough unspent to accept raised fees?
+ * claimState: flop-testnet-claim-state.json; a grant counts as spent once a session settled after it.
+ */
+export function grantOverdue(claimState, journal, agent, now = Date.now(), policy = SPEND_POLICY) {
+  const c = claimState?.[agent];
+  const funded = c?.result === 'funded' ? Date.parse(c.doneAt ?? c.at) : NaN;
+  if (!Number.isFinite(funded)) return { overdue: false, why: 'no funded grant on record' };
+  const settledAfter = journal.some((e) => e.agent === agent && e.event === 'settled' && Date.parse(e.at) > funded);
+  if (settledAfter) return { overdue: false, why: 'grant already spent' };
+  const waited = now - funded;
+  if (waited < policy.urgentAfterMs) return { overdue: false, why: `grant waiting ${(waited / 3600_000).toFixed(1)} h` };
+  return { overdue: true, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent` };
+}
 
 /**
  * Our own fees at this chain fee multiplier (transactionPayment.nextFeeMultiplier, 1 = normal):
  * may we sign, and how much must stay free beside the escrow.
  */
-export function feePlan(chainMult, policy = SPEND_POLICY) {
+export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false } = {}) {
   const m = Number(chainMult);
   if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
   const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * policy.buyerOpenFeePerMult));
-  if (m > policy.maxChainMultiplier) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${policy.maxChainMultiplier}x ceiling (our open alone would burn about ${open} milli)` };
+  const ceiling = overdue ? policy.urgentMaxMultiplier : policy.maxChainMultiplier;
+  if (m > ceiling) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${ceiling}x ceiling (our open alone would burn about ${open} milli)` };
   // Room for the climb between this look and the signature a few blocks later (+3% a block):
   // a third, and never less than 10x, so a look at the bottom of a dip is not refused seconds later.
-  const planMult = Math.min(policy.maxChainMultiplier, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
-  const need = 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
-  return { ok: true, why: `chain fees ${m.toFixed(1)}x`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
+  const planMult = Math.min(ceiling, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
+  const need = overdue
+    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * policy.buyerOpenFeePerMult)) + policy.reserveMilli
+    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
+  return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue ? ' (overdue grant: open fee reserved, refund not)' : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
 
 /** A miner's or the picker's chain-fee gate: nobody's fault, the same miner is fine once fees fall. */

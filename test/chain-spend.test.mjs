@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, grantOverdue, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -124,6 +124,36 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   for (const bad of [NaN, undefined, null, 0, -3, 'x']) assert.equal(feePlan(bad).ok, false, `multiplier ${bad} is unknown`);
   // A 1 FLOP starter grant cannot carry a raised-fee reserve: no escrow, so no session.
   assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, p20.reserveMilli), null);
+});
+
+test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised fees, reserving the open only', () => {
+  // 2026-12-06: Scout funded 12-05 16:16:34 UTC, fees 160-900x since, nothing settled after it.
+  const state = { scout: { result: 'funded', at: '2026-12-05T15:14:13.379Z', doneAt: '2026-12-05T16:16:34.778Z' }, scribe: { result: 'sent', reason: 'ip_cooldown', doneAt: null } };
+  const journal = [{ at: '2026-12-04T16:12:49.405Z', agent: 'scout', event: 'settled' }];
+  const now = Date.parse('2026-12-06T14:30:00Z');
+  const due = grantOverdue(state, journal, 'scout', now);
+  assert.equal(due.overdue, true);
+  assert.match(due.why, /waiting 22\.2 h unspent/);
+  assert.equal(grantOverdue(state, journal, 'scout', Date.parse('2026-12-05T20:00:00Z')).overdue, false, 'under 6 h: normal entry');
+  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'settled' }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, false, 'spent after the grant');
+  assert.equal(grantOverdue(state, journal, 'scribe', now).overdue, false, 'no funded grant');
+  assert.equal(grantOverdue({}, journal, 'scout', now).overdue, false);
+
+  assert.equal(feePlan(200).ok, false, 'normal ceiling unchanged');
+  const p200 = feePlan(200, SPEND_POLICY, { overdue: true });
+  assert.equal(p200.ok, true);
+  assert.equal(p200.planMult, 260);
+  assert.equal(p200.openMilli, 1830n);
+  assert.equal(p200.reserveMilli, 30n + 2340n + 300n);
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p200.reserveMilli), 8267n);
+  const pEnter = feePlan(SPEND_POLICY.urgentEnterMultiplier, SPEND_POLICY, { overdue: true });
+  assert.equal(pEnter.planMult, 325);
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, pEnter.reserveMilli), 7682n, 'still above tensormesh minimums of 6-8 FLOP seen on 12-05/06');
+  const pTop = feePlan(320, SPEND_POLICY, { overdue: true });
+  assert.equal(pTop.planMult, SPEND_POLICY.urgentMaxMultiplier, 'slack cut at the overdue ceiling');
+  assert.equal(feePlan(331, SPEND_POLICY, { overdue: true }).ok, false);
+  // Low fees: the overdue plan never reserves less than the normal base reserve.
+  assert.ok(feePlan(1, SPEND_POLICY, { overdue: true }).reserveMilli >= SPEND_POLICY.reserveMilli);
 });
 
 test('readJournal and buildPrompt: real session numbers go into the prompt', () => {
