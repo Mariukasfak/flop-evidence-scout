@@ -156,6 +156,28 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.ok(feePlan(1, SPEND_POLICY, { overdue: true }).reserveMilli >= SPEND_POLICY.reserveMilli);
 });
 
+test('grantOverdue late and feePlan late: after 30 h unspent the entry rises to 400x, ceiling 450x', () => {
+  const state = { scout: { result: 'funded', at: '2026-12-05T15:14:13.379Z', doneAt: '2026-12-05T16:16:34.778Z' } };
+  const journal = [{ at: '2026-12-04T16:12:49.405Z', agent: 'scout', event: 'settled' }];
+  const at23 = grantOverdue(state, journal, 'scout', Date.parse('2026-12-06T15:20:00Z'));
+  assert.equal(at23.overdue, true);
+  assert.equal(at23.late, false, '23 h: still the 250x tier');
+  const at31 = grantOverdue(state, journal, 'scout', Date.parse('2026-12-06T23:00:00Z'));
+  assert.equal(at31.late, true);
+  assert.match(at31.why, /\(late\)$/);
+  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T20:00:00Z', agent: 'scout', event: 'settled' }], 'scout', Date.parse('2026-12-06T23:00:00Z')).overdue, false, 'spent: neither tier');
+
+  assert.equal(feePlan(417, SPEND_POLICY, { overdue: true }).ok, false, 'urgent tier keeps its 330x ceiling');
+  const p = feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { overdue: true, late: true });
+  assert.equal(p.ok, true);
+  assert.equal(p.planMult, SPEND_POLICY.lateMaxMultiplier, 'slack cut at the late ceiling');
+  assert.equal(p.reserveMilli, 30n + 4050n + 300n);
+  // Scout's 10.94 FLOP leaves 6.56 FLOP of escrow, above the picker's 5.4 FLOP minimum at 417x (12-06 15:20 UTC).
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p.reserveMilli), 6557n);
+  assert.equal(feePlan(451, SPEND_POLICY, { overdue: true, late: true }).ok, false);
+  assert.equal(feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { late: true }).ok, false, 'late alone without overdue keeps the normal ceiling');
+});
+
 test('readJournal and buildPrompt: real session numbers go into the prompt', () => {
   const j = readJournal([
     '{"at":"2026-11-30T08:26:59.523Z","agent":"scout","miner":"5Fs8Yr6E34","model":"qwen/qwen3-8b","maxFlop":"5600000000000000000","event":"settled","minerPaid":"4760000000000000000","aggregateGn":"10001","completionTokens":"384","spentTotal":"5608436141525000000"}',

@@ -97,7 +97,7 @@ try {
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);
-    const enter = due.overdue ? SPEND_POLICY.urgentEnterMultiplier : SPEND_POLICY.enterMultiplier;
+    const enter = due.overdue ? (due.late ? SPEND_POLICY.lateEnterMultiplier : SPEND_POLICY.urgentEnterMultiplier) : SPEND_POLICY.enterMultiplier;
     if (due.overdue) console.log(`${a}: ${due.why}; entering at ${enter}x or lower`);
     let mult = now.mult;
     if (!check && !(mult > 0 && mult <= enter)) {
@@ -105,7 +105,7 @@ try {
       if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
       mult = calm.mult;
     }
-    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue });
+    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }

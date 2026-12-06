@@ -68,7 +68,16 @@ export const SPEND_POLICY = Object.freeze({
   // still halts the agent for a person). At 250x an open costs about 2.3 FLOP, the escrow about 7.7.
   urgentAfterMs: 6 * 3600_000,
   urgentEnterMultiplier: 250,
-  urgentMaxMultiplier: 330
+  urgentMaxMultiplier: 330,
+  // Late grant (2026-12-06 15:20 UTC): with 250x entry Scout's grant still sat unspent 23 h; per
+  // 8-minute run lows stayed 250-360x on 12-06 (a dip under 250x in about 1 run of 6). The
+  // agent's next grant comes about 48 h after its last (one grant per IP a day, alternating),
+  // and the faucet refuses it while this one is unspent, so after lateAfterMs the entry rises
+  // again. Picker at 417x (15:20 UTC): min escrow 5.4 FLOP, open fee 3.69; at the 450x ceiling
+  // the open reserve is about 4.4 FLOP, which leaves about 6.5 FLOP of a 10.9 grant as escrow.
+  lateAfterMs: 30 * 3600_000,
+  lateEnterMultiplier: 400,
+  lateMaxMultiplier: 450
 });
 
 /**
@@ -83,18 +92,19 @@ export function grantOverdue(claimState, journal, agent, now = Date.now(), polic
   if (settledAfter) return { overdue: false, why: 'grant already spent' };
   const waited = now - funded;
   if (waited < policy.urgentAfterMs) return { overdue: false, why: `grant waiting ${(waited / 3600_000).toFixed(1)} h` };
-  return { overdue: true, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent` };
+  const late = waited >= policy.lateAfterMs;
+  return { overdue: true, late, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent${late ? ' (late)' : ''}` };
 }
 
 /**
  * Our own fees at this chain fee multiplier (transactionPayment.nextFeeMultiplier, 1 = normal):
  * may we sign, and how much must stay free beside the escrow.
  */
-export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false } = {}) {
+export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, late = false } = {}) {
   const m = Number(chainMult);
   if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
   const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * policy.buyerOpenFeePerMult));
-  const ceiling = overdue ? policy.urgentMaxMultiplier : policy.maxChainMultiplier;
+  const ceiling = overdue ? (late ? policy.lateMaxMultiplier : policy.urgentMaxMultiplier) : policy.maxChainMultiplier;
   if (m > ceiling) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${ceiling}x ceiling (our open alone would burn about ${open} milli)` };
   // Room for the climb between this look and the signature a few blocks later (+3% a block):
   // a third, and never less than 10x, so a look at the bottom of a dip is not refused seconds later.
