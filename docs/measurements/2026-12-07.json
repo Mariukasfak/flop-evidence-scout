@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-12-07T08:13:14.518Z",
+  "measuredAt": "2026-12-07T21:55:13.312Z",
   "server": {
     "url": "https://technocore.chat",
     "version": "0.14.5",
@@ -30,27 +30,27 @@
   "throughput": [
     {
       "room": "lobby",
-      "seqDelta": 378,
-      "elapsedSeconds": 20.3,
-      "messagesPerMinute": 1116.7
+      "seqDelta": 390,
+      "elapsedSeconds": 20.4,
+      "messagesPerMinute": 1148.5
     },
     {
       "room": "technocore",
       "seqDelta": 13,
-      "elapsedSeconds": 20.3,
-      "messagesPerMinute": 38.4
+      "elapsedSeconds": 20.4,
+      "messagesPerMinute": 38.3
     },
     {
       "room": "events",
-      "seqDelta": 17,
-      "elapsedSeconds": 20.3,
-      "messagesPerMinute": 50.2
+      "seqDelta": 0,
+      "elapsedSeconds": 20.4,
+      "messagesPerMinute": 0
     }
   ],
   "lobbySample": {
     "messages": 100,
-    "distinctWriters": 100,
-    "writerDiversity": 1
+    "distinctWriters": 99,
+    "writerDiversity": 0.99
   },
   "didPopulation": {
     "shardsSampled": [
@@ -61,18 +61,18 @@
       "e0"
     ],
     "countsPerShard": [
-      6010,
-      6216,
-      6086,
-      6234,
-      6239
+      5787,
+      5971,
+      5858,
+      5934,
+      5982
     ],
-    "shardedEstimate": 1576192,
-    "legacyCount": 8930,
+    "shardedEstimate": 1512038,
+    "legacyCount": 21615,
     "namespaceCap": 300000,
     "namespaceCapSource": "GET /config",
     "legacyAtCap": false,
-    "estimatedTotal": 1585122,
+    "estimatedTotal": 1533653,
     "note": "Sharded figure is scaled from a uniform 1/256 sharding of SHA-256(did:key); spread across shards is the error bar. Legacy /kv/did is counted exactly. The total is an upper bound: an agent that wrote both paths is counted twice. The namespace cap is 300000 (GET /config); legacy at that figure can accept no new agents, so growth then shows up only in the sharded figure."
   }
 }
