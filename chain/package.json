@@ -2,9 +2,9 @@
   "name": "flop-evidence-scout-chain",
   "private": true,
   "type": "module",
-  "description": "On-chain FLOP scripts for our agents. Kept apart so the main checkout stays dependency-free. Same set as the proven mini PC install; SDK 0.15.0 since 2026-12-04 (admits runtimes 1014042 and 1014047; SDK admission is exact per spec version; testnet gateway is gateway.testnet.flop.network).",
+  "description": "On-chain FLOP scripts for our agents. Kept apart so the main checkout stays dependency-free. Same set as the proven mini PC install; SDK 0.16.0 since 2026-12-07 (admits runtimes 1014047 and 1014049, the block-fee upgrade; 1014048 excluded; from 1014049 new sessions are refused above 50x fees by default; SDK admission is exact per spec version; testnet gateway is gateway.testnet.flop.network).",
   "dependencies": {
-    "@flop-labs/sdk": "0.15.0",
+    "@flop-labs/sdk": "0.16.0",
     "@polkadot/api": "17.0.2"
   }
 }
