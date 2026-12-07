@@ -86,7 +86,9 @@ export const SPEND_POLICY = Object.freeze({
  */
 export function grantOverdue(claimState, journal, agent, now = Date.now(), policy = SPEND_POLICY) {
   const c = claimState?.[agent];
-  const funded = c?.result === 'funded' ? Date.parse(c.doneAt ?? c.at) : NaN;
+  // A later refused claim (agent_spend_missing, 2026-12-06) replaces the funded entry; its
+  // lastFundedAt keeps the grant that is still unspent, so the overdue tiers keep applying.
+  const funded = c?.result === 'funded' ? Date.parse(c.doneAt ?? c.at) : Date.parse(c?.lastFundedAt ?? '');
   if (!Number.isFinite(funded)) return { overdue: false, why: 'no funded grant on record' };
   const settledAfter = journal.some((e) => e.agent === agent && e.event === 'settled' && Date.parse(e.at) > funded);
   if (settledAfter) return { overdue: false, why: 'grant already spent' };

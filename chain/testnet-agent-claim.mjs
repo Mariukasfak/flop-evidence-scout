@@ -125,7 +125,12 @@ let signature = sign(nonce);
 function saveMine(entry) {
   let fresh = {};
   try { fresh = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
-  fresh[agent] = entry;
+  // Keep when this agent was last funded: a later sent/refused entry must not hide an unspent
+  // grant from auto-spend (spend-lib grantOverdue).
+  const before = fresh[agent];
+  const lastFundedAt = entry.result === 'funded' ? (entry.doneAt ?? entry.at)
+    : before?.result === 'funded' ? (before.doneAt ?? before.at) : before?.lastFundedAt;
+  fresh[agent] = lastFundedAt ? { ...entry, lastFundedAt } : entry;
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   const tmp = `${stateFile}.${agent}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(fresh, null, 2));

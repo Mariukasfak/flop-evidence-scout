@@ -138,6 +138,12 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'settled' }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, false, 'spent after the grant');
   assert.equal(grantOverdue(state, journal, 'scribe', now).overdue, false, 'no funded grant');
   assert.equal(grantOverdue({}, journal, 'scout', now).overdue, false);
+  // 2026-12-07: the 12-06 16:27 claim was refused (agent_spend_missing); lastFundedAt keeps the grant.
+  const refused = { scout: { result: 'refused', reason: 'agent_spend_missing', doneAt: '2026-12-06T16:27:44.596Z', lastFundedAt: '2026-12-05T16:16:34.778Z' } };
+  const late = grantOverdue(refused, journal, 'scout', Date.parse('2026-12-07T07:20:00Z'));
+  assert.equal(late.overdue, true, 'refused next claim still leaves the grant overdue');
+  assert.equal(late.late, true);
+  assert.equal(grantOverdue({ scout: { result: 'refused', doneAt: '2026-12-06T16:27:44.596Z' } }, journal, 'scout', now).overdue, false, 'no lastFundedAt: unknown');
 
   assert.equal(feePlan(200).ok, false, 'normal ceiling unchanged');
   const p200 = feePlan(200, SPEND_POLICY, { overdue: true });
