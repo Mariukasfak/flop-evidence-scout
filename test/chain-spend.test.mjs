@@ -198,7 +198,8 @@ test('readJournal and buildPrompt: real session numbers go into the prompt', () 
 });
 
 test('buildPrompt and maxTokens: 2026-12-09 voucher rule (min of escrow and G_n x price) asks for more real work per session', () => {
-  assert.equal(SPEND_POLICY.maxTokens, 1024);
+  // 1024 missed the SDK's hard 60 s turn deadline on 11-30 and 12-09 (mistakes #24, #39).
+  assert.ok(SPEND_POLICY.maxTokens <= 384, `maxTokens ${SPEND_POLICY.maxTokens} above 384`);
   const lines = [];
   for (let i = 0; i < 40; i++) lines.push(JSON.stringify({ at: `2026-12-0${1 + (i % 8)}T10:${String(i).padStart(2, '0')}:00.000Z`, agent: 'scout', miner: `m${i}`, model: 'qwen/qwen3-8b', maxFlop: '9000000000000000000', event: 'settled', minerPaid: '7650000000000000000', aggregateGn: String(20000 + i), completionTokens: '384', spentTotal: '9010000000000000000' }));
   for (let i = 0; i < 12; i++) lines.push(JSON.stringify({ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: 'cooperative settlement deadline exceeded' }));

@@ -82,9 +82,11 @@ export const SPEND_POLICY = Object.freeze({
   // vouchers = min(escrow, G_n processed x fixed network price), retroactive; a large escrow no
   // longer raises the count. The fixed price is not published yet, so for the same escrow a
   // session should process as much real work as it can: the prompt carries all recent journal
-  // rows (prefill G_n) and the answer may run to maxTokens. 1024 stays inside the SDK's 60 s
-  // turn timeout at about 20 tokens/s on a busy miner (384 was the cap until this change).
-  maxTokens: 1024,
+  // rows (prefill G_n), which costs no turn time to speak of. The answer stays at 384 tokens:
+  // the SDK's direct-session turn deadline is a hard 60 s, and 1024 tokens missed it twice on
+  // 11-30 (mistakes #24) and again on 2026-12-09 15:13 UTC (tensormesh edge-37, offer lane,
+  // channel 0xc994…3131 left Open with 3.5 FLOP); every settled session ran at 384.
+  maxTokens: 384,
   // tensormesh offer lane: the picker names an edge only for its force-open minimum (30 FLOP on
   // 2026-12-09); we ask for that figure just to learn an edge, then open on the miner's offer.
   offerPickFlop: 30,
