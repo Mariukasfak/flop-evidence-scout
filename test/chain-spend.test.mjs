@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, grantOverdue, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -195,4 +195,32 @@ test('readJournal and buildPrompt: real session numbers go into the prompt', () 
   assert.match(p, /escrow 5\.600000 minerPaid 4\.760000 G_n 10001 tokens 384 buyerFees 0\.008436/);
   assert.match(p, /turn 0 timed out/);
   assert.match(buildPrompt([]), /\(none yet\)/);
+});
+
+test('checkFallback: uncleflop only with a ready proof and a signed mailbox offer that fit (2026-12-09 shapes)', () => {
+  const op = FALLBACK_MINERS[0];
+  assert.equal(op.endpoint, 'https://miner.uncleflop.site');
+  const proof = {
+    genesis_hash: '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+    account_id: '722a3b1aaed2e452755ec6731c0c97c58ff649e7f6eb37fc31331eb838f6f163',
+    enclave_key: 'fc17f9fcc1f0e030ddb0a4f2e9899d2d012f14911ee1ceb451b916319c783c1c',
+    model_identity: { requested_slug: 'qwen/qwen3-4b' },
+    ready: true
+  };
+  const offer = { miner: op.miner, enclaveKey: '0xfc17f9fcc1f0e030ddb0a4f2e9899d2d012f14911ee1ceb451b916319c783c1c', minEscrow: '20000000001', maxDuration: '1200' };
+  const offers = { data: [{ offer, onChainFacts: { blacklisted: false } }] };
+  const ok = checkFallback(op, { proof, offers }, 9897n);
+  assert.equal(ok.ok, true, ok.why);
+  assert.equal(checkFallback(op, { proof: { ...proof, ready: false }, offers }, 9897n).ok, false);
+  assert.equal(checkFallback(op, { proof: null, offers }, 9897n).ok, false);
+  assert.match(checkFallback(op, { proof: { ...proof, genesis_hash: '00' }, offers }, 9897n).why, /another chain/);
+  assert.match(checkFallback(op, { proof: { ...proof, account_id: 'ab' }, offers }, 9897n).why, /another account/);
+  assert.match(checkFallback(op, { proof: { ...proof, model_identity: { requested_slug: 'x/y' } }, offers }, 9897n).why, /not qwen\/qwen3-4b/);
+  assert.match(checkFallback(op, { proof, offers: { data: [] } }, 9897n).why, /no signed mailbox offer/);
+  assert.match(checkFallback(op, { proof: { ...proof, enclave_key: 'ff' }, offers }, 9897n).why, /no signed mailbox offer/);
+  assert.match(checkFallback(op, { proof, offers: { data: [{ offer: { ...offer, minEscrow: (30n * 10n ** 18n).toString() } }] } }, 9897n).why, /more escrow/);
+  assert.match(checkFallback(op, { proof, offers: { data: [{ offer: { ...offer, maxDuration: '600' } }] } }, 9897n).why, /shorter session/);
+  assert.match(checkFallback(op, { proof, offers: { data: [{ offer, onChainFacts: { blacklisted: true } }] } }, 9897n).why, /blacklisted/);
+  assert.match(checkFallback(op, { proof, offers }, 9897n, new Set([op.miner])).why, /failed us/);
+  assert.equal(BigInt(offer.minEscrow) <= 9897n * MILLI, true);
 });

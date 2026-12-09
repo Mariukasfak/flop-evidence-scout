@@ -180,6 +180,50 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
   return { ok: true, why: 'tensormesh edge, within escrow' };
 }
 
+/**
+ * Operators who publicly invite outside agents to open direct sessions with their own miner,
+ * tried only when the tensormesh picker has no usable miner. 2026-12-08 21:10 UTC tensormesh
+ * began refusing every force open under 30 FLOP, which no 10 FLOP grant can reach, so Scout's
+ * grant sat unspent and the next grants stayed blocked (agent_spend_missing).
+ * uncleflop (flop-labs/network#3197, 2026-12-08): one calibrated RTX 3090, qwen/qwen3-4b,
+ * 16 sessions at a time, up to 1200 s, example `session run --via force`, free check
+ * POST /session/info-proof, "reply here with the channel id" on a failure. Its signed mailbox
+ * offer (2026-12-09 07:20 UTC) asks a minEscrow of 2e10 base units and maxDuration 1200.
+ * accountHex is the miner ss58 decoded; the readiness proof must name the same account.
+ * The user approved this fallback on 2026-12-09.
+ */
+export const FALLBACK_MINERS = Object.freeze([
+  Object.freeze({
+    miner: '5EePruMXavJFRPfYFFjt6Cmj7foGhcx25Qq2V3RbqeunMA2w',
+    accountHex: '722a3b1aaed2e452755ec6731c0c97c58ff649e7f6eb37fc31331eb838f6f163',
+    endpoint: 'https://miner.uncleflop.site',
+    model: 'qwen/qwen3-4b',
+    source: 'flop-labs/network#3197'
+  })
+]);
+export const TESTNET_GENESIS_HEX = '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
+
+/**
+ * May we open a channel to this fallback operator for this escrow (milli-FLOP)?
+ * proof: its POST /session/info-proof answer; offers: the official mailbox
+ * /api/session-offers?miner= answer. Both must agree with what the operator published.
+ */
+export function checkFallback(op, { proof, offers } = {}, escrow, avoid = new Set(), lifetimeS = 1200) {
+  if (avoid.has(op.miner)) return { ok: false, why: `miner ${op.miner.slice(0, 8)}… failed us in the last 24 h` };
+  if (!proof || proof.ready !== true) return { ok: false, why: 'readiness proof not ready' };
+  if (proof.genesis_hash !== TESTNET_GENESIS_HEX) return { ok: false, why: 'readiness proof is for another chain' };
+  if (proof.account_id !== op.accountHex) return { ok: false, why: 'readiness proof names another account' };
+  if (proof.model_identity?.requested_slug !== op.model) return { ok: false, why: `miner serves ${proof.model_identity?.requested_slug}, not ${op.model}` };
+  const list = Array.isArray(offers?.data) ? offers.data : [];
+  const fits = list.map((d) => d?.offer).filter((o) => o && o.miner === op.miner && o.enclaveKey === `0x${proof.enclave_key}`);
+  if (!fits.length) return { ok: false, why: 'no signed mailbox offer from this miner and enclave' };
+  const raw = BigInt(escrow) * MILLI;
+  const o = fits.find((x) => { try { return BigInt(x.minEscrow) <= raw && Number(x.maxDuration) >= lifetimeS; } catch { return false; } });
+  if (!o) return { ok: false, why: `signed offers ask more escrow or a shorter session than ${escrow} milli, ${lifetimeS} s` };
+  if (list.some((d) => d?.offer?.miner === op.miner && d?.onChainFacts?.blacklisted === true)) return { ok: false, why: 'miner blacklisted on chain' };
+  return { ok: true, why: `fallback ${op.source}, ready, signed offer within escrow` };
+}
+
 const f6 = (v) => (v === null || v === undefined ? '?' : (Number(BigInt(v) / 10n ** 12n) / 1e6).toFixed(6));
 
 /**

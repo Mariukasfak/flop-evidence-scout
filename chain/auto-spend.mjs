@@ -24,12 +24,14 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { randomBytes } from 'node:crypto';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const PICK = 'https://flop.tensormesh.app/api/pick';
 const MODELS = ['qwen/qwen3-8b', 'qwen/qwen3-14b'];
+const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const only = opt(args, 'agent', null);
@@ -125,7 +127,26 @@ try {
     // Since runtime 1014047 the miner's gate no longer moves with chain fees (spend-lib), so one
     // look at the picker is enough; direct-session.mjs reads the multiplier once more itself
     // and signs nothing above the one the reserve was sized for.
-    const pick = await ask(MODELS);
+    // tensormesh first; when it has nothing usable (2026-12-08: force opens only from 30 FLOP),
+    // an operator who invited outside agents publicly (spend-lib FALLBACK_MINERS), after its
+    // free readiness proof and its signed mailbox offer both check out.
+    const askFallback = async () => {
+      for (const op of FALLBACK_MINERS) {
+        try {
+          const res = await fetch(`${op.endpoint}/session/info-proof`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ challenge: randomBytes(32).toString('hex') }), signal: AbortSignal.timeout(20_000)
+          });
+          const proof = res.ok ? await res.json() : null;
+          const offers = (await getJson(`${MAILBOX}?miner=${op.miner}`, 20_000)).body;
+          const c = checkFallback(op, { proof, offers }, escrow, avoid);
+          if (c.ok) return { miner: op.miner, endpoint: op.endpoint, model: op.model };
+          why.push(`${op.source}: ${c.why}`);
+        } catch (err) { why.push(`${op.source}: ${err.message}`); }
+      }
+      return null;
+    };
+    const pick = (await ask(MODELS)) ?? (await askFallback());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(escrow) / 1000} FLOP to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
