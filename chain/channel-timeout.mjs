@@ -38,7 +38,11 @@ try {
   if (!ch) throw new Error('channel not found (already closed?)');
   const payer = ch.agent ?? ch.payer ?? ch.buyer;
   if (payer && payer !== signer.address) throw new Error(`channel payer ${payer} is not ${agent} ${signer.address}`);
-  if (!send) { console.log('check only, nothing signed (add --send to submit computeChannel.timeout)'); }
+  // The pallet refuses a timeout before openedAt + sla.maxDuration (blocks) with
+  // SessionNotExpired, and the fee is paid anyway (2026-12-09, 0xebf9…58cc): wait locally.
+  const ends = Number(ch.openedAt) + Number(ch.sla?.maxDuration ?? 0);
+  if (send && Number.isFinite(ends) && head <= ends) throw new Error(`window ends at block ${ends}, now ${head} (~${Math.ceil((ends - head) * 1.3 / 60)} min); nothing signed`);
+  if (!send) { console.log(`check only, nothing signed (add --send to submit computeChannel.timeout; window ends at block ${ends})`); }
   else {
     const res = await new Promise((resolve, reject) => {
       let unsub;
