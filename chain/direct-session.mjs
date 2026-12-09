@@ -6,6 +6,7 @@
  *   node direct-session.mjs --miner <ss58> --endpoint https://… [--model qwen/qwen2.5-0.5b-instruct]
  *        [--escrow-milli 10] [--agent scout] [--via auto|offer|force] [--prompt "…"] [--lifetime 600] [--check]
  *
+ * --indexer <url> names an offer index for --via offer (https://mailbox.testnet.flop.network).
  * --lifetime sets the force-open channel lifetime in seconds (SDK 0.7+, needs --via force).
  * The SDK default 120 s is what network#166 saw end in AttestationStale; settled
  * examples there ran 600 s.
@@ -39,7 +40,9 @@ import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
 const cfg = networkConfig();
-const INDEXER = cfg.indexer;
+// --indexer: where the SDK lists signed session offers for --via offer|auto (it needs
+// GET /api/session-offers; testnet.flopscan.io answers 404 there, the official mailbox serves it).
+const INDEXER = opt('indexer') ?? cfg.indexer;
 let RPC = cfg.rpc;
 const agent = opt('agent', 'scout');
 const miner = opt('miner');
@@ -66,12 +69,14 @@ const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
 
 const logPath = path.join(DATA, 'data/local/flop-direct-sessions.jsonl');
+// Journal rows name the route and operator, so auto-spend can tell a proven lane from a new one.
+const TENSORMESH = /^https:\/\/edge-\d{1,3}\.f\.tensormesh\.app$/;
 // Receipts carry bigint fields (completionTokens and others). 2026-11-23 a settled,
 // paid session was reported FAILED because JSON.stringify threw on one of them.
 const jsonSafe = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 const log = (e) => {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), ...e }, jsonSafe)}\n`);
+  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, ...e }, jsonSafe)}\n`);
 };
 
 const signer = await agentSigner(agent);

@@ -212,8 +212,8 @@ test('buildPrompt and maxTokens: 2026-12-09 voucher rule (min of escrow and G_n 
 });
 
 test('checkFallback: uncleflop only with a ready proof and a signed mailbox offer that fit (2026-12-09 shapes)', () => {
-  const op = FALLBACK_MINERS[0];
-  assert.equal(op.endpoint, 'https://miner.uncleflop.site');
+  const op = FALLBACK_MINERS.find((o) => o.endpoint === 'https://miner.uncleflop.site');
+  assert.ok(op);
   const proof = {
     genesis_hash: '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
     account_id: '722a3b1aaed2e452755ec6731c0c97c58ff649e7f6eb37fc31331eb838f6f163',
@@ -225,6 +225,7 @@ test('checkFallback: uncleflop only with a ready proof and a signed mailbox offe
   const offers = { data: [{ offer, onChainFacts: { blacklisted: false } }] };
   const ok = checkFallback(op, { proof, offers }, 9897n);
   assert.equal(ok.ok, true, ok.why);
+  assert.equal(ok.minMilli, 1n, 'its own minimum (2e10 base units) rounds up to 1 milli');
   assert.equal(checkFallback(op, { proof: { ...proof, ready: false }, offers }, 9897n).ok, false);
   assert.equal(checkFallback(op, { proof: null, offers }, 9897n).ok, false);
   assert.match(checkFallback(op, { proof: { ...proof, genesis_hash: '00' }, offers }, 9897n).why, /another chain/);
@@ -247,4 +248,41 @@ test('probeEscrow: a miner that never settled for us gets 1 FLOP first (12-09 un
   assert.equal(probeEscrow(j, m, 900n), 900n, 'already small');
   assert.equal(probeEscrow(j, '5Other', 9897n), 9897n, 'proven miner: full escrow');
   assert.equal(probeEscrow([...j, { at: '2026-12-10T08:00:00Z', agent: 'scribe', miner: m, event: 'settled' }], m, 9897n), 9897n, 'after one settle with it');
+  // A miner whose own minimum is above 1 FLOP (flopnode202 2.49) gets its minimum as the probe.
+  assert.equal(probeEscrow(j, m, 9897n, { minMilli: 2490n }), 2490n);
+  // tensormesh: force picks are full (the operator settled every force session for us), its
+  // offer route gets one probe until a tensormesh offer session settled.
+  assert.equal(probeEscrow(j, '5Edge', 9897n, { via: 'force', operator: true }), 9897n);
+  assert.equal(probeEscrow(j, '5Edge', 9897n, { via: 'offer', operator: true, minMilli: 500n }), PROBE_ESCROW_MILLI);
+  assert.equal(probeEscrow(j, '5Other', 9897n, { via: 'offer', operator: true }), PROBE_ESCROW_MILLI, 'a force settle does not prove the offer route');
+  const offerSettled = [...j, { at: '2026-12-09T18:00:00Z', agent: 'scout', miner: '5Edge2', event: 'settled', via: 'offer', operator: 'tensormesh' }];
+  assert.equal(probeEscrow(offerSettled, '5Edge', 9897n, { via: 'offer', operator: true }), 9897n, 'route proven by another edge');
+  assert.equal(probeEscrow(offerSettled, '5Shz', 9897n, { via: 'offer', operator: false }), PROBE_ESCROW_MILLI, 'other operators still probe');
+});
+
+test('checkOfferPick: tensormesh edge with a signed mailbox offer within escrow (2026-12-09 shapes)', async () => {
+  const { checkOfferPick } = await import('../chain/spend-lib.mjs');
+  const pick = { model: 'qwen/qwen3-8b', miner: '5HEv6sP4hwF2ZtnTDBhpDh9dZvu3LG1SbTENjVSyhjoyrq4H', endpoint: 'https://edge-40.f.tensormesh.app', max_flop: 30, min_escrow_flop: 30, free_slots: 57 };
+  const offer = { miner: pick.miner, minEscrow: '500000000000000000', maxTurns: 1024, maxDuration: '1200', enclaveKey: '0x6c22' };
+  const offers = { data: [{ offer, onChainFacts: { blacklisted: false } }] };
+  const ok = checkOfferPick(pick, offers, 9897n);
+  assert.equal(ok.ok, true, ok.why);
+  assert.equal(ok.minMilli, 500n);
+  assert.match(checkOfferPick({ error: 'no miner here acknowledges a force open of 9.9 FLOP right now; the lowest is 30 FLOP', min_escrow_flop: 30 }, offers, 9897n).why, /no tensormesh edge/);
+  assert.match(checkOfferPick({ ...pick, endpoint: 'https://evil.example' }, offers, 9897n).why, /not a tensormesh edge/);
+  assert.match(checkOfferPick({ ...pick, free_slots: 0 }, offers, 9897n).why, /free slots/);
+  assert.match(checkOfferPick(pick, offers, 9897n, new Set([pick.miner])).why, /failed us/);
+  assert.match(checkOfferPick(pick, { data: [] }, 9897n).why, /no signed mailbox offer/);
+  assert.match(checkOfferPick(pick, { data: [{ offer: { ...offer, miner: '5Other' } }] }, 9897n).why, /no signed mailbox offer/);
+  assert.match(checkOfferPick(pick, offers, 400n).why, /no signed mailbox offer/, 'offer asks 0.5 FLOP, escrow 0.4');
+  assert.match(checkOfferPick(pick, { data: [{ offer, onChainFacts: { blacklisted: true } }] }, 9897n).why, /blacklisted/);
+});
+
+test('FALLBACK_MINERS: accountHex is the decoded miner address, 8B models before uncleflop', async () => {
+  // ss58 = base58(prefix 42 || 32-byte account || 2-byte checksum); decode by hand, no deps.
+  const ALPHA = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const b58 = (s) => { let n = 0n; for (const ch of s) n = n * 58n + BigInt(ALPHA.indexOf(ch)); return n.toString(16).padStart(70, '0'); };
+  for (const op of FALLBACK_MINERS) assert.equal(b58(op.miner).slice(2, 66), op.accountHex, op.source);
+  assert.equal(FALLBACK_MINERS[FALLBACK_MINERS.length - 1].endpoint, 'https://miner.uncleflop.site');
+  assert.equal(FALLBACK_MINERS[0].model, 'qwen/qwen3-8b');
 });

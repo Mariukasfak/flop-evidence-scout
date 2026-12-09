@@ -25,7 +25,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, probeEscrow, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -118,7 +118,7 @@ try {
         try {
           const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
           const c = checkPick(r.body, escrow, avoid);
-          if (r.status === 200 && c.ok) return r.body;
+          if (r.status === 200 && c.ok) return { ...r.body, via: 'force', operator: true };
           why.push(`${model}: ${r.status} ${c.why}`);
         } catch (err) { why.push(`${model}: ${err.message}`); }
       }
@@ -140,21 +140,40 @@ try {
           const proof = res.ok ? await res.json() : null;
           const offers = (await getJson(`${MAILBOX}?miner=${op.miner}`, 20_000)).body;
           const c = checkFallback(op, { proof, offers }, escrow, avoid);
-          if (c.ok) return { miner: op.miner, endpoint: op.endpoint, model: op.model };
+          if (c.ok) return { miner: op.miner, endpoint: op.endpoint, model: op.model, via: 'force', operator: false, minMilli: c.minMilli };
           why.push(`${op.source}: ${c.why}`);
         } catch (err) { why.push(`${op.source}: ${err.message}`); }
       }
       return null;
     };
-    const pick = (await ask(MODELS)) ?? (await askFallback());
+    // tensormesh's offer lane (spend-lib checkOfferPick): its picker names an edge with free
+    // slots only for a 30 FLOP force open, but the same miner's signed mailbox offer takes less.
+    const askOffer = async (models) => {
+      for (const model of models) {
+        try {
+          const refusal = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          const minF = Number(refusal.body?.min_escrow_flop);
+          const askFlop = Number.isFinite(minF) && minF > 0 && minF <= SPEND_POLICY.offerPickMaxFlop ? minF : SPEND_POLICY.offerPickFlop;
+          const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${askFlop}`, 20_000);
+          if (r.status !== 200 || !r.body?.miner) { why.push(`${model} offer lane: ${r.status} ${String(r.body?.error ?? 'no edge').slice(0, 120)}`); continue; }
+          const offers = (await getJson(`${MAILBOX}?miner=${r.body.miner}`, 20_000)).body;
+          const c = checkOfferPick(r.body, offers, escrow, avoid);
+          if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli };
+          why.push(`${model} offer lane: ${c.why}`);
+        } catch (err) { why.push(`${model} offer lane: ${err.message}`); }
+      }
+      return null;
+    };
+    const pick = (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askFallback());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
-    // A miner that never settled for us gets a small probe first (spend-lib probeEscrow).
-    const sent = probeEscrow(j, pick.miner, escrow);
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < escrow ? ' (first session with this miner: probe)' : ''} to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
+    // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
+    const sent = probeEscrow(j, pick.miner, escrow, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < escrow ? ' (first session on this miner or route: probe)' : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
+    const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', MAILBOX.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
-      '--via', 'force', '--lifetime', '1200', '--escrow-milli', String(sent), '--scored', '--max-tokens', String(SPEND_POLICY.maxTokens),
+      ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(SPEND_POLICY.maxTokens),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 35 * 60_000 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);

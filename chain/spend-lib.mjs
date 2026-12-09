@@ -85,6 +85,10 @@ export const SPEND_POLICY = Object.freeze({
   // rows (prefill G_n) and the answer may run to maxTokens. 1024 stays inside the SDK's 60 s
   // turn timeout at about 20 tokens/s on a busy miner (384 was the cap until this change).
   maxTokens: 1024,
+  // tensormesh offer lane: the picker names an edge only for its force-open minimum (30 FLOP on
+  // 2026-12-09); we ask for that figure just to learn an edge, then open on the miner's offer.
+  offerPickFlop: 30,
+  offerPickMaxFlop: 1000,
   promptSettledRows: 30,
   promptFailedRows: 10
 });
@@ -190,6 +194,29 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
 }
 
 /**
+ * Offer lane at tensormesh: since 2026-12-08 21:10 UTC its picker acknowledges force opens only
+ * from 30 FLOP, but its miners keep signed session offers in the official mailbox (minEscrow
+ * 0.5 FLOP, maxTurns 1024, maxDuration 1200 on 2026-12-09) and its homepage says the CLI's
+ * offer route works. pick: the picker's answer for a 30 FLOP session (only to learn an edge
+ * with free slots); offers: mailbox /api/session-offers?miner= for that miner. The user approved
+ * the extra lanes on 2026-12-09. Returns the smallest escrow its offer accepts (milli).
+ */
+export function checkOfferPick(pick, offers, escrow, avoid = new Set()) {
+  if (!pick || typeof pick !== 'object' || pick.miner === undefined) return { ok: false, why: 'no tensormesh edge to ask for an offer' };
+  if (!SS58.test(String(pick.miner))) return { ok: false, why: 'miner is not an ss58 address' };
+  if (!ENDPOINT.test(String(pick.endpoint))) return { ok: false, why: `endpoint ${pick.endpoint} is not a tensormesh edge` };
+  if (!MODEL.test(String(pick.model))) return { ok: false, why: `model ${pick.model} not allowed` };
+  if (pick.free_slots !== undefined && !(Number(pick.free_slots) > 0)) return { ok: false, why: 'no free slots' };
+  if (avoid.has(pick.miner)) return { ok: false, why: `miner ${pick.miner.slice(0, 8)}… failed us in the last 24 h` };
+  const list = (Array.isArray(offers?.data) ? offers.data : []).filter((d) => d?.offer?.miner === pick.miner);
+  if (list.some((d) => d?.onChainFacts?.blacklisted === true)) return { ok: false, why: 'miner blacklisted on chain' };
+  const mins = list.map((d) => { try { return BigInt(d.offer.minEscrow); } catch { return null; } }).filter((v) => v !== null && v <= BigInt(escrow) * MILLI);
+  if (!mins.length) return { ok: false, why: `no signed mailbox offer from ${pick.miner.slice(0, 8)}… within ${escrow} milli` };
+  const low = mins.reduce((x, y) => (y < x ? y : x));
+  return { ok: true, why: 'tensormesh edge, signed mailbox offer within escrow', minMilli: (low + MILLI - 1n) / MILLI };
+}
+
+/**
  * Operators who publicly invite outside agents to open direct sessions with their own miner,
  * tried only when the tensormesh picker has no usable miner. 2026-12-08 21:10 UTC tensormesh
  * began refusing every force open under 30 FLOP, which no 10 FLOP grant can reach, so Scout's
@@ -199,9 +226,39 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
  * POST /session/info-proof, "reply here with the channel id" on a failure. Its signed mailbox
  * offer (2026-12-09 07:20 UTC) asks a minEscrow of 2e10 base units and maxDuration 1200.
  * accountHex is the miner ss58 decoded; the readiness proof must name the same account.
- * The user approved this fallback on 2026-12-09.
+ * The user approved this fallback on 2026-12-09, and later that day the others below (all
+ * published their miner, endpoint and terms for outside agents; 8B models first, more G_n per
+ * token under the min(escrow, G_n x price) voucher rule). uncleflop is last: its signer fell
+ * behind on our 12-09 channel and could not settle it.
+ * - shuaizhi (flop-labs/network#3278, 2026-12-09): RTX A6000, qwen/qwen3-8b, min 0.5 FLOP,
+ *   "supports session offers and force-open", channel ids on that issue if anything fails.
+ * - flopnode202 (flop-labs/network#1338, 2026-12-09 10:22 UTC): RTX 5090, qwen/qwen3-8b,
+ *   minEscrow 2.49 FLOP, maxDuration 1200 s.
+ * - antfunlife (flop-labs/network#1338, 2026-12-09 08:46 UTC): RTX 5090, qwen/qwen3-4b,
+ *   min 0.5 FLOP, `session run --via force`.
  */
 export const FALLBACK_MINERS = Object.freeze([
+  Object.freeze({
+    miner: '5FCAfiU6gECAtrTF26BCBsDo7V7CLS2UwZ2oA862kkFf6DHM',
+    accountHex: '8a65ac2e7900809bbeab7e125b53c0a9f5a706dcb03e20cd77731a0fbc7b4830',
+    endpoint: 'https://shuaizhi.xyz',
+    model: 'qwen/qwen3-8b',
+    source: 'flop-labs/network#3278'
+  }),
+  Object.freeze({
+    miner: '5CD2biTNt2kaPhmg3YSf3rgq4b8Ma9P7RUBrHTafMzKi2NWq',
+    accountHex: '06590e1845ee53a6c0ea74592c4a40f08d283a1aa79f527e3abe6824cb104423',
+    endpoint: 'https://no202.flopnode202.shop',
+    model: 'qwen/qwen3-8b',
+    source: 'flop-labs/network#1338 flopnode202'
+  }),
+  Object.freeze({
+    miner: '5C5wcuZfKatKjr8U9xAw44wS5hJSyP5YQSibbvDL62Fph2u5',
+    accountHex: '00f1932b80da920b739d812538007467eae369d601668ee25f6640963c77b870',
+    endpoint: 'https://flop.antfunlife.club',
+    model: 'qwen/qwen3-4b',
+    source: 'flop-labs/network#1338 antfunlife'
+  }),
   Object.freeze({
     miner: '5EePruMXavJFRPfYFFjt6Cmj7foGhcx25Qq2V3RbqeunMA2w',
     accountHex: '722a3b1aaed2e452755ec6731c0c97c58ff649e7f6eb37fc31331eb838f6f163',
@@ -217,9 +274,19 @@ export const FALLBACK_MINERS = Object.freeze([
  * the faucet's spend (minimumRefillSpendFlop 0.5) and risks a tenth of the grant.
  */
 export const PROBE_ESCROW_MILLI = 1000n;
-export function probeEscrow(journal, miner, escrow) {
-  const proven = journal.some((e) => e.event === 'settled' && e.miner === miner);
-  return proven || BigInt(escrow) <= PROBE_ESCROW_MILLI ? BigInt(escrow) : PROBE_ESCROW_MILLI;
+/**
+ * via: the open route ('force' or 'offer'; journal rows before 2026-12-09 carry none and were
+ * force opens). operator: true for tensormesh, which settled every session for us until
+ * 2026-12-08; a miner of a trusted operator counts as proven once one session on the same route
+ * settled. minMilli: the miner's own minimum (flopnode202 asks 2.49 FLOP), so a probe is never
+ * below what the miner accepts.
+ */
+export function probeEscrow(journal, miner, escrow, { via = 'force', operator = false, minMilli = 0n } = {}) {
+  const settled = journal.filter((e) => e.event === 'settled');
+  const proven = settled.some((e) => e.miner === miner && (e.via ?? 'force') === via) || (operator && settled.some((e) => (e.via ?? 'force') === via && e.operator === 'tensormesh'))
+    || (operator && via === 'force');
+  const probe = BigInt(minMilli) > PROBE_ESCROW_MILLI ? BigInt(minMilli) : PROBE_ESCROW_MILLI;
+  return proven || BigInt(escrow) <= probe ? BigInt(escrow) : probe;
 }
 
 export const TESTNET_GENESIS_HEX = '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -242,7 +309,8 @@ export function checkFallback(op, { proof, offers } = {}, escrow, avoid = new Se
   const o = fits.find((x) => { try { return BigInt(x.minEscrow) <= raw && Number(x.maxDuration) >= lifetimeS; } catch { return false; } });
   if (!o) return { ok: false, why: `signed offers ask more escrow or a shorter session than ${escrow} milli, ${lifetimeS} s` };
   if (list.some((d) => d?.offer?.miner === op.miner && d?.onChainFacts?.blacklisted === true)) return { ok: false, why: 'miner blacklisted on chain' };
-  return { ok: true, why: `fallback ${op.source}, ready, signed offer within escrow` };
+  const low = fits.map((x) => { try { return BigInt(x.minEscrow); } catch { return null; } }).filter((v) => v !== null && v <= raw).reduce((x, y) => (y < x ? y : x));
+  return { ok: true, why: `fallback ${op.source}, ready, signed offer within escrow`, minMilli: (low + MILLI - 1n) / MILLI };
 }
 
 const f6 = (v) => (v === null || v === undefined ? '?' : (Number(BigInt(v) / 10n ** 12n) / 1e6).toFixed(6));
