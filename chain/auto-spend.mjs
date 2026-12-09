@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -96,7 +96,12 @@ try {
   const states = claimState(); const j0 = journal();
   agents.sort((x, y) => Number(grantOverdue(states, j0, y).overdue) - Number(grantOverdue(states, j0, x).overdue));
 
-  for (const a of agents) {
+  // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
+  // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
+  const queue = [...agents];
+  const ran = {};
+  while (queue.length) {
+    const a = queue.shift();
     const now = await read(a);
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
@@ -173,8 +178,9 @@ try {
     const pick = (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askFallback());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
-    const sent = probeEscrow(j, pick.miner, escrow, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < escrow ? ' (first session on this miner or route: probe)' : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
+    const part = sessionEscrow(escrow, pick.minMilli ?? 0n);
+    const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', MAILBOX.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const r = spawnSync(process.execPath, [
@@ -188,6 +194,8 @@ try {
     // One agent at a time: after anything but a settle the other agent waits for the next run,
     // so a path that just broke costs one open fee, not two.
     if (r.status !== 0) { exit = 2; break; }
+    ran[a] = (ran[a] ?? 0) + 1;
+    if (ran[a] < SPEND_POLICY.maxSessionsPerRun) queue.unshift(a);
   }
 } catch (err) {
   console.log(`auto-spend stopped: ${err.message}`); exit = 2;

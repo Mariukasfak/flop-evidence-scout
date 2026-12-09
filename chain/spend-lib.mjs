@@ -20,6 +20,14 @@ export const SPEND_POLICY = Object.freeze({
   reserveMilli: 300n,        // open + settle fees stay on hand (a session costs ~0.01-0.03)
   minEscrowMilli: 900n,      // tensormesh refuses opens below 0.9 FLOP (402, refunded)
   capMilli: 12000n,          // direct-session --scored cap; a refill grant is 10 FLOP
+  // Split a grant into sessions of about 2 FLOP (sessionEscrow). Under the 2026-12-09 rule a
+  // session's voucher is min(escrow, G_n x price) and G_n follows the tokens, not the escrow
+  // (12-09: 1 FLOP and ~9 FLOP sessions both ~20-42k G_n at 384 tokens), so k sessions of E/k
+  // earn min(E, k x G_n x price) >= min(E, G_n x price). Same day a 1 FLOP offer session settled
+  // while 8.93 (tensormesh edge-34) and 9.897 (uncleflop) FLOP ones missed the cooperative settle.
+  // Cost: one open + settle fee (~0.05 FLOP) per session.
+  sessionMilli: 2000n,
+  maxSessionsPerRun: 8,
   maxFailsPerDay: 2,
   failPauseMs: 45 * 60_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
@@ -151,6 +159,16 @@ export function escrowMilli(free, policy = SPEND_POLICY, reserveMilli = policy.r
   const m = BigInt(free) / MILLI - BigInt(reserveMilli);
   if (m < policy.minEscrowMilli) return null;
   return m > policy.capMilli ? policy.capMilli : m;
+}
+
+/**
+ * One session's share of the spendable escrow (milli): sessionMilli, or the miner's own minimum
+ * when higher; the whole escrow when what would be left could not open a session of its own.
+ */
+export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY) {
+  const e = BigInt(escrow);
+  const target = BigInt(minMilli) > policy.sessionMilli ? BigInt(minMilli) : policy.sessionMilli;
+  return e <= target + policy.minEscrowMilli ? e : target;
 }
 
 /** May this agent start a session now? */

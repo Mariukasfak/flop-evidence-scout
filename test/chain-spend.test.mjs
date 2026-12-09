@@ -265,6 +265,21 @@ test('probeEscrow: a miner that never settled for us gets 1 FLOP first (12-09 un
   assert.equal(probeEscrow(offerSettled, '5Shz', 9897n, { via: 'offer', operator: false }), PROBE_ESCROW_MILLI, 'other operators still probe');
 });
 
+test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unspendable rest', async () => {
+  const { sessionEscrow } = await import('../chain/spend-lib.mjs');
+  assert.equal(sessionEscrow(8930n), 2000n);
+  assert.equal(sessionEscrow(2900n), 2900n, 'rest 0.9 would be below a session: take all');
+  assert.equal(sessionEscrow(2901n), 2000n);
+  assert.equal(sessionEscrow(1500n), 1500n);
+  assert.equal(sessionEscrow(8930n, 3500n), 3500n, 'miner minimum above 2 FLOP');
+  assert.equal(sessionEscrow(4000n, 3500n), 4000n);
+  // 9.6 FLOP spendable -> 2 + 2 + 2 + 2 + 1.6: every FLOP leaves in a session.
+  let left = 9600n; const parts = [];
+  while (left >= SPEND_POLICY.minEscrowMilli) { const p = sessionEscrow(left); parts.push(p); left -= p; }
+  assert.deepEqual(parts, [2000n, 2000n, 2000n, 2000n, 1600n]);
+  assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
+});
+
 test('checkOfferPick: tensormesh edge with a signed mailbox offer within escrow (2026-12-09 shapes)', async () => {
   const { checkOfferPick } = await import('../chain/spend-lib.mjs');
   const pick = { model: 'qwen/qwen3-8b', miner: '5HEv6sP4hwF2ZtnTDBhpDh9dZvu3LG1SbTENjVSyhjoyrq4H', endpoint: 'https://edge-40.f.tensormesh.app', max_flop: 30, min_escrow_flop: 30, free_slots: 57 };
