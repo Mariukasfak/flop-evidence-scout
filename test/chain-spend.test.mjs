@@ -224,3 +224,13 @@ test('checkFallback: uncleflop only with a ready proof and a signed mailbox offe
   assert.match(checkFallback(op, { proof, offers }, 9897n, new Set([op.miner])).why, /failed us/);
   assert.equal(BigInt(offer.minEscrow) <= 9897n * MILLI, true);
 });
+
+test('probeEscrow: a miner that never settled for us gets 1 FLOP first (12-09 uncleflop channel stayed Open)', async () => {
+  const { probeEscrow, PROBE_ESCROW_MILLI } = await import('../chain/spend-lib.mjs');
+  const m = FALLBACK_MINERS[0].miner;
+  const j = [{ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: m, event: 'failed' }, { at: '2026-12-07T17:27:06Z', agent: 'scout', miner: '5Other', event: 'settled' }];
+  assert.equal(probeEscrow(j, m, 9897n), PROBE_ESCROW_MILLI);
+  assert.equal(probeEscrow(j, m, 900n), 900n, 'already small');
+  assert.equal(probeEscrow(j, '5Other', 9897n), 9897n, 'proven miner: full escrow');
+  assert.equal(probeEscrow([...j, { at: '2026-12-10T08:00:00Z', agent: 'scribe', miner: m, event: 'settled' }], m, 9897n), 9897n, 'after one settle with it');
+});

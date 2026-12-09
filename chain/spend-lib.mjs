@@ -201,6 +201,18 @@ export const FALLBACK_MINERS = Object.freeze([
     source: 'flop-labs/network#3197'
   })
 ]);
+/**
+ * Escrow for a miner that never settled a session for us: a small probe first.
+ * 2026-12-09 07:20 UTC Scout's first uncleflop session locked the whole 9.897 FLOP grant in a
+ * channel that stayed Open with no settlement (mistakes #37); a probe of 1 FLOP still counts as
+ * the faucet's spend (minimumRefillSpendFlop 0.5) and risks a tenth of the grant.
+ */
+export const PROBE_ESCROW_MILLI = 1000n;
+export function probeEscrow(journal, miner, escrow) {
+  const proven = journal.some((e) => e.event === 'settled' && e.miner === miner);
+  return proven || BigInt(escrow) <= PROBE_ESCROW_MILLI ? BigInt(escrow) : PROBE_ESCROW_MILLI;
+}
+
 export const TESTNET_GENESIS_HEX = '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 
 /**
