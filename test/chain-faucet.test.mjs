@@ -148,3 +148,83 @@ test('claimOrder: the agent funded longest ago claims first (one grant per IP pe
   assert.deepEqual(claimOrder(''), ['scribe', 'scout'], 'no history keeps the given order');
   assert.deepEqual(claimOrder('{"at":"2026-11-25T13:36:33Z","agent":"scribe","result":"funded"}'), ['scout', 'scribe'], 'never funded goes first');
 });
+
+// llms.txt "Get Testnet FLOP" of 2026-12-09 and faucet /chain asyncClaims: true.
+function fakeFaucet(steps) {
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    calls.push({ url, init });
+    const s = steps.shift();
+    if (!s) throw new Error('no more answers');
+    if (s.throw) throw new Error(s.throw);
+    return { status: s.status, headers: { get: (h) => (h.toLowerCase() === 'retry-after' && s.retryAfter != null ? String(s.retryAfter) : null) },
+      text: async () => (typeof s.body === 'string' ? s.body : JSON.stringify(s.body)) };
+  };
+  return { calls, fetchFn };
+}
+const RECEIPT = '0x' + 'ab'.repeat(16);
+const TX = '0x' + '12'.repeat(32);
+const URL_ = 'https://faucet.flop.network/v1/testnet/agent-claims';
+
+test('postAgentClaim: 202 receipt is polled with a Bearer header until 200 included; receipt never returned', async () => {
+  const { postAgentClaim } = await import('../chain/faucet-lib.mjs');
+  const { calls, fetchFn } = fakeFaucet([
+    { status: 202, retryAfter: 2, body: { success: false, status: 'pending', receipt: RECEIPT } },
+    { status: 202, retryAfter: 2, body: { success: false, status: 'pending', receipt: RECEIPT } },
+    { status: 503, retryAfter: 1, body: { error: 'busy', reason: 'faucet_busy', queue: 'busy' } },
+    { status: 200, body: { success: true, status: 'included', amount: 10, txHash: TX } },
+  ]);
+  const slept = [];
+  const r = await postAgentClaim({ url: URL_, payload: { address: 'a', nonce: '1', signature: '0x', async: true }, fetchFn, sleepFn: async (ms) => slept.push(ms) });
+  assert.equal(r.status, 200); assert.equal(r.body.txHash, TX); assert.equal(r.pending, false);
+  assert.equal(JSON.parse(calls[0].init.body).async, true);
+  assert.equal(calls[1].url, URL_ + '/status');
+  assert.equal(calls[1].init.headers.Authorization, 'Bearer ' + RECEIPT);
+  assert.ok(!calls[1].url.includes(RECEIPT), 'receipt kept out of the URL');
+  assert.deepEqual(slept, [2000, 2000, 1000]);
+  assert.ok(!JSON.stringify(r).includes(RECEIPT), 'receipt kept out of the result');
+});
+
+test('postAgentClaim: 502 transfer_failed is final; other status answers and the deadline stay pending', async () => {
+  const { postAgentClaim, nextClaimNonce } = await import('../chain/faucet-lib.mjs');
+  const pend = { status: 202, retryAfter: 5, body: { success: false, status: 'pending', receipt: RECEIPT } };
+  let f = fakeFaucet([pend, { status: 502, body: { reason: 'transfer_failed' } }]);
+  let r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.status, 502); assert.equal(r.body.reason, 'transfer_failed');
+  assert.notEqual(nextClaimNonce('5', r.body.reason, 10), '5', 'transfer_failed signs a higher nonce');
+
+  f = fakeFaucet([pend, { status: 401, body: { error: 'receipt unknown' } }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.status, 202); assert.equal(r.pending, true); assert.equal(r.body.lastStatus, 401);
+  assert.equal(nextClaimNonce('5', r.body.reason, 10), '5', 'unknown outcome keeps the nonce');
+
+  f = fakeFaucet([pend, { throw: 'socket hang up' }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.status, 202); assert.equal(r.pending, true);
+
+  let t = 0;
+  f = fakeFaucet([pend, pend, pend, pend]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t, deadlineMs: 12_000 });
+  assert.equal(r.status, 202); assert.equal(r.pending, true); assert.equal(f.calls.length, 3, 'stops polling at the deadline');
+});
+
+test('postAgentClaim: a 202 without async or with a malformed receipt is not followed; sync 200 passes through', async () => {
+  const { postAgentClaim } = await import('../chain/faucet-lib.mjs');
+  let f = fakeFaucet([{ status: 202, body: { success: false, status: 'pending', receipt: 'nope' } }]);
+  let r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.error, 'invalid claim receipt'); assert.equal(f.calls.length, 1);
+  f = fakeFaucet([{ status: 200, body: { success: true, amount: 10, txHash: TX } }]);
+  r = await postAgentClaim({ url: URL_, payload: {}, fetchFn: f.fetchFn });
+  assert.equal(r.status, 200); assert.equal(r.body.txHash, TX);
+  f = fakeFaucet([{ throw: 'timeout' }]);
+  r = await postAgentClaim({ url: URL_, payload: {}, fetchFn: f.fetchFn });
+  assert.equal(r.status, null); assert.equal(r.error, 'timeout');
+});
+
+test('nextClaimNonce: faucet_busy with queue "busy" (edge refusal) repeats the same signed nonce', async () => {
+  const { nextClaimNonce } = await import('../chain/faucet-lib.mjs');
+  const now = 1796800000000;
+  assert.equal(nextClaimNonce('1796767385196', 'faucet_busy', now, 'busy'), '1796767385196');
+  assert.equal(nextClaimNonce('1796767385196', 'faucet_busy', now, null), String(now));
+  assert.equal(nextClaimNonce('1796767385196', 'transfer_failed', now, 'busy'), String(now));
+});

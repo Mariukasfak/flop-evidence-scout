@@ -78,8 +78,11 @@ export function busyRetrySeconds(status, body) {
  * unknown. From 2026-11-30 21:00 to 2026-12-02 12:00 UTC Scout re-sent nonce 1796072406699
  * about 700 times and was never paid (network#2374: a parked nonce can answer busy forever).
  */
-export function nextClaimNonce(prevNonce, reason, now = Date.now()) {
+// Since the llms.txt text of 2026-12-09: a faucet_busy with `queue: "busy"` was refused by the
+// edge before it reached the faucet, so the SAME signed request is repeated (no new nonce).
+export function nextClaimNonce(prevNonce, reason, now = Date.now(), queue = null) {
   if (!['faucet_busy', 'transfer_failed'].includes(reason)) return String(prevNonce);
+  if (reason === 'faucet_busy' && queue === 'busy') return String(prevNonce);
   const prev = Number(prevNonce);
   return String(Number.isFinite(prev) && prev >= now ? prev + 1 : now);
 }
@@ -160,4 +163,55 @@ export function retryAtFor(status, body, now = Date.now()) {
   if (status !== 429) return null;
   const s = Number(body?.retryAfterSeconds);
   return Number.isFinite(s) && s > 0 ? new Date(now + s * 1000).toISOString() : null;
+}
+
+/**
+ * POST one signed agent claim and follow an asynchronous receipt (llms.txt "Get Testnet FLOP",
+ * text of 2026-12-09, faucet /chain `asyncClaims: true`; same flow as @flop-labs/sdk 0.16.1
+ * postFunding). A 202 `{status:"pending", receipt}` means the ledger reserved the grant: wait
+ * Retry-After, then GET <claimPath>/status with `Authorization: Bearer <receipt>` until 200
+ * (included/finalized, with txHash) or 502 transfer_failed. A 503 `queue:"busy"` while polling is
+ * waited out too. Any other status-read answer, or the deadline, leaves the outcome unknown: it is
+ * returned as status 202 / pending so the caller keeps the nonce and re-sends the same request
+ * later (same nonce = same transaction, never a second payment). The receipt is a bearer secret:
+ * it never leaves this function (not in the returned body, logs or state).
+ */
+export const CLAIM_RECEIPT_RE = /^0x[0-9a-f]{32}$/;
+export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  deadlineMs = 10 * 60_000, requestTimeoutMs = 60_000, now = () => Date.now() } = {}) {
+  const read = async (res) => {
+    const text = await res.text();
+    let body; try { body = JSON.parse(text); } catch { body = { raw: text.slice(0, 400) }; }
+    const ra = Number(res.headers?.get?.('retry-after'));
+    return { status: res.status, body, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null };
+  };
+  const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return rest; };
+  const unknown = (lastStatus, error = null) => ({ status: 202, body: { status: 'pending', lastStatus }, error, pending: true });
+  let r;
+  try {
+    r = await read(await fetchFn(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(requestTimeoutMs) }));
+  } catch (err) { return { status: null, body: null, error: err.message, pending: false }; }
+  const end = now() + deadlineMs;
+  let receipt = null;
+  for (;;) {
+    let delay;
+    if (r.status === 202) {
+      const b = r.body;
+      if (payload?.async !== true || b?.status !== 'pending' || typeof b?.receipt !== 'string' || !CLAIM_RECEIPT_RE.test(b.receipt)
+        || (receipt && b.receipt !== receipt)) return { status: 202, body: scrub(b), error: 'invalid claim receipt', pending: true };
+      receipt = b.receipt;
+      delay = r.retryAfter ? Math.min(r.retryAfter, 60) : 3;
+    } else if (receipt && r.status === 503 && r.body?.queue === 'busy') {
+      delay = r.retryAfter ? Math.min(r.retryAfter, 30) : 3;
+    } else break;
+    if (now() + delay * 1000 >= end) return unknown(r.status);
+    await sleepFn(delay * 1000);
+    try {
+      r = await read(await fetchFn(`${url}/status`, { method: 'GET', redirect: 'error', cache: 'no-store',
+        headers: { Authorization: `Bearer ${receipt}` }, signal: AbortSignal.timeout(requestTimeoutMs) }));
+    } catch (err) { return unknown(null, `status read: ${err.message}`); }
+  }
+  if (receipt && !(r.status === 200 || (r.status === 502 && r.body?.reason === 'transfer_failed'))) return unknown(r.status);
+  return { status: r.status, body: scrub(r.body), error: null, pending: false };
 }

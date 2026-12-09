@@ -30,7 +30,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds, claimGate, gateWaitMs, retryAtFor, lastSettledAt, nextClaimNonce } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, gateWaitMs, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -92,11 +92,13 @@ if (gate.action === 'wait') {
 const prevFinal = gate.action === 'new';
 // Never a second claim beside an unfinished one: a re-check keeps its nonce unless the faucet's
 // last answer for it was a definite unpaid refusal (faucet_busy, transfer_failed).
-let nonce = gate.action === 'recheck' ? nextClaimNonce(gate.nonce, prev.reason) : String(Date.now());
+let nonce = gate.action === 'recheck' ? nextClaimNonce(gate.nonce, prev.reason, undefined, prev.queue) : String(Date.now());
 const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 
 // Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
 const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
+// /chain `asyncClaims: true` (2026-12-09): claims go to the async receipt lane.
+const asyncClaims = chain?.asyncClaims === true;
 let limits = await readLimits();
 for (let i = 0; i < 6 && !check; i++) {
   const wait = capWaitMs(limits);
@@ -111,7 +113,7 @@ if (limits?.faucet?.status !== 'open' || claimPath !== '/v1/testnet/agent-claims
   console.log(`faucet status ${limits?.faucet?.status}${next ? ` (frees ${next})` : ''}, claimPath ${claimPath}; nothing sent`); process.exit(2);
 }
 
-console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${rechecked ? ' (re-check)' : gate.action === 'recheck' ? ` (higher nonce: ${gate.nonce} was refused ${prev.reason})` : ''}`);
+console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open${asyncClaims ? ' async' : ''} (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${rechecked ? ' (re-check)' : gate.action === 'recheck' ? ` (higher nonce: ${gate.nonce} was refused ${prev.reason})` : ''}`);
 if (check) { console.log('check only: nothing sent'); process.exit(0); }
 
 const { u8aToHex, stringToU8a } = await import('@polkadot/util');
@@ -140,27 +142,20 @@ const firstAt = prev && !prevFinal ? prev.at : new Date().toISOString();
 const saveSent = () => saveMine({ at: firstAt, nonce, address, result: 'sent' });
 saveSent();
 
-async function post() {
-  try {
-    const res = await fetch(`${FAUCET}${claimPath}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ address, nonce, signature }), signal: AbortSignal.timeout(60_000),
-    });
-    const text = await res.text();
-    let body; try { body = JSON.parse(text); } catch { body = { raw: text.slice(0, 400) }; }
-    return { status: res.status, body, error: null };
-  } catch (err) { return { status: null, body: null, error: err.message }; }
-}
+// llms.txt 2026-12-09: send `async: true` when /chain advertises asyncClaims, then follow the
+// 202 receipt (postAgentClaim keeps the receipt out of logs and state).
+const post = () => postAgentClaim({ url: `${FAUCET}${claimPath}`,
+  payload: { address, nonce, signature, ...(asyncClaims ? { async: true } : {}) } });
 
 let answer;
 for (let attempt = 1; ; attempt++) {
   answer = await post();
   const wait = answer.error ? null : busyRetrySeconds(answer.status, answer.body);
   if (wait === null || attempt >= posts) break;
-  const rotate = nextClaimNonce(nonce, answer.body?.reason) !== nonce;
+  const rotate = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue) !== nonce;
   console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
   await sleep(wait * 1000);
-  if (rotate) { nonce = nextClaimNonce(nonce, answer.body?.reason); signature = sign(nonce); saveSent(); }
+  if (rotate) { nonce = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue); signature = sign(nonce); saveSent(); }
 }
 const { status, body, error } = answer;
 
@@ -168,8 +163,8 @@ const txHash = body?.txHash ?? body?.tx ?? null;
 // address_cooldown: this wallet was already paid in the last 24 h (an earlier claim), a final answer.
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : body?.reason === 'address_cooldown' ? 'refused' : status >= 400 && status < 500 && status !== 429 ? 'refused' : 'sent';
 const now = new Date().toISOString();
-saveMine({ at: firstAt, nonce, address, result, status, txHash, reason: body?.reason ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
+saveMine({ at: firstAt, nonce, address, result, status, txHash, reason: body?.reason ?? null, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
   doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null });
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
-console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
+console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason, undefined, body?.queue) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
