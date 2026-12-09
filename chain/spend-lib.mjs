@@ -77,7 +77,16 @@ export const SPEND_POLICY = Object.freeze({
   // the open reserve is about 4.4 FLOP, which leaves about 6.5 FLOP of a 10.9 grant as escrow.
   lateAfterMs: 30 * 3600_000,
   lateEnterMultiplier: 400,
-  lateMaxMultiplier: 450
+  lateMaxMultiplier: 450,
+  // Voucher rule change (@flop_labs 2026-12-09 ~10:11 UTC, x.com/flop_labs/status/2130606135707398374):
+  // vouchers = min(escrow, G_n processed x fixed network price), retroactive; a large escrow no
+  // longer raises the count. The fixed price is not published yet, so for the same escrow a
+  // session should process as much real work as it can: the prompt carries all recent journal
+  // rows (prefill G_n) and the answer may run to maxTokens. 1024 stays inside the SDK's 60 s
+  // turn timeout at about 20 tokens/s on a busy miner (384 was the cap until this change).
+  maxTokens: 1024,
+  promptSettledRows: 30,
+  promptFailedRows: 10
 });
 
 /**
@@ -242,16 +251,16 @@ const f6 = (v) => (v === null || v === undefined ? '?' : (Number(BigInt(v) / 10n
  * The session's work: an analysis of our own recent settled sessions (fees, G_n, tokens per
  * FLOP), which we read back to tune escrow size and miner choice. Real data each time.
  */
-export function buildPrompt(journal) {
-  const rows = journal.filter((e) => e.event === 'settled').slice(-6).map((e) => {
+export function buildPrompt(journal, policy = SPEND_POLICY) {
+  const rows = journal.filter((e) => e.event === 'settled').slice(-policy.promptSettledRows).map((e) => {
     const fee = e.spentTotal && e.maxFlop ? BigInt(e.spentTotal) - BigInt(e.maxFlop) : null;
     return `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)} model ${e.model} escrow ${f6(e.maxFlop)} minerPaid ${f6(e.minerPaid)} G_n ${e.aggregateGn ?? '?'} tokens ${e.completionTokens ?? '?'} buyerFees ${f6(fee)}`;
   });
-  const fails = journal.filter((e) => e.event === 'failed').slice(-4).map((e) => `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)}: ${String(e.error).slice(0, 80)}`);
+  const fails = journal.filter((e) => e.event === 'failed').slice(-policy.promptFailedRows).map((e) => `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)}: ${String(e.error).slice(0, 160)}`);
   return [
-    'You analyse the paid inference sessions of two FLOP Testnet agents. Each session escrows FLOP, the miner is paid 85% on a cooperative settle, and the agent earns a voucher equal to the escrow.',
+    'You analyse the paid inference sessions of two FLOP Testnet agents. Each session escrows FLOP, the miner is paid 85% on a cooperative settle, and since 2026-12-09 the agent earns vouchers equal to min(escrow, G_n processed x a fixed network price).',
     'Recent settled sessions:', ...(rows.length ? rows : ['(none yet)']),
     'Recent failed sessions:', ...(fails.length ? fails : ['(none)']),
-    'Compute for each settled session: buyer fees as a percent of escrow, FLOP of escrow per 1000 G_n, completion tokens per FLOP. Name any outlier, say whether failures cluster on a miner, and give one concrete recommendation for the next session (escrow size, token cap or miner choice). Under 200 words, plain text.'
+    'Write a full report in plain text. 1) A table row per settled session: buyer fees as a percent of escrow, FLOP of escrow per 1000 G_n, G_n per completion token, completion tokens per FLOP. 2) Name outliers and explain each. 3) Say whether failures cluster on a miner, a model or a time of day, and what the error texts suggest. 4) Compare models by G_n per token. 5) Give three concrete recommendations for the next session (escrow size, token cap, model and miner choice) with the numbers behind each. Be thorough.'
   ].join('\n');
 }

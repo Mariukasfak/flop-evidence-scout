@@ -197,6 +197,20 @@ test('readJournal and buildPrompt: real session numbers go into the prompt', () 
   assert.match(buildPrompt([]), /\(none yet\)/);
 });
 
+test('buildPrompt and maxTokens: 2026-12-09 voucher rule (min of escrow and G_n x price) asks for more real work per session', () => {
+  assert.equal(SPEND_POLICY.maxTokens, 1024);
+  const lines = [];
+  for (let i = 0; i < 40; i++) lines.push(JSON.stringify({ at: `2026-12-0${1 + (i % 8)}T10:${String(i).padStart(2, '0')}:00.000Z`, agent: 'scout', miner: `m${i}`, model: 'qwen/qwen3-8b', maxFlop: '9000000000000000000', event: 'settled', minerPaid: '7650000000000000000', aggregateGn: String(20000 + i), completionTokens: '384', spentTotal: '9010000000000000000' }));
+  for (let i = 0; i < 12; i++) lines.push(JSON.stringify({ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: 'cooperative settlement deadline exceeded' }));
+  const p = buildPrompt(readJournal(lines.join('\n')));
+  assert.equal((p.match(/ G_n 2\d{4} /g) || []).length, SPEND_POLICY.promptSettledRows, 'the last 30 settled rows go in');
+  assert.match(p, /G_n 20039 /);
+  assert.doesNotMatch(p, /G_n 20009 /);
+  assert.equal((p.match(/cooperative settlement deadline exceeded/g) || []).length, SPEND_POLICY.promptFailedRows);
+  assert.match(p, /min\(escrow, G_n processed x a fixed network price\)/);
+  assert.doesNotMatch(p, /Under 200 words/);
+});
+
 test('checkFallback: uncleflop only with a ready proof and a signed mailbox offer that fit (2026-12-09 shapes)', () => {
   const op = FALLBACK_MINERS[0];
   assert.equal(op.endpoint, 'https://miner.uncleflop.site');

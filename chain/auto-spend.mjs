@@ -11,7 +11,7 @@
  * (flop.tensormesh.app/api/pick, operator invites outside buyers in flop-labs/network#1884)
  * for its freest miner, check the answer (tensormesh edge, allowed model, min escrow, not a
  * miner that failed us in 24 h), and run one direct-session.mjs --scored session with
- * escrow = free - reserve, --max-tokens 384, lifetime 1200 s. The reserve follows the chain
+ * escrow = free - reserve, --max-tokens SPEND_POLICY.maxTokens (1024), lifetime 1200 s. The reserve follows the chain
  * fee multiplier (spend-lib feePlan: our own open and refund fees scale with it since runtime
  * 1014047), and above its ceiling nothing is signed. direct-session.mjs logs the
  * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
@@ -154,7 +154,7 @@ try {
     if (check) continue;
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
-      '--via', 'force', '--lifetime', '1200', '--escrow-milli', String(sent), '--scored', '--max-tokens', '384',
+      '--via', 'force', '--lifetime', '1200', '--escrow-milli', String(sent), '--scored', '--max-tokens', String(SPEND_POLICY.maxTokens),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 35 * 60_000 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
