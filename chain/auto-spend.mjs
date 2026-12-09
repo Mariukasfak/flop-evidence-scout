@@ -3,7 +3,11 @@
  * Hourly unattended spend of the agents' faucet grants on FLOP Testnet (mini PC task
  * FLOP-auto-spend, C:/FlopChain/auto-spend.ps1, log C:/FlopChain/auto-spend.log).
  *
- *   node auto-spend.mjs [--agent scout|scribe] [--check]
+ *   node auto-spend.mjs [--agent scout|scribe] [--check] [--reviewed]
+ *
+ * --reviewed (only with --agent): a person found and fixed the cause of the day's failures, so
+ * the "two failures a day" stop is lifted for this one run; the in-flight and post-failure pause
+ * checks stay.
  *
  * For each agent (Scribe, then Scout): when its free balance leaves at least 0.9 FLOP above
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
@@ -35,6 +39,8 @@ const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const only = opt(args, 'agent', null);
+const reviewed = args.includes('--reviewed');
+if (reviewed && !only) { console.log('--reviewed needs --agent'); process.exit(2); }
 const agents = only ? [only] : ['scribe', 'scout'];
 if (agents.some((a) => !['scout', 'scribe'].includes(a))) { console.log('agent must be scout or scribe'); process.exit(2); }
 
@@ -95,7 +101,7 @@ try {
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
-    const gate = spendGate(j, a);
+    const gate = spendGate(j, a, Date.now(), reviewed ? { ...SPEND_POLICY, maxFailsPerDay: Infinity } : SPEND_POLICY);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);

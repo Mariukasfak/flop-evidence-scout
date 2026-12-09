@@ -26,6 +26,10 @@ test('spendGate: in-flight start, two failures a day and the pause after a failu
   assert.equal(spendGate([{ at: at(50), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(1500), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
+  // auto-spend --reviewed lifts only the daily count; the pause after a failure stays.
+  const reviewed = { ...SPEND_POLICY, maxFailsPerDay: Infinity };
+  assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now, reviewed).ok, true);
+  assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(20), agent: 'scout', event: 'failed' }], 'scout', now, reviewed).ok, false);
   // 2026-12-01: two failures followed by a settle no longer block the next grant's spend.
   const healed = [{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(280), agent: 'scout', event: 'failed' }, { at: at(276), agent: 'scout', event: 'start' }, { at: at(273), agent: 'scout', event: 'settled' }];
   assert.equal(spendGate(healed, 'scout', now).ok, true);
