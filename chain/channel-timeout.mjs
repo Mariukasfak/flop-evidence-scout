@@ -10,6 +10,7 @@
  * decision: 2026-12-09 uncleflop (flop-labs/network#3197) asked us to refund channel
  * 0x421d...ca93 by timeout after his signer fell behind; the user approved it the same day.
  * Never for a session that failed through our own fault (the miner served and we did not sign).
+ * Since 2026-12-09 the user leaves refunds of our own stuck channels to the operator's judgement.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +41,10 @@ try {
   if (payer && payer !== signer.address) throw new Error(`channel payer ${payer} is not ${agent} ${signer.address}`);
   // The pallet refuses a timeout before openedAt + sla.maxDuration (blocks) with
   // SessionNotExpired, and the fee is paid anyway (2026-12-09, 0xebf9…58cc): wait locally.
+  // A force or offer open the miner never acknowledges closes by itself and returns the escrow;
+  // timeout on it fails with BadState and the fee is paid anyway (2026-12-10, two Scribe channels).
+  const state = ch.state && typeof ch.state === 'object' ? Object.keys(ch.state)[0] : String(ch.state ?? '');
+  if (send && /closed|settled|timed|refunded/i.test(state)) throw new Error(`channel is already ${state}; nothing signed`);
   const ends = Number(ch.openedAt) + Number(ch.sla?.maxDuration ?? 0);
   if (send && Number.isFinite(ends) && head <= ends) throw new Error(`window ends at block ${ends}, now ${head} (~${Math.ceil((ends - head) * 1.3 / 60)} min); nothing signed`);
   if (!send) { console.log(`check only, nothing signed (add --send to submit computeChannel.timeout; window ends at block ${ends})`); }
