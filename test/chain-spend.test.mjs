@@ -305,6 +305,14 @@ test('spendGate: fee refusals do not count, refunded failures get more room (202
   assert.equal(spendGate([...kept(600, B), ...kept(200, B)], 'scout', now).ok, false);
   // a refunded failure 20 min ago still pauses
   assert.equal(spendGate(refunded(20, B), 'scout', now).ok, false);
+  // an open the pool refused (free unchanged) neither counts, pauses nor marks the miner
+  const invalid = [
+    { at: at(30), agent: 'scribe', event: 'start', maxFlop: E, miner: 'M6', freeBefore: '19287512224385522415' },
+    { at: at(29), agent: 'scribe', event: 'failed', maxFlop: E, miner: 'M6', channelId: '0x1430', error: 'open submission outcome unknown; retain the original intent and reconcile before retrying (channel 0x1430)', freeAfter: '19287512224385522415' }
+  ];
+  assert.equal(spendGate(invalid, 'scribe', now).ok, true);
+  assert.equal(avoidMiners(invalid, now).has('M6'), false);
+  assert.equal(avoidMiners([...refunded(30, B)].map((e) => ({ ...e, miner: 'M7' })), now).has('M7'), true);
   // no freeAfter (unknown outcome) counts as kept
   const unknown = [...kept(600, B)]; unknown[1] = { ...unknown[1], freeAfter: null };
   assert.equal(spendGate([...unknown, ...kept(200, B)], 'scout', now).ok, false);

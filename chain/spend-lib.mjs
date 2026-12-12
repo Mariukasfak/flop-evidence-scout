@@ -185,6 +185,19 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY) {
   return e <= target + rest ? e : target;
 }
 
+/**
+ * Did this failure cost nothing at all (free balance unchanged: the open transaction was refused
+ * by the pool, e.g. "Transaction outcome unconfirmed (Invalid …)" on 2026-12-10 21:10 and
+ * 2026-12-12 10:30 UTC)? rows: the journal, any agents.
+ */
+export function costNothing(rows, fail) {
+  const i = rows.indexOf(fail);
+  const start = rows.slice(0, i).reverse().find((e) => e.event === 'start' && e.agent === fail.agent);
+  try {
+    return Boolean(start?.freeBefore) && fail.freeAfter != null && BigInt(start.freeBefore) === BigInt(fail.freeAfter);
+  } catch { return false; }
+}
+
 /** Did this failed session's escrow come back by the time it was journaled (fee lost only)? */
 export function escrowReturned(rows, fail) {
   const i = rows.indexOf(fail);
@@ -206,7 +219,7 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   const lastSettle = Math.max(-Infinity, ...mine.filter((e) => e.event === 'settled').map((e) => Date.parse(e.at)));
   // A fee refusal before any channel existed signed nothing and says nothing about the path.
   const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS && Date.parse(e.at) > lastSettle
-    && !(e.channelId === null && !/\(channel 0x/.test(String(e.error)) && isFeeGate(e.error)));
+    && !(e.channelId === null && !/\(channel 0x/.test(String(e.error)) && isFeeGate(e.error)) && !costNothing(mine, e));
   // A failure whose escrow came back (the open was never acknowledged and the channel closed by
   // itself) cost only its fee; those get more room before a person must look, because an agent
   // without a settle loses its next faucet refill (2026-12-11: Scout refused, no settle since
@@ -222,7 +235,7 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
 /** Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error). */
 export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   const out = new Set();
-  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   return out;
 }
 
