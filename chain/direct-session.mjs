@@ -97,7 +97,11 @@ log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, fr
 
 let exit = 0;
 try {
-  const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
+  // The SDK refuses opens above 50x by default (0.16.0); --max-fee-mult is the ceiling our fee
+  // reserve was sized for (auto-spend feePlan: up to 400x for a late grant), so it replaces that
+  // default (2026-12-12 10:22 UTC: Scout's late grant refused at 51.8x, nothing signed).
+  const feeCap = maxFeeMult !== undefined ? { maxFeeMultiplierRaw: BigInt(Math.ceil(maxFeeMult * 1e6)) * 10n ** 12n } : {};
+  const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
   const after = await free();
   const rc = r.receipts[0] ?? {};
   const out = {
