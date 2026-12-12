@@ -29,6 +29,7 @@ export const SPEND_POLICY = Object.freeze({
   sessionMilli: 2000n,
   maxSessionsPerRun: 8,
   maxFailsPerDay: 2,
+  maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
   failPauseMs: 45 * 60_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
@@ -151,7 +152,7 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
 }
 
 /** A miner's or the picker's chain-fee gate: nobody's fault, the same miner is fine once fees fall. */
-export const isFeeGate = (text) => /chain fees are [\d.]+ times normal|"min_flop_now"|escrow_below_minimum/.test(String(text ?? ''));
+export const isFeeGate = (text) => /chain fees are [\d.]+ times normal|"min_flop_now"|escrow_below_minimum|fee multiplier [\d.]+x exceeds ceiling/.test(String(text ?? ''));
 const DAY_MS = 24 * 3600_000;
 
 /** Journal lines (flop-direct-sessions.jsonl text) as objects, bad lines skipped. */
@@ -184,6 +185,16 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY) {
   return e <= target + rest ? e : target;
 }
 
+/** Did this failed session's escrow come back by the time it was journaled (fee lost only)? */
+export function escrowReturned(rows, fail) {
+  const i = rows.indexOf(fail);
+  const start = rows.slice(0, i).reverse().find((e) => e.event === 'start');
+  try {
+    if (!start?.freeBefore || fail.freeAfter == null || !fail.maxFlop) return false;
+    return BigInt(start.freeBefore) - BigInt(fail.freeAfter) < BigInt(fail.maxFlop) / 2n;
+  } catch { return false; }
+}
+
 /** May this agent start a session now? */
 export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLICY) {
   const mine = journal.filter((e) => e.agent === agent);
@@ -193,8 +204,16 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // agent's last settle count (2026-12-01: Scribe's 10 FLOP grant sat 7.5 h because of two
   // failures on 11-30 08:22 / 08:42 that a settle at 08:46 had already followed).
   const lastSettle = Math.max(-Infinity, ...mine.filter((e) => e.event === 'settled').map((e) => Date.parse(e.at)));
-  const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS && Date.parse(e.at) > lastSettle);
-  if (fails.length >= policy.maxFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
+  // A fee refusal before any channel existed signed nothing and says nothing about the path.
+  const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS && Date.parse(e.at) > lastSettle
+    && !(e.channelId === null && !/\(channel 0x/.test(String(e.error)) && isFeeGate(e.error)));
+  // A failure whose escrow came back (the open was never acknowledged and the channel closed by
+  // itself) cost only its fee; those get more room before a person must look, because an agent
+  // without a settle loses its next faucet refill (2026-12-11: Scout refused, no settle since
+  // its grant). Each one also puts its miner on the 24 h avoid list, so retries go elsewhere.
+  const costly = fails.filter((e) => !escrowReturned(mine, e));
+  if (costly.length >= policy.maxFailsPerDay) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
+  if (fails.length >= policy.maxRefundedFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
   const lastFail = fails[fails.length - 1];
   if (lastFail && now - Date.parse(lastFail.at) < policy.failPauseMs) return { ok: false, why: `last session failed at ${lastFail.at}; pausing` };
   return { ok: true, why: 'clear' };

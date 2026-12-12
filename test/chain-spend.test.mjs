@@ -281,6 +281,35 @@ test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unsp
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
 });
 
+test('spendGate: fee refusals do not count, refunded failures get more room (2026-12-12)', () => {
+  const now = Date.parse('2026-12-12T11:00:00Z');
+  const at = (min) => new Date(now - min * 60_000).toISOString();
+  const E = '4400000000000000000';
+  const refunded = (min, before) => [
+    { at: at(min + 25), agent: 'scout', event: 'start', maxFlop: E, freeBefore: String(before) },
+    { at: at(min), agent: 'scout', event: 'failed', maxFlop: E, channelId: '0xab', error: 'miner acknowledgement timed out', freeAfter: String(before - 30000000000000000n) }
+  ];
+  const kept = (min, before) => [
+    { at: at(min + 25), agent: 'scout', event: 'start', maxFlop: E, freeBefore: String(before) },
+    { at: at(min), agent: 'scout', event: 'failed', maxFlop: E, channelId: '0xcd', error: 'turn 0 timed out', freeAfter: String(before - 4430000000000000000n) }
+  ];
+  const fee = { at: at(5), agent: 'scout', event: 'failed', maxFlop: E, channelId: null, error: 'direct session open refused: chain fee multiplier 51.76x exceeds ceiling 50x' };
+  const B = 10000000000000000000n;
+  // the SDK fee refusal right now neither pauses nor counts
+  assert.equal(spendGate([fee], 'scout', now).ok, true);
+  // three refunded failures (fee only) still leave room; the fourth stops
+  const three = [...refunded(600, B), ...refunded(400, B), ...refunded(200, B)];
+  assert.equal(spendGate(three, 'scout', now).ok, true, spendGate(three, 'scout', now).why);
+  assert.equal(spendGate([...three, ...refunded(100, B)], 'scout', now).ok, false);
+  // two failures that kept their escrow stop as before
+  assert.equal(spendGate([...kept(600, B), ...kept(200, B)], 'scout', now).ok, false);
+  // a refunded failure 20 min ago still pauses
+  assert.equal(spendGate(refunded(20, B), 'scout', now).ok, false);
+  // no freeAfter (unknown outcome) counts as kept
+  const unknown = [...kept(600, B)]; unknown[1] = { ...unknown[1], freeAfter: null };
+  assert.equal(spendGate([...unknown, ...kept(200, B)], 'scout', now).ok, false);
+});
+
 test('sessionEscrow and sessionTokens: the picker minimum sizes every session (2026-12-12, 4.4 FLOP)', async () => {
   const { sessionEscrow, sessionTokens } = await import('../chain/spend-lib.mjs');
   // Scout 9.92 FLOP spendable against a 4.4 FLOP minimum: 4.4 + 5.52, never a 2 FLOP open.
