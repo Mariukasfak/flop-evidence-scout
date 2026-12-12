@@ -99,9 +99,19 @@ export const SPEND_POLICY = Object.freeze({
   // 2026-12-09); we ask for that figure just to learn an edge, then open on the miner's offer.
   offerPickFlop: 30,
   offerPickMaxFlop: 1000,
-  promptSettledRows: 30,
-  promptFailedRows: 10
+  promptSettledRows: 200,
+  promptFailedRows: 40
 });
+
+/**
+ * Answer cap for one session: SPEND_POLICY.maxTokens, lowered to the picker's own max_tokens for
+ * that edge (2026-12-12: 300 on the qwen3-14b heavy lane; 14b at 384 timed out turn 0 on
+ * 2026-12-11, channel 0x82ab…696b).
+ */
+export function sessionTokens(pickMaxTokens, policy = SPEND_POLICY) {
+  const m = Number(pickMaxTokens);
+  return Number.isInteger(m) && m >= 64 && m < policy.maxTokens ? m : policy.maxTokens;
+}
 
 /**
  * Has this agent's last faucet grant waited long enough unspent to accept raised fees?
@@ -167,8 +177,11 @@ export function escrowMilli(free, policy = SPEND_POLICY, reserveMilli = policy.r
  */
 export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY) {
   const e = BigInt(escrow);
-  const target = BigInt(minMilli) > policy.sessionMilli ? BigInt(minMilli) : policy.sessionMilli;
-  return e <= target + policy.minEscrowMilli ? e : target;
+  const min = BigInt(minMilli);
+  const target = min > policy.sessionMilli ? min : policy.sessionMilli;
+  // The rest must reach the same miner's minimum too (2026-12-12: tensormesh serves from 4.4 FLOP).
+  const rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
+  return e <= target + rest ? e : target;
 }
 
 /** May this agent start a session now? */

@@ -29,12 +29,14 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const PICK = 'https://flop.tensormesh.app/api/pick';
-const MODELS = ['qwen/qwen3-8b', 'qwen/qwen3-14b'];
+// 14b first: about twice the G_n of 8b per session (2026-12-10: 111,021 for 3.947 FLOP vs
+// 55-61k for 2 FLOP on 8b), and under min(escrow, G_n x price) more G_n can only help.
+const MODELS = ['qwen/qwen3-14b', 'qwen/qwen3-8b'];
 const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
 const args = process.argv.slice(2);
 const check = args.includes('--check');
@@ -129,7 +131,9 @@ try {
         try {
           const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
           const c = checkPick(r.body, escrow, avoid);
-          if (r.status === 200 && c.ok) return { ...r.body, via: 'force', operator: true };
+          // The picker's own minimum sizes the session: a force open below it is never
+          // acknowledged (2026-12-11/12: four 2 FLOP opens against a 4.4 FLOP minimum timed out).
+          if (r.status === 200 && c.ok) return { ...r.body, via: 'force', operator: true, minMilli: BigInt(Math.ceil(Number(r.body.min_escrow_flop) * 1000)), maxTokens: r.body.max_tokens };
           why.push(`${model}: ${r.status} ${c.why}`);
         } catch (err) { why.push(`${model}: ${err.message}`); }
       }
@@ -169,7 +173,7 @@ try {
           if (r.status !== 200 || !r.body?.miner) { why.push(`${model} offer lane: ${r.status} ${String(r.body?.error ?? 'no edge').slice(0, 120)}`); continue; }
           const offers = (await getJson(`${MAILBOX}?miner=${r.body.miner}`, 20_000)).body;
           const c = checkOfferPick(r.body, offers, escrow, avoid);
-          if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli };
+          if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli, maxTokens: r.body.max_tokens };
           why.push(`${model} offer lane: ${c.why}`);
         } catch (err) { why.push(`${model} offer lane: ${err.message}`); }
       }
@@ -180,12 +184,12 @@ try {
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const part = sessionEscrow(escrow, pick.minMilli ?? 0n);
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model}${check ? ' (check only, nothing signed)' : ''}`);
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', MAILBOX.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
-      ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(SPEND_POLICY.maxTokens),
+      ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 35 * 60_000 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);

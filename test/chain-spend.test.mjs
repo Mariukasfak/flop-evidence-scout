@@ -205,12 +205,13 @@ test('buildPrompt and maxTokens: 2026-12-09 voucher rule (min of escrow and G_n 
   // 1024 missed the SDK's hard 60 s turn deadline on 11-30 and 12-09 (mistakes #24, #39).
   assert.ok(SPEND_POLICY.maxTokens <= 384, `maxTokens ${SPEND_POLICY.maxTokens} above 384`);
   const lines = [];
-  for (let i = 0; i < 40; i++) lines.push(JSON.stringify({ at: `2026-12-0${1 + (i % 8)}T10:${String(i).padStart(2, '0')}:00.000Z`, agent: 'scout', miner: `m${i}`, model: 'qwen/qwen3-8b', maxFlop: '9000000000000000000', event: 'settled', minerPaid: '7650000000000000000', aggregateGn: String(20000 + i), completionTokens: '384', spentTotal: '9010000000000000000' }));
-  for (let i = 0; i < 12; i++) lines.push(JSON.stringify({ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: 'cooperative settlement deadline exceeded' }));
+  for (let i = 0; i < 250; i++) lines.push(JSON.stringify({ at: `2026-12-0${1 + (i % 8)}T10:${String(i % 60).padStart(2, '0')}:00.000Z`, agent: 'scout', miner: `m${i}`, model: 'qwen/qwen3-8b', maxFlop: '9000000000000000000', event: 'settled', minerPaid: '7650000000000000000', aggregateGn: String(20000 + i), completionTokens: '384', spentTotal: '9010000000000000000' }));
+  for (let i = 0; i < 50; i++) lines.push(JSON.stringify({ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: 'cooperative settlement deadline exceeded' }));
   const p = buildPrompt(readJournal(lines.join('\n')));
-  assert.equal((p.match(/ G_n 2\d{4} /g) || []).length, SPEND_POLICY.promptSettledRows, 'the last 30 settled rows go in');
-  assert.match(p, /G_n 20039 /);
-  assert.doesNotMatch(p, /G_n 20009 /);
+  assert.equal((p.match(/ G_n 2\d{4} /g) || []).length, SPEND_POLICY.promptSettledRows, 'the last 200 settled rows go in (whole history: more prefill G_n)');
+  assert.match(p, /G_n 20249 /);
+  assert.match(p, /G_n 20050 /);
+  assert.doesNotMatch(p, /G_n 20049 /);
   assert.equal((p.match(/cooperative settlement deadline exceeded/g) || []).length, SPEND_POLICY.promptFailedRows);
   assert.match(p, /min\(escrow, G_n processed x a fixed network price\)/);
   assert.doesNotMatch(p, /Under 200 words/);
@@ -278,6 +279,23 @@ test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unsp
   while (left >= SPEND_POLICY.minEscrowMilli) { const p = sessionEscrow(left); parts.push(p); left -= p; }
   assert.deepEqual(parts, [2000n, 2000n, 2000n, 2000n, 1600n]);
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
+});
+
+test('sessionEscrow and sessionTokens: the picker minimum sizes every session (2026-12-12, 4.4 FLOP)', async () => {
+  const { sessionEscrow, sessionTokens } = await import('../chain/spend-lib.mjs');
+  // Scout 9.92 FLOP spendable against a 4.4 FLOP minimum: 4.4 + 5.52, never a 2 FLOP open.
+  let left = 9920n; const parts = [];
+  while (left >= 4400n) { const p = sessionEscrow(left, 4400n); parts.push(p); left -= p; }
+  assert.deepEqual(parts, [4400n, 5520n]);
+  assert.equal(left, 0n);
+  // Scribe 18.95: four sessions, the last takes the rest because it could not open alone.
+  left = 18950n; parts.length = 0;
+  while (left >= 4400n) { const p = sessionEscrow(left, 4400n); parts.push(p); left -= p; }
+  assert.deepEqual(parts, [4400n, 4400n, 4400n, 5750n]);
+  assert.equal(sessionTokens(300), 300, '14b heavy lane cap');
+  assert.equal(sessionTokens(1800), SPEND_POLICY.maxTokens, 'never above our own cap');
+  assert.equal(sessionTokens(undefined), SPEND_POLICY.maxTokens);
+  assert.equal(sessionTokens('x'), SPEND_POLICY.maxTokens);
 });
 
 test('checkOfferPick: tensormesh edge with a signed mailbox offer within escrow (2026-12-09 shapes)', async () => {
