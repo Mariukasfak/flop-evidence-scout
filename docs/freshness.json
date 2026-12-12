@@ -1,5 +1,5 @@
 {
-  "checkedAt": "2026-12-11T20:54:53.409Z",
+  "checkedAt": "2026-12-12T11:08:28.185Z",
   "stale": 0,
   "combined": {
     "cycles": 250,
@@ -9,17 +9,17 @@
     "totals": {
       "lo": 5642,
       "gh": 1,
-      "xx": 132538
+      "xx": 133392
     },
     "spend": {
       "flop": 0,
-      "sessions": 1448029
+      "sessions": 1458745
     },
-    "windowHours": 4.166666666666667,
+    "windowHours": 4.15,
     "expected": 17,
     "dutyCycle": 1,
     "medianGapMin": 1,
-    "worstGapMin": 2,
+    "worstGapMin": 1,
     "ageMin": 0,
     "share": {
       "xx": 1
@@ -32,19 +32,19 @@
       "file": "docs/measurements/timeseries.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-12-11T20:53:00.000Z",
-      "ageMin": 1.8763,
+      "newest": "2026-12-12T11:07:00.000Z",
+      "ageMin": 1.4563166666666667,
       "blockedBy": null,
       "state": "FRESH",
       "duty": {
-        "records": 463,
-        "spanHours": 2598.883333333333,
-        "expected": 1114,
-        "ratio": 0.4156193895870736,
-        "meanGapMin": 337.51731601731603,
+        "records": 464,
+        "spanHours": 2613.116666666667,
+        "expected": 1120,
+        "ratio": 0.4142857142857143,
+        "meanGapMin": 338.6328293736501,
         "medianGapMin": 309,
         "worstGapMin": 1592,
-        "apparentlyMissed": 649
+        "apparentlyMissed": 654
       }
     },
     {
@@ -53,8 +53,8 @@
       "file": "docs/watch/state.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-12-11T20:53:33.430Z",
-      "ageMin": 1.31915,
+      "newest": "2026-12-12T11:06:59.122Z",
+      "ageMin": 1.4709833333333333,
       "blockedBy": null,
       "state": "FRESH",
       "duty": null
@@ -65,19 +65,19 @@
       "file": "docs/audit-history.json",
       "cadenceMin": 15,
       "toleranceMin": 90,
-      "newest": "2026-12-11T20:10:52.616Z",
-      "ageMin": 43.9994,
+      "newest": "2026-12-12T10:32:31.667Z",
+      "ageMin": 35.92856666666667,
       "blockedBy": null,
       "state": "FRESH",
       "duty": {
         "records": 100,
-        "spanHours": 826.9057108333333,
-        "expected": 3308,
-        "ratio": 0.030229746070133012,
-        "meanGapMin": 501.1549762626262,
-        "medianGapMin": 466.2957166666667,
+        "spanHours": 834.7001722222222,
+        "expected": 3339,
+        "ratio": 0.02994908655286014,
+        "meanGapMin": 505.87889225589214,
+        "medianGapMin": 468.3199666666667,
         "worstGapMin": 1697.7088,
-        "apparentlyMissed": 3213
+        "apparentlyMissed": 3244
       }
     },
     {
@@ -87,7 +87,7 @@
       "cadenceMin": 240,
       "toleranceMin": 2880,
       "newest": "2026-08-28T00:00:46.187Z",
-      "ageMin": 152454.10655,
+      "ageMin": 153307.68656666667,
       "blockedBy": null,
       "state": "QUIET",
       "duty": null
