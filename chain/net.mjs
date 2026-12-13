@@ -81,8 +81,41 @@ export async function chainInfo(cfg = networkConfig()) {
 }
 
 /** Connect to the network's RPC and refuse a genesis that differs from the faucet's. */
+/**
+ * May a JSON-RPC call that failed on a dropped socket be sent again after the reconnect?
+ * Never sent ("WebSocket is not connected"): always. In flight when the socket closed
+ * ("disconnected from ..."): only calls that change nothing, never author_* (a submission
+ * may already be in the pool, and resending it signs nothing new but can double-report).
+ */
+export function retryableRpc(method, message) {
+  const msg = String(message ?? '');
+  if (/WebSocket is not connected/.test(msg)) return true;
+  if (/disconnected from /.test(msg)) return !/^author_/.test(String(method));
+  return false;
+}
+
+/**
+ * A WsProvider that rides out the public RPC's dropped sockets. 2026-12-13: from the mini PC
+ * wss://testnet.flop.network closed the socket (1006) every 1-4 minutes; WsProvider reconnects
+ * in 2.5 s and resubscribes, but any call made in that gap threw "WebSocket is not connected",
+ * which broke the SDK's direct sessions mid-way and left force opens PendingAck with escrow locked.
+ */
+export function patientProviderClass(WsProvider, { waitMs = 60_000, tries = 4 } = {}) {
+  return class PatientWsProvider extends WsProvider {
+    async send(method, params, isCacheable, subscription) {
+      for (let i = 0; ; i++) {
+        for (const until = Date.now() + waitMs; !this.isConnected && Date.now() < until;) await new Promise((r) => setTimeout(r, 200));
+        try { return await super.send(method, params, isCacheable, subscription); } catch (err) {
+          if (i + 1 >= tries || !retryableRpc(method, err?.message)) throw err;
+        }
+      }
+    }
+  };
+}
+
 export async function connect(cfg = networkConfig()) {
-  const { ApiPromise, WsProvider } = await import('@polkadot/api');
+  const { ApiPromise, WsProvider: BaseWsProvider } = await import('@polkadot/api');
+  const WsProvider = patientProviderClass(BaseWsProvider);
   const info = await chainInfo(cfg);
   const rpc = cfg.rpc || info.rpc;
   if (!rpc) throw new Error('no RPC: set rpc in network.json or FLOP_RPC');
