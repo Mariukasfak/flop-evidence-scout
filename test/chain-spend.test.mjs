@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -393,4 +393,17 @@ test('spendGate: a failure whose channel was refunded later no longer keeps the 
   assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
   assert.equal(spendGate(four, 'scribe', now, reviewedPolicy()).ok, true);
   assert.equal(spendGate([...four, ...ack(10)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
+});
+
+test('killedSessionRow: a killed session after its start becomes a failure the gate and avoid list see (2026-12-13)', () => {
+  const now = Date.parse('2026-12-13T13:03:04Z');
+  const start = { at: '2026-12-13T12:28:09.956Z', agent: 'scribe', event: 'start', miner: 'M', maxFlop: '2000000000000000000' };
+  const row = killedSessionRow([start], 'scribe', { miner: 'M', maxFlop: 2000000000000000000n, ms: 35 * 60_000 }, now);
+  assert.equal(row.event, 'failed');
+  assert.match(row.error, /killed after 35 min/);
+  assert.equal(row.maxFlop, '2000000000000000000');
+  assert.equal(killedSessionRow([start, { ...start, event: 'failed' }], 'scribe', { miner: 'M', maxFlop: 1n, ms: 1 }, now), null, 'a result already exists');
+  assert.equal(killedSessionRow([start], 'scout', { miner: 'M', maxFlop: 1n, ms: 1 }, now), null, 'other agent');
+  assert.equal(avoidMiners([start, row], now).has('M'), true);
+  assert.equal(spendGate([start, row], 'scribe', now).ok, false, 'pause after the failure');
 });

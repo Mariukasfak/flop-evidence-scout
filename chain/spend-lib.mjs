@@ -264,6 +264,19 @@ export function refundPlan(ch, head) {
   return { ok: false, why: `channel is ${key || 'in an unknown state'}; nothing signed` };
 }
 
+/**
+ * The journal row for a direct session that auto-spend had to kill (spawnSync timeout): the
+ * session wrote 'start' but never its result, so without this row the gate forgot the failure
+ * and the miner was not avoided (2026-12-13 12:28 UTC: Scribe on edge-10 hung 35 min; its
+ * channel was acked but never attested, refunded by timeout). null when a result exists.
+ */
+export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = Date.now()) {
+  const mine = journal.filter((e) => e.agent === agent);
+  const last = mine[mine.length - 1];
+  if (last?.event !== 'start') return null;
+  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: `direct-session killed after ${Math.round(ms / 60_000)} min without a result`, channelId: null, freeAfter: null };
+}
+
 /** Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error). */
 export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   const out = new Set();

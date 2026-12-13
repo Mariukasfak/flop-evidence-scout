@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -57,6 +57,8 @@ try {
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
+const SESSION_KILL_MS = 35 * 60_000;
+const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
 const claimState = () => { try { return JSON.parse(fs.readFileSync(path.join(DATA, 'data/local', 'flop-testnet-claim-state.json'), 'utf8')); } catch { return {}; } };
 
@@ -191,8 +193,14 @@ try {
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
-    ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 35 * 60_000 });
+    ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: SESSION_KILL_MS, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
+    // The whole output, for diagnosis (the console line below keeps only a filtered tail).
+    try { fs.appendFileSync(path.join(HERE, 'direct-session-full.log'), `=== ${new Date().toISOString()} ${a} exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n${out.join('\n')}\n`); } catch { /* diagnosis only */ }
+    if (r.status === null) {
+      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: SESSION_KILL_MS });
+      if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed`); }
+    }
     const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed/.test(l)).slice(0, 12);
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
     // One agent at a time: after anything but a settle the other agent waits for the next run,
