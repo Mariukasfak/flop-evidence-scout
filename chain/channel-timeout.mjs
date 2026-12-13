@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { networkConfig, connect, agentSigner, DATA, opt } from './net.mjs';
+import { refundPlan } from './spend-lib.mjs';
 
 const args = process.argv.slice(2);
 const agent = opt(args, 'agent', 'scout');
@@ -41,17 +42,17 @@ try {
   if (payer && payer !== signer.address) throw new Error(`channel payer ${payer} is not ${agent} ${signer.address}`);
   // The pallet refuses a timeout before openedAt + sla.maxDuration (blocks) with
   // SessionNotExpired, and the fee is paid anyway (2026-12-09, 0xebf9…58cc): wait locally.
-  // A force or offer open the miner never acknowledges closes by itself and returns the escrow;
-  // timeout on it fails with BadState and the fee is paid anyway (2026-12-10, two Scribe channels).
-  const state = ch.state && typeof ch.state === 'object' ? Object.keys(ch.state)[0] : String(ch.state ?? '');
-  if (send && /closed|settled|timed|refunded/i.test(state)) throw new Error(`channel is already ${state}; nothing signed`);
-  const ends = Number(ch.openedAt) + Number(ch.sla?.maxDuration ?? 0);
-  if (send && Number.isFinite(ends) && head <= ends) throw new Error(`window ends at block ${ends}, now ${head} (~${Math.ceil((ends - head) * 1.3 / 60)} min); nothing signed`);
-  if (!send) { console.log(`check only, nothing signed (add --send to submit computeChannel.timeout; window ends at block ${ends})`); }
+  // A closed channel needs nothing (BadState, fee paid anyway, 2026-12-10). A force open the miner
+  // never acknowledged stays PendingAck until someone calls expireForceOpen (2026-12-13: three
+  // channels after an RPC WebSocket drop); timeout refuses that state. spend-lib refundPlan decides.
+  const plan = refundPlan(ch, head);
+  console.log(`refund plan: ${plan.ok ? plan.call : 'none'} (${plan.why})`);
+  if (!send) { console.log('check only, nothing signed (add --send to submit it)'); }
+  else if (!plan.ok) throw new Error(plan.why);
   else {
     const res = await new Promise((resolve, reject) => {
       let unsub;
-      api.tx.computeChannel.timeout(channelId).signAndSend(signer, (r) => {
+      api.tx.computeChannel[plan.call](channelId).signAndSend(signer, (r) => {
         if (r.dispatchError) {
           let why = r.dispatchError.toString();
           if (r.dispatchError.isModule) { const d = api.registry.findMetaError(r.dispatchError.asModule); why = `${d.section}.${d.name}`; }
@@ -65,7 +66,7 @@ try {
     });
     console.log(JSON.stringify(res, null, 1));
     const free = (await api.query.system.account(signer.address)).data.free.toString();
-    const line = { at: new Date().toISOString(), agent, event: 'refunded', channelId, txHash: res.txHash, freeAfter: free, events: res.events };
+    const line = { at: new Date().toISOString(), agent, event: 'refunded', call: plan.call, channelId, txHash: res.txHash, freeAfter: free, events: res.events };
     fs.appendFileSync(path.join(DATA, 'data/local/flop-direct-sessions.jsonl'), `${JSON.stringify(line)}\n`);
     console.log(`refunded, ${agent} free now ${free}`);
   }

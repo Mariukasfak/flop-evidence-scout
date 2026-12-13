@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -360,4 +360,37 @@ test('FALLBACK_MINERS: accountHex is the decoded miner address, 8B models before
   for (const op of FALLBACK_MINERS) assert.equal(b58(op.miner).slice(2, 66), op.accountHex, op.source);
   assert.equal(FALLBACK_MINERS[FALLBACK_MINERS.length - 1].endpoint, 'https://miner.uncleflop.site');
   assert.equal(FALLBACK_MINERS[0].model, 'qwen/qwen3-8b');
+});
+
+test('refundPlan: expireForceOpen for an unacked force open past its deadline, timeout for an Open channel past its window (2026-12-13)', () => {
+  // 0x9948…0ee0 as read on chain 2026-12-13 at block 1,352,122.
+  const pending = { escrow: '0x00000000000000001bc16d674ec80000', sla: { maxTurns: 1, maxDuration: 1200, reattestEvery: 1 }, openedAt: 1346578, state: { pendingAck: { ackDeadline: 1347178 } }, lockedComputeConsumed: 0 };
+  assert.deepEqual([refundPlan(pending, 1352122).ok, refundPlan(pending, 1352122).call], [true, 'expireForceOpen']);
+  assert.equal(refundPlan(pending, 1347178).ok, false, 'not before the ack deadline');
+  const open = { ...pending, state: 'Open' };
+  assert.equal(refundPlan(open, 1347778).ok, false, 'not inside the window');
+  assert.deepEqual([refundPlan(open, 1347779).ok, refundPlan(open, 1347779).call], [true, 'timeout']);
+  assert.equal(refundPlan({ ...pending, state: { closed: null } }, 1352122).ok, false, 'closed: nothing (mistake #40)');
+  assert.equal(refundPlan(null, 1352122).ok, false);
+});
+
+test('spendGate: a failure whose channel was refunded later no longer keeps the agent stopped; --reviewed lifts both daily counts (2026-12-13)', () => {
+  const now = Date.parse('2026-12-13T11:30:00Z');
+  const at = (min) => new Date(now - min * 60_000).toISOString();
+  const E = '2000000000000000000';
+  const lost = (min, ch) => [
+    { at: at(min + 15), agent: 'scout', event: 'start', maxFlop: E, freeBefore: '14374576660541768695' },
+    { at: at(min), agent: 'scout', event: 'failed', maxFlop: E, channelId: ch, error: `direct session failed; on-chain recovery failed (channel ${ch})`, freeAfter: null }
+  ];
+  const two = [...lost(270, '0xfd'), ...lost(210, '0x99')];
+  assert.match(spendGate(two, 'scout', now).why, /kept their escrow/);
+  const back = [...two, { at: at(5), agent: 'scout', event: 'refunded', call: 'expireForceOpen', channelId: '0xfd' }, { at: at(4), agent: 'scout', event: 'refunded', call: 'expireForceOpen', channelId: '0x99' }];
+  assert.equal(spendGate(back, 'scout', now).ok, true, spendGate(back, 'scout', now).why);
+  // Another agent's refund row for the same id does not count.
+  assert.equal(spendGate([...two, { at: at(5), agent: 'scribe', event: 'refunded', channelId: '0xfd' }, { at: at(4), agent: 'scribe', event: 'refunded', channelId: '0x99' }], 'scout', now).ok, false);
+  const ack = (min) => [{ at: at(min + 20), agent: 'scribe', event: 'start', maxFlop: E, freeBefore: '19321235985668756936' }, { at: at(min), agent: 'scribe', event: 'failed', maxFlop: E, channelId: '0xab', error: 'miner acknowledgement timed out', freeAfter: '19224944335577851600' }];
+  const four = [...ack(700), ...ack(500), ...ack(300), ...ack(200)];
+  assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
+  assert.equal(spendGate(four, 'scribe', now, reviewedPolicy()).ok, true);
+  assert.equal(spendGate([...four, ...ack(10)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
 });

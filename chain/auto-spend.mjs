@@ -6,8 +6,8 @@
  *   node auto-spend.mjs [--agent scout|scribe] [--check] [--reviewed]
  *
  * --reviewed (only with --agent): a person found and fixed the cause of the day's failures, so
- * the "two failures a day" stop is lifted for this one run; the in-flight and post-failure pause
- * checks stay.
+ * both daily failure counts (spend-lib reviewedPolicy) are lifted for this one run; the in-flight
+ * and post-failure pause checks stay.
  *
  * For each agent (Scribe, then Scout): when its free balance leaves at least 0.9 FLOP above
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -108,7 +108,7 @@ try {
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
-    const gate = spendGate(j, a, Date.now(), reviewed ? { ...SPEND_POLICY, maxFailsPerDay: Infinity } : SPEND_POLICY);
+    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);

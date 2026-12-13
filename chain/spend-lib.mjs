@@ -198,8 +198,11 @@ export function costNothing(rows, fail) {
   } catch { return false; }
 }
 
-/** Did this failed session's escrow come back by the time it was journaled (fee lost only)? */
+/** Did this failed session's escrow come back (fee lost only), when journaled or by a later refund? */
 export function escrowReturned(rows, fail) {
+  // 2026-12-13: channels left PendingAck after "on-chain recovery failed" (RPC WebSocket drop)
+  // came back by expireForceOpen; the later 'refunded' row proves the escrow is home again.
+  if (fail.channelId && rows.some((e) => e.event === 'refunded' && e.channelId === fail.channelId)) return true;
   const i = rows.indexOf(fail);
   const start = rows.slice(0, i).reverse().find((e) => e.event === 'start');
   try {
@@ -230,6 +233,35 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   const lastFail = fails[fails.length - 1];
   if (lastFail && now - Date.parse(lastFail.at) < policy.failPauseMs) return { ok: false, why: `last session failed at ${lastFail.at}; pausing` };
   return { ok: true, why: 'clear' };
+}
+
+/**
+ * auto-spend --reviewed: a person looked at the day's failures, so neither daily count stops the
+ * agent; the pause after a failure stays. 2026-12-13: Scribe sat 5 h on "4 failed sessions" with
+ * 19 FLOP because --reviewed lifted only maxFailsPerDay.
+ */
+export const reviewedPolicy = (policy = SPEND_POLICY) => ({ ...policy, maxFailsPerDay: Infinity, maxRefundedFailsPerDay: Infinity });
+
+/**
+ * Which call refunds one of our channels, if any, at block head? ch: computeChannel.channels JSON.
+ * PendingAck (a force open the miner never acknowledged): expireForceOpen after ackDeadline.
+ * Open: timeout after openedAt + sla.maxDuration. Anything else (closed, settled): nothing.
+ */
+export function refundPlan(ch, head) {
+  if (!ch) return { ok: false, why: 'channel not found (already closed?)' };
+  const key = ch.state && typeof ch.state === 'object' ? Object.keys(ch.state)[0] : String(ch.state ?? '');
+  if (/^pendingack$/i.test(key)) {
+    const dl = Number(ch.state[key]?.ackDeadline);
+    if (!Number.isFinite(dl)) return { ok: false, why: 'pendingAck without ackDeadline' };
+    if (head <= dl) return { ok: false, why: `ack deadline at block ${dl}, now ${head}; nothing signed` };
+    return { ok: true, call: 'expireForceOpen', why: `force open never acknowledged (deadline ${dl})` };
+  }
+  if (/^open$/i.test(key)) {
+    const ends = Number(ch.openedAt) + Number(ch.sla?.maxDuration ?? 0);
+    if (!Number.isFinite(ends) || head <= ends) return { ok: false, why: `window ends at block ${ends}, now ${head}; nothing signed` };
+    return { ok: true, call: 'timeout', why: `open past its window (ended ${ends})` };
+  }
+  return { ok: false, why: `channel is ${key || 'in an unknown state'}; nothing signed` };
 }
 
 /** Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error). */
