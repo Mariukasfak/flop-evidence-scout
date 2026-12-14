@@ -288,6 +288,23 @@ test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unsp
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
 });
 
+test('sessionEscrow: the open fee stays at or under a tenth of the session (2026-12-14, 88.7x)', async () => {
+  const { sessionEscrow, feePlan } = await import('../chain/spend-lib.mjs');
+  // Scribe 12-14 17:30 UTC: 10.96 FLOP spendable at 88.7x went out as a 2 FLOP session with a 0.829 open.
+  const p = feePlan(88.7);
+  assert.equal(p.openMilli, 829n);
+  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, p.openMilli), 10_960n, 'a 2.67 rest would pay 31% in fees: one session');
+  assert.equal(sessionEscrow(20_000n, 300n, SPEND_POLICY, p.openMilli), 8_290n);
+  // Calm fees keep the 2 FLOP split; no fee given keeps the old behaviour.
+  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, feePlan(10).openMilli), 2_000n);
+  assert.equal(sessionEscrow(10_960n, 300n), 2_000n);
+  for (const m of [20, 50, 88.7, 110, 145]) {
+    const o = feePlan(m).openMilli;
+    const s = sessionEscrow(50_000n, 0n, SPEND_POLICY, o);
+    assert.ok(o * 10n <= s, `at ${m}x the open ${o} is over a tenth of ${s}`);
+  }
+});
+
 test('spendGate: fee refusals do not count, refunded failures get more room (2026-12-12)', () => {
   const now = Date.parse('2026-12-12T11:00:00Z');
   const at = (min) => new Date(now - min * 60_000).toISOString();

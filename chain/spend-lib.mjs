@@ -27,6 +27,10 @@ export const SPEND_POLICY = Object.freeze({
   // while 8.93 (tensormesh edge-34) and 9.897 (uncleflop) FLOP ones missed the cooperative settle.
   // Cost: one open + settle fee (~0.05 FLOP) per session.
   sessionMilli: 2000n,
+  // 2026-12-14: at 88.7x an open costs 0.83 FLOP, 40% of a 2 FLOP session, and the refill pays
+  // 2 x the escrow spent, so a FLOP of fees costs two of the next grant. A session is at least
+  // sessionFeeRatio x its open fee (8.3 FLOP at 88.7x, still 2 FLOP below about 20x).
+  sessionFeeRatio: 10n,
   maxSessionsPerRun: 8,
   maxFailsPerDay: 2,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
@@ -181,12 +185,16 @@ export function escrowMilli(free, policy = SPEND_POLICY, reserveMilli = policy.r
  * One session's share of the spendable escrow (milli): sessionMilli, or the miner's own minimum
  * when higher; the whole escrow when what would be left could not open a session of its own.
  */
-export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY) {
+export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, openMilli = 0n) {
   const e = BigInt(escrow);
   const min = BigInt(minMilli);
-  const target = min > policy.sessionMilli ? min : policy.sessionMilli;
-  // The rest must reach the same miner's minimum too (2026-12-12: tensormesh serves from 4.4 FLOP).
-  const rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
+  const byFee = BigInt(openMilli) * policy.sessionFeeRatio;
+  let target = min > policy.sessionMilli ? min : policy.sessionMilli;
+  if (byFee > target) target = byFee;
+  // The rest must reach the same miner's minimum too (2026-12-12: tensormesh serves from 4.4 FLOP)
+  // and carry its own open fee at the same ratio.
+  let rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
+  if (byFee > rest) rest = byFee;
   return e <= target + rest ? e : target;
 }
 
