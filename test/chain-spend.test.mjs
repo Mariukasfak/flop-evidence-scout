@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
 
-test('escrowMilli: free minus the 0.3 reserve, null below 0.9, capped at 12', () => {
+test('escrowMilli: free minus the 0.3 reserve, null below 0.6, capped at 12', () => {
   assert.equal(escrowMilli(359_154_134_725_000_000n), null);
-  assert.equal(escrowMilli(1_200n * MILLI - 1n), null);
+  assert.equal(escrowMilli(900n * MILLI - 1n), null);
+  assert.equal(escrowMilli(900n * MILLI), 600n);
   assert.equal(escrowMilli(1_200n * MILLI), 900n);
   assert.equal(escrowMilli(1_359_154_134_725_000_000n), 1059n);
   assert.equal(escrowMilli(10_359n * MILLI), 10059n);
@@ -146,7 +147,10 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.equal(due.overdue, true);
   assert.match(due.why, /waiting 22\.2 h unspent/);
   assert.equal(grantOverdue(state, journal, 'scout', Date.parse('2026-12-05T20:00:00Z')).overdue, false, 'under 6 h: normal entry');
-  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'settled' }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, false, 'spent after the grant');
+  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'settled', minerPaid: '1700000000000000000' }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, false, 'spent after the grant');
+  // a forced settlement (posted, or an old row with minerPaid null) is not spend: still overdue
+  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'settled', minerPaid: null }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, true);
+  assert.equal(grantOverdue(state, [...journal, { at: '2026-12-06T15:00:00Z', agent: 'scout', event: 'posted', challengeEnd: '2018272' }], 'scout', Date.parse('2026-12-06T16:00:00Z')).overdue, true);
   assert.equal(grantOverdue(state, journal, 'scribe', now).overdue, false, 'no funded grant');
   assert.equal(grantOverdue({}, journal, 'scout', now).overdue, false);
   // 2026-12-07: the 12-06 16:27 claim was refused (agent_spend_missing); lastFundedAt keeps the grant.
@@ -276,8 +280,8 @@ test('probeEscrow: a miner that never settled for us gets 1 FLOP first (12-09 un
 test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unspendable rest', async () => {
   const { sessionEscrow } = await import('../chain/spend-lib.mjs');
   assert.equal(sessionEscrow(8930n), 2000n);
-  assert.equal(sessionEscrow(2900n), 2900n, 'rest 0.9 would be below a session: take all');
-  assert.equal(sessionEscrow(2901n), 2000n);
+  assert.equal(sessionEscrow(2600n), 2600n, 'rest 0.6 would be below a session: take all');
+  assert.equal(sessionEscrow(2601n), 2000n);
   assert.equal(sessionEscrow(1500n), 1500n);
   assert.equal(sessionEscrow(8930n, 3500n), 3500n, 'miner minimum above 2 FLOP');
   assert.equal(sessionEscrow(4000n, 3500n), 4000n);
@@ -448,4 +452,21 @@ test('killedSessionRow: a killed session after its start becomes a failure the g
   assert.equal(killedSessionRow([start], 'scout', { miner: 'M', maxFlop: 1n, ms: 1 }, now), null, 'other agent');
   assert.equal(avoidMiners([start, row], now).has('M'), true);
   assert.equal(spendGate([start, row], 'scribe', now).ok, false, 'pause after the failure');
+});
+
+test('forced settlements (2026-12-14): posted, not paid; the miner is avoided and failures still count', () => {
+  const now = Date.parse('2026-12-14T19:00:00Z');
+  const coop = { at: '2026-12-14T17:37:22.466Z', agent: 'scribe', event: 'settled', miner: 'M1', minerPaid: '1700000000000000000', cooperative: true };
+  const oldForced = { at: '2026-12-14T18:14:16.644Z', agent: 'scout', event: 'settled', miner: 'M2', minerPaid: null, cooperative: null };
+  const posted = { at: '2026-12-14T18:30:00.000Z', agent: 'scout', event: 'posted', miner: 'M3', challengeEnd: '2018272' };
+  assert.deepEqual([coop, oldForced, posted].map(isPaidSettle), [true, false, false]);
+  assert.deepEqual([coop, oldForced, posted].map(isPostedSettle), [false, true, true]);
+  const avoid = avoidMiners([coop, oldForced, posted], now);
+  assert.deepEqual([...avoid].sort(), ['M2', 'M3']);
+  assert.equal(avoidMiners([oldForced], Date.parse('2026-12-15T19:00:00Z')).size, 0, '24 h only');
+  // a forced settlement does not clear earlier failures the way a paid settle does
+  const fail = (at) => ({ at, agent: 'scout', event: 'failed', miner: 'M9', error: 'turn 0 timed out after 60000ms', channelId: '0x1', maxFlop: '2000000000000000000' });
+  const j = [fail('2026-12-14T16:00:00Z'), fail('2026-12-14T17:00:00Z'), oldForced];
+  assert.equal(spendGate(j, 'scout', now).ok, false);
+  assert.equal(spendGate([...j, { ...coop, agent: 'scout', at: '2026-12-14T18:50:00Z' }], 'scout', now).ok, true);
 });

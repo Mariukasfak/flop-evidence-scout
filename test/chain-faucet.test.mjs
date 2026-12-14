@@ -133,6 +133,8 @@ test('claimGate: an agent_spend_missing refusal ends its rest once the wallet se
   assert.equal(lastSettledAt(jsonl, 'scout'), '2026-11-30T08:26:59.523Z');
   assert.equal(lastSettledAt(jsonl, 'scribe'), '2026-11-30T08:46:17.808Z');
   assert.equal(lastSettledAt('', 'scout'), null);
+  // a forced settlement (minerPaid null) is not spend the faucet counts
+  assert.equal(lastSettledAt(`${jsonl}\n{"at":"2026-12-14T18:14:16.644Z","agent":"scout","event":"settled","minerPaid":null}`, 'scout'), '2026-11-30T08:26:59.523Z');
 });
 
 test('claimOrder: the agent funded longest ago claims first (one grant per IP per 24 h)', async () => {

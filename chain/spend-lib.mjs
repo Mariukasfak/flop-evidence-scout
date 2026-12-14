@@ -18,7 +18,11 @@
 export const MILLI = 10n ** 15n;
 export const SPEND_POLICY = Object.freeze({
   reserveMilli: 300n,        // open + settle fees stay on hand (a session costs ~0.01-0.03)
-  minEscrowMilli: 900n,      // tensormesh refuses opens below 0.9 FLOP (402, refunded)
+  // 0.6 FLOP (was 0.9, when tensormesh refused smaller opens): the picker's 14b minimum was 0.3 on
+  // 2026-12-14, and the faucet refill needs >= 0.425 FLOP miner-paid (85% of 0.5) since the last
+  // grant. Same day Scout's 28.4 FLOP sat in forced settlements with 1.72 free: at 0.9 it could
+  // open only under ~40x, at 0.6 under ~65x.
+  minEscrowMilli: 600n,
   capMilli: 12000n,          // direct-session --scored cap; a larger refill (2 x spend) is split into sessions
   // Split a grant into sessions of about 2 FLOP (sessionEscrow). Under the 2026-12-09 rule a
   // session's voucher is min(escrow, G_n x price) and G_n follows the tokens, not the escrow
@@ -133,7 +137,7 @@ export function grantOverdue(claimState, journal, agent, now = Date.now(), polic
   // lastFundedAt keeps the grant that is still unspent, so the overdue tiers keep applying.
   const funded = c?.result === 'funded' ? Date.parse(c.doneAt ?? c.at) : Date.parse(c?.lastFundedAt ?? '');
   if (!Number.isFinite(funded)) return { overdue: false, why: 'no funded grant on record' };
-  const settledAfter = journal.some((e) => e.agent === agent && e.event === 'settled' && Date.parse(e.at) > funded);
+  const settledAfter = journal.some((e) => e.agent === agent && isPaidSettle(e) && Date.parse(e.at) > funded);
   if (settledAfter) return { overdue: false, why: 'grant already spent' };
   const waited = now - funded;
   if (waited < policy.urgentAfterMs) return { overdue: false, why: `grant waiting ${(waited / 3600_000).toFixed(1)} h` };
@@ -159,6 +163,15 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
     : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
   return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue ? ' (overdue grant: open fee reserved, refund not)' : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
+
+/**
+ * A session the miner was paid for (cooperative settle, or a finalize after a forced one).
+ * 2026-12-14: forced settlements were journaled as 'settled' with minerPaid null; those are
+ * posted only (escrow locked through the challenge window, no voucher, no faucet credit).
+ */
+export const isPaidSettle = (e) => e?.event === 'settled' && e.minerPaid !== null;
+/** A forced settlement still in its challenge window (new 'posted' rows and the old null-paid ones). */
+export const isPostedSettle = (e) => e?.event === 'posted' || (e?.event === 'settled' && e.minerPaid === null);
 
 /** A miner's or the picker's chain-fee gate: nobody's fault, the same miner is fine once fees fall. */
 export const isFeeGate = (text) => /chain fees are [\d.]+ times normal|"min_flop_now"|escrow_below_minimum|fee multiplier [\d.]+x exceeds ceiling/.test(String(text ?? ''));
@@ -239,7 +252,7 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // A settled session after a failure shows the path works again, so only failures since the
   // agent's last settle count (2026-12-01: Scribe's 10 FLOP grant sat 7.5 h because of two
   // failures on 11-30 08:22 / 08:42 that a settle at 08:46 had already followed).
-  const lastSettle = Math.max(-Infinity, ...mine.filter((e) => e.event === 'settled').map((e) => Date.parse(e.at)));
+  const lastSettle = Math.max(-Infinity, ...mine.filter(isPaidSettle).map((e) => Date.parse(e.at)));
   // A fee refusal before any channel existed signed nothing and says nothing about the path.
   const fails = mine.filter((e) => e.event === 'failed' && now - Date.parse(e.at) < DAY_MS && Date.parse(e.at) > lastSettle
     && !(e.channelId === null && !/\(channel 0x/.test(String(e.error)) && isFeeGate(e.error)) && !costNothing(mine, e));
@@ -297,10 +310,14 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = D
   return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: `direct-session killed after ${Math.round(ms / 60_000)} min without a result`, channelId: null, freeAfter: null };
 }
 
-/** Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error). */
+/**
+ * Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error), or
+ * left one to a forced settlement (no cooperative settle: escrow locked ~12.6 days).
+ */
 export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   const out = new Set();
   for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  for (const e of journal) if (isPostedSettle(e) && e.miner && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   return out;
 }
 
@@ -412,7 +429,7 @@ export const PROBE_ESCROW_MILLI = 1000n;
  * below what the miner accepts.
  */
 export function probeEscrow(journal, miner, escrow, { via = 'force', operator = false, minMilli = 0n } = {}) {
-  const settled = journal.filter((e) => e.event === 'settled');
+  const settled = journal.filter(isPaidSettle);
   const proven = settled.some((e) => e.miner === miner && (e.via ?? 'force') === via) || (operator && settled.some((e) => (e.via ?? 'force') === via && e.operator === 'tensormesh'))
     || (operator && via === 'force');
   const probe = BigInt(minMilli) > PROBE_ESCROW_MILLI ? BigInt(minMilli) : PROBE_ESCROW_MILLI;

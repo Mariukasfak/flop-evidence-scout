@@ -104,8 +104,16 @@ try {
   const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
   const after = await free();
   const rc = r.receipts[0] ?? {};
+  // The SDK falls back to forceSettle when the miner does not submit the cooperative settle:
+  // that only POSTS the receipt (SettlementPosted) and opens a challenge window of 604,800 blocks
+  // (~12.6 days at 1.8 s); the escrow stays locked, no voucher is issued and the faucet does not
+  // see finalized miner-paid spend until finalize. 2026-12-14 18:14-18:21 UTC: three Scout
+  // sessions (28.4 FLOP) went this way at ~89x and were journaled as 'settled'.
+  const forced = r.settlement.challengeEnd != null;
+  if (forced) exit = 3;
   const out = {
-    event: 'settled', channelId: u8aToHex(r.channelId), settleTx: r.settleTx,
+    event: forced ? 'posted' : 'settled', channelId: u8aToHex(r.channelId), settleTx: r.settleTx,
+    ...(forced ? { challengeEnd: r.settlement.challengeEnd.toString(), finalRoot: r.settlement.finalRoot ?? null } : {}),
     minerPaid: r.settlement.minerPaid?.toString() ?? null, burned: r.settlement.burned?.toString() ?? null,
     aggregateGn: r.settlement.aggregateGn?.toString() ?? null, cooperative: r.settlement.cooperative ?? null,
     finishReason: rc.finishReason ?? null, completionTokens: rc.completionTokens?.toString() ?? null,

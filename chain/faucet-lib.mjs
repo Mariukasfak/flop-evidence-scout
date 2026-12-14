@@ -131,7 +131,8 @@ export function lastSettledAt(jsonl, agent) {
   for (const line of String(jsonl ?? '').split(/\r?\n/)) {
     if (!line.trim()) continue;
     let e; try { e = JSON.parse(line); } catch { continue; }
-    if (e.agent === agent && e.event === 'settled' && Number.isFinite(Date.parse(e.at)) && (!last || Date.parse(e.at) > Date.parse(last))) last = e.at;
+    // minerPaid null = a forced settlement still in its challenge window, not spend the faucet sees
+    if (e.agent === agent && e.event === 'settled' && e.minerPaid !== null && Number.isFinite(Date.parse(e.at)) && (!last || Date.parse(e.at) > Date.parse(last))) last = e.at;
   }
   return last;
 }
