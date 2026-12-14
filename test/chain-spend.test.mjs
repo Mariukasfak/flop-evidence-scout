@@ -395,6 +395,24 @@ test('spendGate: a failure whose channel was refunded later no longer keeps the 
   assert.equal(spendGate([...four, ...ack(10)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
 });
 
+test('spendGate: failures whose escrow is back in the free balance do not stop the agent for a person (2026-12-14)', () => {
+  // Scout's night: 0x3bf5 journaled with 12 FLOP still locked (closed by itself later), then a
+  // session killed at 35 min with no balance row; by 05:30 UTC every FLOP was free again.
+  const now = Date.parse('2026-12-14T05:30:00Z');
+  const E = '12000000000000000000';
+  const night = [
+    { at: '2026-12-14T01:34:53.123Z', agent: 'scout', event: 'start', miner: 'A', maxFlop: E, freeBefore: '24010140534273482462' },
+    { at: '2026-12-14T01:59:36.501Z', agent: 'scout', event: 'failed', miner: 'A', maxFlop: E, channelId: '0x3bf5', error: 'cooperative settlement outcome unknown (channel 0x3bf5)', freeAfter: '11574717199273923895' },
+    { at: '2026-12-14T04:04:52.154Z', agent: 'scout', event: 'start', miner: 'B', maxFlop: E, freeBefore: '23574717199273923895' },
+    { at: '2026-12-14T04:39:47.337Z', agent: 'scout', event: 'failed', miner: 'B', maxFlop: E, channelId: null, error: 'direct-session killed after 35 min without a result', freeAfter: null }
+  ];
+  assert.match(spendGate(night, 'scout', now).why, /kept their escrow/, 'without a balance the journal alone decides, as before');
+  assert.equal(spendGate(night, 'scout', now, undefined, 23324448989322725051n).ok, true, 'both escrows are home');
+  assert.match(spendGate(night, 'scout', now, undefined, 11324448989322725051n).why, /kept their escrow/, 'one escrow still locked: a person looks');
+  // Returned failures still count toward the larger daily limit.
+  assert.match(spendGate([...night, ...night.map((e) => ({ ...e }))], 'scout', now, undefined, 23324448989322725051n).why, /4 failed sessions/);
+});
+
 test('killedSessionRow: a killed session after its start becomes a failure the gate and avoid list see (2026-12-13)', () => {
   const now = Date.parse('2026-12-13T13:03:04Z');
   const start = { at: '2026-12-13T12:28:09.956Z', agent: 'scribe', event: 'start', miner: 'M', maxFlop: '2000000000000000000' };

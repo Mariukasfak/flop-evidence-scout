@@ -110,7 +110,7 @@ try {
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
-    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY);
+    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY, free[a]);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);

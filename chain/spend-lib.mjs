@@ -198,21 +198,28 @@ export function costNothing(rows, fail) {
   } catch { return false; }
 }
 
-/** Did this failed session's escrow come back (fee lost only), when journaled or by a later refund? */
-export function escrowReturned(rows, fail) {
+/**
+ * Did this failed session's escrow come back (fee lost only), when journaled, by a later refund,
+ * or as the agent's free balance shows now? freeNow (base units, optional): 2026-12-14 Scout's
+ * 12 FLOP channel 0x3bf5… was journaled with the escrow still locked and closed by itself later,
+ * and a session killed at 35 min has no balance at all; both read "kept their escrow" and stopped
+ * Scout for a person although every FLOP was back within the hour. Any escrow still locked keeps
+ * the balance low, so the check errs to "kept"; only a faucet grant in between can hide a lock.
+ */
+export function escrowReturned(rows, fail, freeNow = null) {
   // 2026-12-13: channels left PendingAck after "on-chain recovery failed" (RPC WebSocket drop)
   // came back by expireForceOpen; the later 'refunded' row proves the escrow is home again.
   if (fail.channelId && rows.some((e) => e.event === 'refunded' && e.channelId === fail.channelId)) return true;
   const i = rows.indexOf(fail);
   const start = rows.slice(0, i).reverse().find((e) => e.event === 'start');
   try {
-    if (!start?.freeBefore || fail.freeAfter == null || !fail.maxFlop) return false;
-    return BigInt(start.freeBefore) - BigInt(fail.freeAfter) < BigInt(fail.maxFlop) / 2n;
+    if (!start?.freeBefore || !fail.maxFlop) return false;
+    return [fail.freeAfter, freeNow].some((v) => v != null && BigInt(start.freeBefore) - BigInt(v) < BigInt(fail.maxFlop) / 2n);
   } catch { return false; }
 }
 
-/** May this agent start a session now? */
-export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLICY) {
+/** May this agent start a session now? freeNow: the agent's free balance just read (see escrowReturned). */
+export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLICY, freeNow = null) {
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event === 'start' && now - Date.parse(last.at) < policy.inflightMs) return { ok: false, why: `a session started ${last.at} has no result yet` };
@@ -227,7 +234,7 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // itself) cost only its fee; those get more room before a person must look, because an agent
   // without a settle loses its next faucet refill (2026-12-11: Scout refused, no settle since
   // its grant). Each one also puts its miner on the 24 h avoid list, so retries go elsewhere.
-  const costly = fails.filter((e) => !escrowReturned(mine, e));
+  const costly = fails.filter((e) => !escrowReturned(mine, e, freeNow));
   if (costly.length >= policy.maxFailsPerDay) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
   if (fails.length >= policy.maxRefundedFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
   const lastFail = fails[fails.length - 1];
