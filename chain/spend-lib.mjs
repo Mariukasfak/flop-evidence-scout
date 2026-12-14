@@ -19,7 +19,7 @@ export const MILLI = 10n ** 15n;
 export const SPEND_POLICY = Object.freeze({
   reserveMilli: 300n,        // open + settle fees stay on hand (a session costs ~0.01-0.03)
   minEscrowMilli: 900n,      // tensormesh refuses opens below 0.9 FLOP (402, refunded)
-  capMilli: 12000n,          // direct-session --scored cap; a refill grant is 10 FLOP
+  capMilli: 12000n,          // direct-session --scored cap; a larger refill (2 x spend) is split into sessions
   // Split a grant into sessions of about 2 FLOP (sessionEscrow). Under the 2026-12-09 rule a
   // session's voucher is min(escrow, G_n x price) and G_n follows the tokens, not the escrow
   // (12-09: 1 FLOP and ~9 FLOP sessions both ~20-42k G_n at 384 tokens), so k sessions of E/k
@@ -55,12 +55,17 @@ export const SPEND_POLICY = Object.freeze({
   buyerFeeBaseMilli: 30n,
   buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
   buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
-  maxChainMultiplier: 52,
+  maxChainMultiplier: 145,
   // auto-spend waits inside a run for the multiplier to dip to enterMultiplier or lower; a third
   // on top of it (multiplierSlack) still fits under the ceiling.
   // 09:20 UTC run: eight minutes of looks every 6 s never saw 30x or lower (lowest 30.5x, the
-  // dips had been 16-20x two hours earlier), so the entry is 40x and the looks are 3 s apart.
-  enterMultiplier: 40,
+  // dips had been 16-20x two hours earlier), so the entry was 40x and the looks are 3 s apart.
+  // 2026-12-14: the faucet refill grows with spend (/limits refillSpendMultiplier 2): Scout's
+  // 17:16 UTC claim after one 12 FLOP settle paid 24 FLOP (tx 0xaf99…521c). Every FLOP left
+  // idle before a claim now costs two FLOP of the next grant, while an open at 100x costs about
+  // 0.93 FLOP. The chain sat at 60-100x for the whole day (40x only in night dips), so the
+  // entry is 110x: in practice any fee level since runtime 1014047, and the ceiling a third above.
+  enterMultiplier: 110,
   calmWaitMs: 8 * 60_000,
   calmPollMs: 3_000,
   multiplierSlack: 1.3,
