@@ -9,7 +9,7 @@
  * both daily failure counts (spend-lib reviewedPolicy) are lifted for this one run; the in-flight
  * and post-failure pause checks stay.
  *
- * For each agent (Scribe, then Scout): when its free balance leaves at least 0.9 FLOP above
+ * For each agent (Scribe, then Scout): when its free balance leaves at least 0.6 FLOP above
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
  * failures a day, a pause after a failure), ask the tensormesh picker
  * (flop.tensormesh.app/api/pick, operator invites outside buyers in flop-labs/network#1884)
@@ -108,7 +108,7 @@ try {
     const a = queue.shift();
     const now = await read(a);
     free[a] = now.bal;
-    if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + 0.3 reserve; nothing to spend`); continue; }
+    if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
     const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY, free[a]);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
@@ -125,7 +125,7 @@ try {
     const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
-    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below 0.9 escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
+    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const avoid = avoidMiners(j);
     const why = [];
     const ask = async (models) => {
