@@ -158,9 +158,14 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
   // Room for the climb between this look and the signature a few blocks later (+3% a block):
   // a third, and never less than 10x, so a look at the bottom of a dip is not refused seconds later.
   const planMult = Math.min(ceiling, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
+  // Overdue: only the open at the planned multiplier. 2026-12-15: Scout (1.718 free, grant from
+  // 12-14 17:23 UTC in forced settlements) missed a 67.4x dip by 2 milli because of the extra
+  // 0.3 base reserve, although a cooperative session costs the buyer the open fee and nothing
+  // more (journal 12-14: Scribe 0.752 at 88.7x and 0.788 at 92.8x, picker 0.6 at 84x; the model
+  // here gives 0.83 / 0.87 / 0.79) and direct-session signs nothing above planMult.
   const need = overdue
-    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * policy.buyerOpenFeePerMult)) + policy.reserveMilli
-    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
+    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * policy.buyerOpenFeePerMult))
+    :2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
   return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue ? ' (overdue grant: open fee reserved, refund not)' : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
 

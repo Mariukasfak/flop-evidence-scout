@@ -165,16 +165,38 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.equal(p200.ok, true);
   assert.equal(p200.planMult, 260);
   assert.equal(p200.openMilli, 1830n);
-  assert.equal(p200.reserveMilli, 30n + 2340n + 300n);
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p200.reserveMilli), 8267n);
+  assert.equal(p200.reserveMilli, 30n + 2340n);
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p200.reserveMilli), 8567n);
   const pEnter = feePlan(SPEND_POLICY.urgentEnterMultiplier, SPEND_POLICY, { overdue: true });
   assert.equal(pEnter.planMult, 325);
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, pEnter.reserveMilli), 7682n, 'still above tensormesh minimums of 6-8 FLOP seen on 12-05/06');
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, pEnter.reserveMilli), 7982n, 'still above tensormesh minimums of 6-8 FLOP seen on 12-05/06');
   const pTop = feePlan(320, SPEND_POLICY, { overdue: true });
   assert.equal(pTop.planMult, SPEND_POLICY.urgentMaxMultiplier, 'slack cut at the overdue ceiling');
   assert.equal(feePlan(331, SPEND_POLICY, { overdue: true }).ok, false);
   // Low fees: the overdue plan never reserves less than the normal base reserve.
   assert.ok(feePlan(1, SPEND_POLICY, { overdue: true }).reserveMilli >= SPEND_POLICY.reserveMilli);
+});
+
+test('feePlan overdue: Scout 2026-12-15, 1.718 free, opens the 0.6 minimum under about 93x', () => {
+  const free = 1_717_940_688_681_892_813n;
+  // 03:00 UTC dip to 67.4x: the old open + 0.3 base reserve left 598 milli, 2 under the minimum
+  const dip = feePlan(67.4, SPEND_POLICY, { overdue: true });
+  assert.equal(dip.reserveMilli, 30n + 789n);
+  assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli + 300n), null, 'old reserve: nothing to spend');
+  assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli), 898n);
+  // the escrow plus the open at the planned multiplier never exceeds the free balance
+  for (const m of [60, 77.7, 84, 92]) {
+    const p = feePlan(m, SPEND_POLICY, { overdue: true });
+    const e = escrowMilli(free, SPEND_POLICY, p.reserveMilli);
+    assert.ok(e !== null && e >= SPEND_POLICY.minEscrowMilli, `${m}x opens`);
+    assert.ok(e + 30n + BigInt(Math.ceil(p.planMult * SPEND_POLICY.buyerOpenFeePerMult)) <= free / MILLI, `${m}x: escrow + open fit`);
+  }
+  assert.equal(escrowMilli(free, SPEND_POLICY, feePlan(95, SPEND_POLICY, { overdue: true }).reserveMilli), null, 'above ~93x it waits');
+  // the open model stays above what the buyer paid per cooperative session (journal 12-14 Scribe)
+  assert.ok(feePlan(88.7).openMilli >= 752n);
+  assert.ok(feePlan(92.8).openMilli >= 788n);
+  // a normal (not overdue) grant still reserves the refund too
+  assert.ok(feePlan(84).reserveMilli > feePlan(84, SPEND_POLICY, { overdue: true }).reserveMilli + 1000n);
 });
 
 test('grantOverdue late and feePlan late: after 30 h unspent the entry rises to 400x, ceiling 450x', () => {
@@ -192,9 +214,9 @@ test('grantOverdue late and feePlan late: after 30 h unspent the entry rises to 
   const p = feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { overdue: true, late: true });
   assert.equal(p.ok, true);
   assert.equal(p.planMult, SPEND_POLICY.lateMaxMultiplier, 'slack cut at the late ceiling');
-  assert.equal(p.reserveMilli, 30n + 4050n + 300n);
-  // Scout's 10.94 FLOP leaves 6.56 FLOP of escrow, above the picker's 5.4 FLOP minimum at 417x (12-06 15:20 UTC).
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p.reserveMilli), 6557n);
+  assert.equal(p.reserveMilli, 30n + 4050n);
+  // Scout's 10.94 FLOP leaves 6.86 FLOP of escrow, above the picker's 5.4 FLOP minimum at 417x (12-06 15:20 UTC).
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p.reserveMilli), 6857n);
   assert.equal(feePlan(451, SPEND_POLICY, { overdue: true, late: true }).ok, false);
   assert.equal(feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { late: true }).ok, false, 'late alone without overdue keeps the normal ceiling');
 });
