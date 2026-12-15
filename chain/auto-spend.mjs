@@ -100,8 +100,10 @@ try {
   // cheap against the escrow and the free balance can pay it; what comes back is spent below.
   // channel-timeout --auto decides on chain and says REFUND_STATUS; closed and failed are remembered.
   for (const a of agents) {
+    // An overdue grant blocks the next claim until a paid settle: its refund may cost more.
+    const blocked = grantOverdue(claimState(), journal(), a).overdue ? ['--blocked'] : [];
     for (const id of refundCandidates(journal(), a, refundState())) {
-      const r = spawnSync(process.execPath, ['channel-timeout.mjs', '--agent', a, '--channel', id, '--auto', ...(check ? [] : ['--send'])],
+      const r = spawnSync(process.execPath, ['channel-timeout.mjs', '--agent', a, '--channel', id, '--auto', ...blocked, ...(check ? [] : ['--send'])],
         { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 5 * 60_000 });
       const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
       const st = out.match(/REFUND_STATUS (\w+)/)?.[1] ?? null;

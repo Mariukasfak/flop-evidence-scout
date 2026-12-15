@@ -514,6 +514,14 @@ test('refundDecision: a refund is signed only when its fee fits the balance and 
   assert.equal(refundDecision({ call: 'expireForceOpen', mult: 75, escrow: F(2), free: F(2.288) }).ok, false);
   assert.equal(refundDecision({ call: 'timeout', mult: NaN, escrow: F(2), free: F(9) }).ok, false);
   assert.equal(REFUND_POLICY.maxShare, 0.25);
+  // An overdue grant (next claim refused until a paid settle): the same Scout channel goes at 11x
+  // (fee about 0.259 of 0.27 free), never above what the free balance pays, and 12x stays dear.
+  assert.equal(refundDecision({ call: 'timeout', mult: 11, escrow: F(0.816), free: F(0.27) }).ok, false);
+  const blockedDip = refundDecision({ call: 'timeout', mult: 11, escrow: F(0.816), free: F(0.27), blocked: true });
+  assert.equal(blockedDip.ok, true, blockedDip.why);
+  assert.match(refundDecision({ call: 'timeout', mult: 12, escrow: F(0.816), free: F(0.27), blocked: true }).why, /cannot pay/);
+  assert.match(refundDecision({ call: 'timeout', mult: 40, escrow: F(1), free: F(5), blocked: true }).why, /75% of the escrow \(grant overdue\)/);
+  assert.equal(REFUND_POLICY.blockedMaxShare, 0.75);
 });
 
 test('refundCandidates: failed channels not refunded, not seen closed, failed refunds rest 6 h', async () => {

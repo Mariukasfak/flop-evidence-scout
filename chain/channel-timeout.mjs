@@ -24,6 +24,8 @@ const agent = opt(args, 'agent', 'scout');
 const channelId = opt(args, 'channel', '');
 const send = args.includes('--send');
 const auto = args.includes('--auto');
+// --blocked (auto-spend, grant overdue): the refund may cost up to REFUND_POLICY.blockedMaxShare
+const blocked = args.includes('--blocked');
 let status = 'failed';
 if (!/^0x[0-9a-f]{64}$/i.test(channelId)) { console.log('--channel 0x<64 hex> is required'); process.exit(1); }
 
@@ -56,7 +58,7 @@ try {
   if (plan.ok && auto) {
     const mult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6;
     const free = (await api.query.system.account(signer.address)).data.free.toBigInt();
-    const d = refundDecision({ call: plan.call, mult, escrow: BigInt(ch.escrow), free });
+    const d = refundDecision({ call: plan.call, mult, escrow: BigInt(ch.escrow), free, blocked });
     console.log(`refund fee check: ${d.ok ? 'ok' : 'refused'} (${d.why})`);
     if (!d.ok) { status = 'dear'; go = false; }
   }

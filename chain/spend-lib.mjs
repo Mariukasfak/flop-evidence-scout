@@ -316,6 +316,10 @@ export const REFUND_POLICY = Object.freeze({
   feeBaseMilli: 30n,
   feePerMult: { expireForceOpen: 8, timeout: 16 },
   maxShare: 0.25,
+  // An agent whose grant is overdue (no paid settle since it) has its next claim refused until
+  // it settles, so the refund that frees FLOP for that settle may cost up to this share
+  // (2026-12-15: Scout's 0.816 FLOP in 0x4a58 was its only way back; 25% allowed it under ~8x).
+  blockedMaxShare: 0.75,
   slack: 1.3,
   retryAfterFailMs: 6 * 3600_000,
   lookbackMs: 14 * 24 * 3600_000
@@ -330,14 +334,15 @@ export function refundFeeMilli(call, mult, policy = REFUND_POLICY) {
 }
 
 /** May we sign this refund now? escrow and free in base units. */
-export function refundDecision({ call, mult, escrow, free }, policy = REFUND_POLICY) {
+export function refundDecision({ call, mult, escrow, free, blocked = false }, policy = REFUND_POLICY) {
   const fee = refundFeeMilli(call, mult, policy);
   if (fee === null) return { ok: false, status: 'dear', why: `fee unknown (${call} at ${mult}x)` };
   const esc = BigInt(escrow ?? 0) / MILLI;
   const fr = BigInt(free ?? 0) / MILLI;
   const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${Number(esc) / 1000} FLOP back`;
   if (fee > fr) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: free ${Number(fr) / 1000} cannot pay it` };
-  if (Number(fee) > Number(esc) * policy.maxShare) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: over ${policy.maxShare * 100}% of the escrow` };
+  const share = blocked ? policy.blockedMaxShare : policy.maxShare;
+  if (Number(fee) > Number(esc) * share) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: over ${share * 100}% of the escrow${blocked ? ' (grant overdue)' : ''}` };
   return { ok: true, status: 'go', feeMilli: fee, why: tag };
 }
 
