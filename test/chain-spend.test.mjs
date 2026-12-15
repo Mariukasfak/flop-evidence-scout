@@ -492,3 +492,49 @@ test('forced settlements (2026-12-14): posted, not paid; the miner is avoided an
   assert.equal(spendGate(j, 'scout', now).ok, false);
   assert.equal(spendGate([...j, { ...coop, agent: 'scout', at: '2026-12-14T18:50:00Z' }], 'scout', now).ok, true);
 });
+
+test('refundDecision: a refund is signed only when its fee fits the balance and is at most a quarter of the escrow', async () => {
+  const { refundDecision, refundFeeMilli, REFUND_POLICY } = await import('../chain/spend-lib.mjs');
+  const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
+  // measured fees stay under the model at the multiplier read (slack covers the climb)
+  assert.ok(refundFeeMilli('timeout', 100.7) >= 1470n);
+  assert.ok(refundFeeMilli('expireForceOpen', 20.3) >= 143n);
+  assert.equal(refundFeeMilli('finalize', 50), null);
+  // Scout 2026-12-15: 0.816 FLOP Open, 0.270 free, 75x: cannot pay
+  const now = refundDecision({ call: 'timeout', mult: 75, escrow: '0x00000000000000000b5303ad38b80000', free: 270413036090620069n });
+  assert.equal(now.ok, false);
+  assert.equal(now.status, 'dear');
+  assert.match(now.why, /cannot pay/);
+  // the same channel in a night dip at 9x: fee about 0.217, a quarter of 0.816 is 0.204 -> still dear; at 8x it goes
+  assert.equal(refundDecision({ call: 'timeout', mult: 9, escrow: F(0.816), free: F(0.27) }).ok, false);
+  const dip = refundDecision({ call: 'timeout', mult: 8, escrow: F(0.816), free: F(0.27) });
+  assert.equal(dip.ok, true, dip.why);
+  // Scribe's 2 FLOP PendingAck: expireForceOpen goes up to about 44x, not at 75x
+  assert.equal(refundDecision({ call: 'expireForceOpen', mult: 44, escrow: F(2), free: F(2.288) }).ok, true);
+  assert.equal(refundDecision({ call: 'expireForceOpen', mult: 75, escrow: F(2), free: F(2.288) }).ok, false);
+  assert.equal(refundDecision({ call: 'timeout', mult: NaN, escrow: F(2), free: F(9) }).ok, false);
+  assert.equal(REFUND_POLICY.maxShare, 0.25);
+});
+
+test('refundCandidates: failed channels not refunded, not seen closed, failed refunds rest 6 h', async () => {
+  const { refundCandidates } = await import('../chain/spend-lib.mjs');
+  const A = '0x4a589306551cd112e014db5f14469a75881817380868d7d01ea678a455751d87';
+  const B = '0xa1d3df5a6311c1d66d0f365b3d153bb5c1cff50f2fc211d63548a6555d9023f3';
+  const C = '0x26dd13222e7831eec9fabf90cd9f12c4819b81ff9276319cb21b9116cdec25fc';
+  const now = Date.parse('2026-12-15T07:00:00Z');
+  const j = [
+    { at: '2026-12-13T07:58:51Z', agent: 'scribe', event: 'failed', channelId: C },
+    { at: '2026-12-13T11:11:33Z', agent: 'scribe', event: 'refunded', channelId: C },
+    { at: '2026-12-14T17:49:36Z', agent: 'scribe', event: 'failed', channelId: B },
+    { at: '2026-12-15T06:02:21Z', agent: 'scout', event: 'failed', channelId: A },
+    { at: '2026-12-14T04:39:47Z', agent: 'scout', event: 'failed', channelId: null },
+    { at: '2026-11-20T00:00:00Z', agent: 'scout', event: 'failed', channelId: '0x' + 'ab'.repeat(32) },
+    { at: '2026-12-15T06:00:00Z', agent: 'scout', event: 'settled', channelId: '0x' + 'cd'.repeat(32) }
+  ];
+  assert.deepEqual(refundCandidates(j, 'scout', {}, now), [A], 'old (>14 d), null and settled rows are not candidates');
+  assert.deepEqual(refundCandidates(j, 'scribe', {}, now), [B], 'refunded channel skipped');
+  assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'closed', at: '2026-12-15T06:00:00Z' } }, now), []);
+  assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'failed', at: '2026-12-15T04:00:00Z' } }, now), [], 'failed 3 h ago: rests');
+  assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'failed', at: '2026-12-15T00:30:00Z' } }, now), [B], 'failed 6.5 h ago: tries again');
+  assert.deepEqual(refundCandidates([...j, j[3]], 'scout', {}, now), [A], 'one look per channel');
+});

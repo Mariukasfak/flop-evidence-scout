@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -60,6 +60,8 @@ const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
 const SESSION_KILL_MS = 35 * 60_000;
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
+const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
+const refundState = () => { try { return JSON.parse(fs.readFileSync(refundStatePath, 'utf8')); } catch { return {}; } };
 const claimState = () => { try { return JSON.parse(fs.readFileSync(path.join(DATA, 'data/local', 'flop-testnet-claim-state.json'), 'utf8')); } catch { return {}; } };
 
 let exit = 0;
@@ -94,6 +96,23 @@ try {
       }
     } finally { await api.disconnect(); }
   };
+  // Refunds first (spend-lib REFUND_POLICY): a stuck channel of ours is refunded when its fee is
+  // cheap against the escrow and the free balance can pay it; what comes back is spent below.
+  // channel-timeout --auto decides on chain and says REFUND_STATUS; closed and failed are remembered.
+  for (const a of agents) {
+    for (const id of refundCandidates(journal(), a, refundState())) {
+      const r = spawnSync(process.execPath, ['channel-timeout.mjs', '--agent', a, '--channel', id, '--auto', ...(check ? [] : ['--send'])],
+        { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 5 * 60_000 });
+      const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+      const st = out.match(/REFUND_STATUS (\w+)/)?.[1] ?? null;
+      const why = (out.match(/refund (?:plan|fee check): [^\r\n]*|channel-timeout: [^\r\n]*|refunded, [^\r\n]*/g) ?? []).join('; ');
+      console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
+      if (!check && ['closed', 'failed', 'refunded'].includes(st)) {
+        const s = refundState(); s[id] = { status: st, at: new Date().toISOString() };
+        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+      }
+    }
+  }
   const free = {};
   // An agent with an overdue grant goes first: one 8-minute wait for a dip fills a run, and a
   // fresh grant waiting for 40x must not starve the overdue one behind it.

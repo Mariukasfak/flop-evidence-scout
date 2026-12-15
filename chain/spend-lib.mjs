@@ -303,6 +303,66 @@ export function refundPlan(ch, head) {
 }
 
 /**
+ * Automatic refunds of our own stuck channels (2026-12-15). Until then only a Claude run with
+ * channel-timeout --send could refund them, and the cheap moments are night fee dips nobody
+ * watches: Scout's 0.816 FLOP 0x4a58…1d87 (Open, acked, the SDK lost the open's outcome on an
+ * RPC drop) needs ~1.1 FLOP of timeout fee at 75x with 0.27 free, Scribe's 2 FLOP 0xa1d3…23f3
+ * (PendingAck) and 1 FLOP 0xbd4e…9e28 (Open) wait the same way. A refund is signed only when its
+ * fee at a third above the multiplier just read fits the free balance and is at most
+ * refundMaxShare of the escrow it brings back.
+ * Fees, milli-FLOP per 1x: expireForceOpen 0.143 at 20.3x (7), timeout 1.470 at 100.7x (14.6).
+ */
+export const REFUND_POLICY = Object.freeze({
+  feeBaseMilli: 30n,
+  feePerMult: { expireForceOpen: 8, timeout: 16 },
+  maxShare: 0.25,
+  slack: 1.3,
+  retryAfterFailMs: 6 * 3600_000,
+  lookbackMs: 14 * 24 * 3600_000
+});
+
+/** Our fee for a refund call at this multiplier (milli), or null for an unknown call. */
+export function refundFeeMilli(call, mult, policy = REFUND_POLICY) {
+  const per = policy.feePerMult[call];
+  const m = Number(mult);
+  if (!per || !Number.isFinite(m) || m <= 0) return null;
+  return policy.feeBaseMilli + BigInt(Math.ceil(m * policy.slack * per));
+}
+
+/** May we sign this refund now? escrow and free in base units. */
+export function refundDecision({ call, mult, escrow, free }, policy = REFUND_POLICY) {
+  const fee = refundFeeMilli(call, mult, policy);
+  if (fee === null) return { ok: false, status: 'dear', why: `fee unknown (${call} at ${mult}x)` };
+  const esc = BigInt(escrow ?? 0) / MILLI;
+  const fr = BigInt(free ?? 0) / MILLI;
+  const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${Number(esc) / 1000} FLOP back`;
+  if (fee > fr) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: free ${Number(fr) / 1000} cannot pay it` };
+  if (Number(fee) > Number(esc) * policy.maxShare) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: over ${policy.maxShare * 100}% of the escrow` };
+  return { ok: true, status: 'go', feeMilli: fee, why: tag };
+}
+
+/**
+ * Channels of this agent worth a refund look: failed sessions with a channel id in the last
+ * lookbackMs, not refunded later, not seen closed, and not failed a refund in the last retryAfterFailMs.
+ * state: flop-refund-state.json, { [channelId]: { status, at } }.
+ */
+export function refundCandidates(journal, agent, state = {}, now = Date.now(), policy = REFUND_POLICY) {
+  const out = [];
+  for (const e of journal) {
+    if (e.agent !== agent || e.event !== 'failed' || !/^0x[0-9a-f]{64}$/i.test(String(e.channelId ?? ''))) continue;
+    if (now - Date.parse(e.at) > policy.lookbackMs) continue;
+    const id = e.channelId.toLowerCase();
+    if (out.includes(id)) continue;
+    if (journal.some((r) => r.event === 'refunded' && String(r.channelId ?? '').toLowerCase() === id)) continue;
+    const s = state[id];
+    if (s?.status === 'closed' || s?.status === 'refunded') continue;
+    if (s?.status === 'failed' && now - Date.parse(s.at) < policy.retryAfterFailMs) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+/**
  * The journal row for a direct session that auto-spend had to kill (spawnSync timeout): the
  * session wrote 'start' but never its result, so without this row the gate forgot the failure
  * and the miner was not avoided (2026-12-13 12:28 UTC: Scribe on edge-10 hung 35 min; its

@@ -5,6 +5,8 @@
  *
  *   node channel-timeout.mjs --agent scout --channel 0x...            (prints the channel, signs nothing)
  *   node channel-timeout.mjs --agent scout --channel 0x... --send     (submits timeout, journals it)
+ *   ... --auto [--send]   (auto-spend: also refuses when the fee is dear, spend-lib refundDecision,
+ *                          and ends with a line REFUND_STATUS <closed|notdue|dear|refunded|failed>)
  *
  * Use it only for a channel the miner itself says it cannot settle and only with the user's
  * decision: 2026-12-09 uncleflop (flop-labs/network#3197) asked us to refund channel
@@ -15,12 +17,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { networkConfig, connect, agentSigner, DATA, opt } from './net.mjs';
-import { refundPlan } from './spend-lib.mjs';
+import { refundPlan, refundDecision } from './spend-lib.mjs';
 
 const args = process.argv.slice(2);
 const agent = opt(args, 'agent', 'scout');
 const channelId = opt(args, 'channel', '');
 const send = args.includes('--send');
+const auto = args.includes('--auto');
+let status = 'failed';
 if (!/^0x[0-9a-f]{64}$/i.test(channelId)) { console.log('--channel 0x<64 hex> is required'); process.exit(1); }
 
 const cfg = networkConfig();
@@ -37,7 +41,7 @@ try {
   const ch = raw?.isSome ? raw.unwrap().toJSON() : raw?.toJSON?.();
   const head = (await api.rpc.chain.getHeader()).number.toNumber();
   console.log(JSON.stringify({ store, block: head, channel: ch }, null, 1));
-  if (!ch) throw new Error('channel not found (already closed?)');
+  if (!ch) { status = 'closed'; throw new Error('channel not found (already closed?)'); }
   const payer = ch.agent ?? ch.payer ?? ch.buyer;
   if (payer && payer !== signer.address) throw new Error(`channel payer ${payer} is not ${agent} ${signer.address}`);
   // The pallet refuses a timeout before openedAt + sla.maxDuration (blocks) with
@@ -47,9 +51,19 @@ try {
   // channels after an RPC WebSocket drop); timeout refuses that state. spend-lib refundPlan decides.
   const plan = refundPlan(ch, head);
   console.log(`refund plan: ${plan.ok ? plan.call : 'none'} (${plan.why})`);
-  if (!send) { console.log('check only, nothing signed (add --send to submit it)'); }
-  else if (!plan.ok) throw new Error(plan.why);
+  if (!plan.ok) status = /window ends|ack deadline/.test(plan.why) ? 'notdue' : (/pendingAck without/.test(plan.why) ? 'failed' : 'closed');
+  let go = plan.ok;
+  if (plan.ok && auto) {
+    const mult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6;
+    const free = (await api.query.system.account(signer.address)).data.free.toBigInt();
+    const d = refundDecision({ call: plan.call, mult, escrow: BigInt(ch.escrow), free });
+    console.log(`refund fee check: ${d.ok ? 'ok' : 'refused'} (${d.why})`);
+    if (!d.ok) { status = 'dear'; go = false; }
+  }
+  if (!send) { console.log('check only, nothing signed (add --send to submit it)'); if (go) status = 'notdue'; }
+  else if (!go) { if (!auto) throw new Error(plan.why); console.log('nothing signed'); }
   else {
+    status = 'failed';
     const res = await new Promise((resolve, reject) => {
       let unsub;
       api.tx.computeChannel[plan.call](channelId).signAndSend(signer, (r) => {
@@ -69,10 +83,12 @@ try {
     const line = { at: new Date().toISOString(), agent, event: 'refunded', call: plan.call, channelId, txHash: res.txHash, freeAfter: free, events: res.events };
     fs.appendFileSync(path.join(DATA, 'data/local/flop-direct-sessions.jsonl'), `${JSON.stringify(line)}\n`);
     console.log(`refunded, ${agent} free now ${free}`);
+    status = 'refunded';
   }
 } catch (err) {
   console.log(`channel-timeout: ${err.message}`); exit = 2;
 } finally {
   await api.disconnect();
 }
+if (auto) console.log(`REFUND_STATUS ${status}`);
 process.exit(exit);
