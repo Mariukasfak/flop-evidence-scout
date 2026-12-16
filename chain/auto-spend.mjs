@@ -148,7 +148,7 @@ try {
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
-    const avoid = avoidMiners(j);
+    const avoid = avoidMiners(j, Date.now(), SPEND_POLICY, closedIds);
     const why = [];
     const ask = async (models) => {
       for (const model of models) {

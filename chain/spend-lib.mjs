@@ -392,9 +392,23 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = D
  * Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error), or
  * left one to a forced settlement (no cooperative settle: escrow locked ~12.6 days).
  */
-export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
+export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY, closed = null) {
   const out = new Set();
-  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  // closed (see spendGate): a failure whose channel is closed on chain and whose escrow did not
+  // come back paid its miner in a cooperative settle; only our side lost the answer. 2026-12-16:
+  // Scribe's 15:03 UTC "failure" on 5DAG35W6… earned 12 vouchers, and avoiding that miner left
+  // Scribe with no usable miner at all.
+  // The escrow can come back after the row was written: the agent's next start shows it.
+  const returnedLater = (mine, e) => {
+    const next = mine.slice(mine.indexOf(e) + 1).find((r) => r.event === 'start');
+    try { return Boolean(next?.freeBefore && e.freeAfter && e.maxFlop) && BigInt(next.freeBefore) - BigInt(e.freeAfter) >= BigInt(e.maxFlop) / 2n; } catch { return false; }
+  };
+  const paidAnyway = (e) => {
+    if (!(closed && e.channelId && closed.has(String(e.channelId).toLowerCase())) || e.freeAfter == null) return false;
+    const mine = journal.filter((r) => r.agent === e.agent);
+    return !escrowReturned(mine, e) && !returnedLater(mine, e);
+  };
+  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && !paidAnyway(e) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   for (const e of journal) if (isPostedSettle(e) && e.miner && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   return out;
 }

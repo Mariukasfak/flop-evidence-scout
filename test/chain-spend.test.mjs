@@ -564,3 +564,17 @@ test('a failure whose channel is closed on chain kept no escrow (2026-12-15 Scri
   assert.equal(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0', '0x70dd', '0xother'])).ok, true);
   assert.equal(spendGate(rows, 'scribe', Date.parse('2026-12-15T15:30:00Z'), SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, false, 'the pause after a failure stays');
 });
+
+test('a closed channel whose escrow went to the miner does not put that miner on the avoid list', () => {
+  const now = Date.parse('2026-12-16T07:30:00Z');
+  const rows = [
+    { at: '2026-12-15T13:52:48.651Z', agent: 'scribe', event: 'start', freeBefore: '33253391941676179013', maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T13:57:51.238Z', agent: 'scribe', event: 'failed', miner: 'M_REFUNDED', channelId: '0x34d0', freeAfter: '20406940495146179013', maxFlop: '12000000000000000000', error: 'cooperative settlement outcome unknown' },
+    { at: '2026-12-15T15:00:59.528Z', agent: 'scribe', event: 'start', freeBefore: '32406940495146179013', maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T15:03:42.169Z', agent: 'scribe', event: 'failed', miner: 'M_PAID', channelId: '0x70DD', freeAfter: '19560737247403887486', maxFlop: '12000000000000000000', error: 'cooperative settlement outcome unknown' },
+  ];
+  assert.deepEqual([...avoidMiners(rows, now)].sort(), ['M_PAID', 'M_REFUNDED'], 'without the chain look, as before');
+  // 0x34d0 came back (free 20.4 -> 32.4 before the next start): its miner did not settle, still avoided.
+  assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0', '0x70dd']))], ['M_REFUNDED']);
+  assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0']))].sort(), ['M_PAID', 'M_REFUNDED'], 'an open channel still counts');
+});
