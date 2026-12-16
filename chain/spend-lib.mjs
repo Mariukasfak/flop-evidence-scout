@@ -249,8 +249,15 @@ export function escrowReturned(rows, fail, freeNow = null) {
   } catch { return false; }
 }
 
-/** May this agent start a session now? freeNow: the agent's free balance just read (see escrowReturned). */
-export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLICY, freeNow = null) {
+/**
+ * May this agent start a session now? freeNow: the agent's free balance just read (see
+ * escrowReturned). closed: channel ids auto-spend's refund look found closed on chain
+ * (flop-refund-state.json). A closed channel holds no escrow: it came back or paid the miner.
+ * 2026-12-15: Scribe's 13:57 and 15:03 UTC sessions failed with "cooperative settlement outcome
+ * unknown" (public RPC 429 / WS 1006) although one settled (+12 vouchers) and one refunded; with
+ * the 12:55 killed session they read "3 kept their escrow" and Scribe sat 16 h on 19.56 FLOP.
+ */
+export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLICY, freeNow = null, closed = null) {
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event === 'start' && now - Date.parse(last.at) < policy.inflightMs) return { ok: false, why: `a session started ${last.at} has no result yet` };
@@ -265,7 +272,8 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // itself) cost only its fee; those get more room before a person must look, because an agent
   // without a settle loses its next faucet refill (2026-12-11: Scout refused, no settle since
   // its grant). Each one also puts its miner on the 24 h avoid list, so retries go elsewhere.
-  const costly = fails.filter((e) => !escrowReturned(mine, e, freeNow));
+  const isClosed = (e) => Boolean(closed && e.channelId && closed.has(String(e.channelId).toLowerCase()));
+  const costly = fails.filter((e) => !escrowReturned(mine, e, freeNow) && !isClosed(e));
   if (costly.length >= policy.maxFailsPerDay) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
   if (fails.length >= policy.maxRefundedFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
   const lastFail = fails[fails.length - 1];

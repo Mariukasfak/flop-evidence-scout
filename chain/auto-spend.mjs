@@ -131,7 +131,8 @@ try {
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
-    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY, free[a]);
+    const closedIds = new Set(Object.entries(refundState()).filter(([, s]) => ['closed', 'refunded'].includes(s?.status)).map(([id]) => id.toLowerCase()));
+    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY, free[a], closedIds);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
     // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);

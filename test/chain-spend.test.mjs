@@ -546,3 +546,21 @@ test('refundCandidates: failed channels not refunded, not seen closed, failed re
   assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'failed', at: '2026-12-15T00:30:00Z' } }, now), [B], 'failed 6.5 h ago: tries again');
   assert.deepEqual(refundCandidates([...j, j[3]], 'scout', {}, now), [A], 'one look per channel');
 });
+test('a failure whose channel is closed on chain kept no escrow (2026-12-15 Scribe)', () => {
+  const now = Date.parse('2026-12-16T07:30:00Z');
+  const B = 46099843388206179013n;
+  const rows = [
+    { at: '2026-12-15T12:20:42.059Z', agent: 'scribe', event: 'start', freeBefore: String(B), maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T12:55:37.116Z', agent: 'scribe', event: 'failed', channelId: null, error: 'direct-session killed after 35 min without a result', maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T13:52:48.651Z', agent: 'scribe', event: 'start', freeBefore: '33253391941676179013', maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T13:57:51.238Z', agent: 'scribe', event: 'failed', channelId: '0x34D0', freeAfter: '20406940495146179013', maxFlop: '12000000000000000000', error: 'cooperative settlement outcome unknown' },
+    { at: '2026-12-15T15:00:59.528Z', agent: 'scribe', event: 'start', freeBefore: '32406940495146179013', maxFlop: '12000000000000000000' },
+    { at: '2026-12-15T15:03:42.169Z', agent: 'scribe', event: 'failed', channelId: '0x70dd', freeAfter: '19560737247403887486', maxFlop: '12000000000000000000', error: 'cooperative settlement outcome unknown' },
+  ];
+  const free = 19560737247403887486n;
+  assert.match(spendGate(rows, 'scribe', now, SPEND_POLICY, free).why, /kept their escrow/, 'without the chain look, as before');
+  assert.equal(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, true);
+  assert.match(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0'])).why, /kept their escrow/, 'one open channel and the killed session still stop it');
+  assert.equal(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0', '0x70dd', '0xother'])).ok, true);
+  assert.equal(spendGate(rows, 'scribe', Date.parse('2026-12-15T15:30:00Z'), SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, false, 'the pause after a failure stays');
+});
