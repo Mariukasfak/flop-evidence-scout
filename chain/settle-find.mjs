@@ -1,0 +1,115 @@
+// Find a channel's terminal event on chain when the SDK lost it.
+//
+// Since about 2026-12-15 12:00 UTC every cooperative settle through @flop-labs/sdk 0.16.0 ended
+// "cooperative settlement outcome unknown" with the cause "Cannot read properties of undefined
+// (reading 'isSome')": the SDK checks the settle extrinsic's sixth argument (transcriptRef), which
+// the upgraded runtime's computeChannel.settle no longer has. The settle itself was final and paid:
+// Scribe's vouchers rose 12 for each of 0x70dd… (2026-12-15 15:03 UTC) and 0xbf27… (2026-12-16
+// 07:31 UTC). The finalized Settled event is the truth the SDK would have returned
+// (direct-session-chain.js close(): data = channelId, minerPaid, burned, aggregateGn, cooperative).
+// The root cause, seen on chain 2026-12-16 (spec 1014049): miners now submit the settle inside
+// utility.forceBatch [computeChannel.submitToplocEvidence, computeChannel.settle], and the SDK
+// reads argument 5 of the outer forceBatch call, which has one argument.
+import { u8aToHex } from '@polkadot/util';
+
+export const TERMINAL = ['Settled', 'SettlementPosted', 'TimedOutRefunded', 'ForceOpenExpired', 'AuditDataForfeited'];
+
+const hex = (v) => {
+  if (typeof v === 'string') return v.toLowerCase();
+  if (v instanceof Uint8Array) return u8aToHex(v).toLowerCase();
+  if (v && typeof v.toHex === 'function') return v.toHex().toLowerCase();
+  if (v && typeof v.toU8a === 'function') return u8aToHex(v.toU8a(true)).toLowerCase();
+  return String(v).toLowerCase();
+};
+const big = (v) => (v == null ? null : BigInt(v.toString()));
+const truthy = (v) => (v && typeof v === 'object' && 'isTrue' in v ? v.isTrue : Boolean(v?.valueOf?.() ?? v));
+
+/**
+ * The terminal computeChannel event for channelId among one block's events, or null.
+ * events: [{ event: { section, method, data: [...] }, phase }]; plain objects work in tests.
+ */
+export function terminalEvent(events, channelId) {
+  const want = String(channelId).toLowerCase();
+  for (const { event, phase } of events) {
+    if (event.section !== 'computeChannel' || !TERMINAL.includes(event.method)) continue;
+    if (hex(event.data[0]) !== want) continue;
+    const index = phase?.isApplyExtrinsic ? phase.asApplyExtrinsic.toNumber() : (phase?.applyExtrinsic ?? null);
+    if (event.method === 'Settled') {
+      return { method: 'Settled', index, minerPaid: big(event.data[1]), burned: big(event.data[2]), aggregateGn: big(event.data[3]), cooperative: truthy(event.data[4]) };
+    }
+    return { method: event.method, index };
+  }
+  return null;
+}
+
+/**
+ * Is this extrinsic call a cooperative settle of channelId: computeChannel.settle itself, or a
+ * utility batch (batch, batchAll, forceBatch) that contains one? call: a polkadot Call or a plain
+ * { section, method, args } object.
+ */
+export function settleCallFor(call, channelId) {
+  const want = String(channelId).toLowerCase();
+  if (!call) return false;
+  if (call.section === 'computeChannel' && call.method === 'settle') return hex(call.args[0]) === want;
+  if (call.section === 'utility' && ['batch', 'batchAll', 'forceBatch'].includes(call.method)) {
+    return Array.from(call.args[0] ?? []).some((inner) => settleCallFor(inner, channelId));
+  }
+  return false;
+}
+
+/** The journal row for a settle the SDK lost (found: a Settled terminalEvent plus block, txHash). */
+export function reconciledRow(found, { sdkError, freeBefore = null, freeAfter = null } = {}) {
+  return {
+    event: 'settled', channelId: found.channelId, settleTx: found.txHash ?? null,
+    minerPaid: found.minerPaid?.toString() ?? null, burned: found.burned?.toString() ?? null,
+    aggregateGn: found.aggregateGn?.toString() ?? null, cooperative: found.cooperative ?? null,
+    settledBlock: found.block, reconciled: 'chain Settled event; the SDK lost the outcome', sdkError: sdkError ?? null,
+    freeAfter: freeAfter?.toString() ?? null, spentTotal: freeBefore != null && freeAfter != null ? (freeBefore - freeAfter).toString() : null,
+  };
+}
+
+/**
+ * Scan finalized blocks fromBlock..(finalized head, at most maxBlocks) for channelId's terminal
+ * event, waiting up to waitMs for finality to reach it. Returns { ...terminalEvent, block,
+ * txHash, channelId } or null.
+ */
+export async function findTerminal(api, channelId, fromBlock, { maxBlocks = 2400, waitMs = 180_000, batch = 8 } = {}) {
+  const until = Date.now() + waitMs;
+  let next = fromBlock;
+  const last = fromBlock + maxBlocks;
+  for (;;) {
+    const head = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();
+    while (next <= Math.min(head, last)) {
+      const heights = [];
+      while (heights.length < batch && next <= Math.min(head, last)) heights.push(next++);
+      const pages = await Promise.all(heights.map(async (n) => {
+        const hash = await api.rpc.chain.getBlockHash(n);
+        return { n, hash, events: await (await api.at(hash)).query.system.events() };
+      }));
+      for (const p of pages) {
+        const t = terminalEvent(p.events, channelId);
+        if (!t) continue;
+        let txHash = null;
+        if (t.index != null) {
+          const blk = await api.rpc.chain.getBlock(p.hash);
+          const x = blk.block.extrinsics[t.index];
+          txHash = x?.hash.toHex() ?? null;
+          // Only a computeChannel.settle of this channel (alone or in a utility batch) counts.
+          if (t.method === 'Settled' && !settleCallFor(x?.method, channelId)) return { ...t, method: 'SettledByOther', block: p.n, txHash, channelId };
+        }
+        return { ...t, block: p.n, txHash, channelId };
+      }
+    }
+    if (next > last || Date.now() > until) return null;
+    await new Promise((r) => setTimeout(r, 6000));
+  }
+}
+
+/** The finalized block whose timestamp is just before atMs (binary search within the last span blocks). */
+export async function blockBefore(api, atMs, span = 200_000) {
+  const head = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();
+  const ts = async (n) => Number((await (await api.at(await api.rpc.chain.getBlockHash(n))).query.timestamp.now()).toBigInt());
+  let lo = Math.max(1, head - span); let hi = head;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if ((await ts(mid)) < atMs) lo = mid; else hi = mid; }
+  return lo;
+}

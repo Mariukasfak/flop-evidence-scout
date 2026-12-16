@@ -36,6 +36,7 @@ import path from 'node:path';
 import { u8aToHex } from '@polkadot/util';
 import { runDirectSession } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
+import { findTerminal, reconciledRow } from './settle-find.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -95,6 +96,9 @@ if (maxFeeMult !== undefined && !(feeMult !== null && feeMult <= maxFeeMult)) { 
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
 log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
 
+// The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
+let startBlock = null;
+try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
 let exit = 0;
 try {
   // The SDK refuses opens above 50x by default (0.16.0); --max-fee-mult is the ceiling our fee
@@ -127,8 +131,21 @@ try {
   const channelId = err.channelId ? u8aToHex(err.channelId) : null;
   const causes = [];
   for (let c = err.cause; c && causes.length < 4; c = c.cause) causes.push(c.errors ? c.errors.map((x) => x.message).join(' | ') : c.message);
-  log({ event: 'failed', error: err.message, causes, channelId, freeAfter: after?.toString() ?? null });
-  console.log(`FAILED ${err.message}\n causes: ${causes.join(' || ')}\n channel ${channelId} (inspect finalized state before any retry) free after ${after}`);
+  // SDK 0.16.0 on the upgraded runtime loses every cooperative settle outcome (settle-find.mjs):
+  // the finalized Settled event says what happened, so the journal records that.
+  let found = null;
+  if (channelId && startBlock !== null && /cooperative settlement outcome unknown/.test(err.message)) {
+    try { found = await findTerminal(api, channelId, startBlock); } catch (e) { causes.push(`settle lookup: ${e.message}`); }
+  }
+  if (found?.method === 'Settled' && found.cooperative) {
+    exit = 0;
+    const out = reconciledRow(found, { sdkError: [err.message, ...causes].join(' || '), freeBefore: before, freeAfter: after });
+    log(out);
+    console.log(JSON.stringify(out, jsonSafe, 2));
+  } else {
+    log({ event: 'failed', error: err.message, causes, channelId, freeAfter: after?.toString() ?? null, ...(found ? { chainOutcome: found.method, chainOutcomeBlock: found.block, chainOutcomeTx: found.txHash } : {}) });
+    console.log(`FAILED ${err.message}\n causes: ${causes.join(' || ')}\n channel ${channelId} (inspect finalized state before any retry) free after ${after}${found ? `; chain says ${found.method} at block ${found.block}` : ''}`);
+  }
 }
 await api.disconnect();
 process.exit(exit);
