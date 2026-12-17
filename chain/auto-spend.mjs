@@ -153,7 +153,13 @@ try {
     const ask = async (models) => {
       for (const model of models) {
         try {
-          const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          // The picker names one edge by load; one we avoid (failed us in 24 h) is asked again a
+          // few seconds later (2026-12-17: whole runs skipped while it kept naming edge-11).
+          let r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          for (let t = 1; t < SPEND_POLICY.pickTries && r.status === 200 && avoid.has(r.body?.miner); t++) {
+            await new Promise((ok) => setTimeout(ok, 5_000));
+            r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          }
           const c = checkPick(r.body, escrow, avoid);
           // The picker's own minimum sizes the session: a force open below it is never
           // acknowledged (2026-12-11/12: four 2 FLOP opens against a 4.4 FLOP minimum timed out).

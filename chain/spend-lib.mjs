@@ -44,6 +44,7 @@ export const SPEND_POLICY = Object.freeze({
   // (2 x escrow > escrow + open).
   sessionFeeRatio: 2n,
   maxSessionsPerRun: 8,
+  pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
   failPauseMs: 45 * 60_000,

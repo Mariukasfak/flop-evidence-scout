@@ -326,6 +326,7 @@ test('sessionEscrow: a grant goes out in 0.6 FLOP sessions (G_n vouchers, 2026-1
   while (left >= SPEND_POLICY.minEscrowMilli) { const p = sessionEscrow(left); parts.push(p); left -= p; }
   assert.deepEqual(parts, [...Array(14).fill(600n), 1200n]);
   assert.ok(SPEND_POLICY.sessionMilli >= SPEND_POLICY.minEscrowMilli, 'a session still pays the 0.425 refill minimum (85% of 0.6)');
+  assert.ok(SPEND_POLICY.pickTries >= 2 && SPEND_POLICY.pickTries <= 6, 'the picker is asked again, a few times only, when it names an avoided miner');
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
 });
 
