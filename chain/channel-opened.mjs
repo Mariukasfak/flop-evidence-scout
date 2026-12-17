@@ -20,14 +20,19 @@ if (!['scout', 'scribe'].includes(agent) || !miner || !Number.isFinite(since) ||
   console.log('usage: --agent scout|scribe --miner <ss58> --since <ISO> [--minutes 1..120]'); process.exit(2);
 }
 let found = null;
-try {
-  const agentHex = u8aToHex((await agentSigner(agent)).publicKey);
-  const minerHex = u8aToHex(decodeAddress(miner));
-  const { api } = await connect(networkConfig());
-  const from = await blockBefore(api, since - 60_000);
-  const to = await blockBefore(api, Math.min(Date.now(), since + minutes * 60_000));
-  found = await findOpened(api, agentHex, minerHex, from, to);
-  if (found) console.log(JSON.stringify(found));
-} catch (err) { console.log(`lookup failed: ${err.message}`); }
+// The public RPC drops connections often (1006); a dropped lookup is tried again, three times in all.
+for (let attempt = 1; attempt <= 3 && !found; attempt++) {
+  let api = null;
+  try {
+    const agentHex = u8aToHex((await agentSigner(agent)).publicKey);
+    const minerHex = u8aToHex(decodeAddress(miner));
+    ({ api } = await connect(networkConfig()));
+    const from = await blockBefore(api, since - 60_000);
+    const to = await blockBefore(api, Math.min(Date.now(), since + minutes * 60_000));
+    found = await findOpened(api, agentHex, minerHex, from, to);
+    if (found) console.log(JSON.stringify(found)); else break;
+  } catch (err) { console.log(`lookup ${attempt} failed: ${err.message}`); }
+  try { await api?.disconnect(); } catch { /* next attempt connects anew */ }
+}
 console.log(`CHANNEL ${found?.channelId ?? 'none'}`);
 process.exit(0);
