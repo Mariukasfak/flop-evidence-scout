@@ -469,6 +469,24 @@ export function checkOfferPick(pick, offers, escrow, avoid = new Set()) {
 }
 
 /**
+ * tensormesh's own list of its miners (GET /api/miners: miner, endpoint, model, ready,
+ * acceptingNow, minEscrowFlop; 44 of 52 ready on 2026-12-17). Its picker names one edge by load
+ * and kept naming the two we avoid (5FCwis… edge-11, 5DAG35… edge-58), which left both agents
+ * with no usable miner for a day. The list lets the offer lane try other listed edges: only
+ * miners the operator lists as ready and accepting, on its own endpoints, cheapest floor first,
+ * never one we avoid. Each still needs its signed mailbox offer (checkOfferPick) before an open.
+ */
+export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
+  const list = Array.isArray(body?.data) ? body.data : [];
+  return list
+    .filter((m) => m && m.ready === true && m.acceptingNow !== false && SS58.test(String(m.miner)) && ENDPOINT.test(String(m.endpoint)) && MODEL.test(String(m.model)) && !avoid.has(m.miner))
+    .map((m) => ({ miner: m.miner, endpoint: m.endpoint, model: m.model, floor: Number(m.minEscrowFlop) }))
+    .filter((m) => Number.isFinite(m.floor) && m.floor > 0 && BigInt(Math.ceil(m.floor * 1000)) <= BigInt(escrow))
+    .sort((x, y) => x.floor - y.floor)
+    .slice(0, max);
+}
+
+/**
  * Operators who publicly invite outside agents to open direct sessions with their own miner,
  * tried only when the tensormesh picker has no usable miner. 2026-12-08 21:10 UTC tensormesh
  * began refusing every force open under 30 FLOP, which no 10 FLOP grant can reach, so Scout's

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { terminalEvent, reconciledRow, settleCallFor } from '../chain/settle-find.mjs';
+import { terminalEvent, reconciledRow, settleCallFor, openedEvent } from '../chain/settle-find.mjs';
 import { isPaidSettle } from '../chain/spend-lib.mjs';
 
 const CH = '0xbf27ffe79e34f3e3dc4f8479e4fdae4738b754e2315bdd4f75a2b2b9b30c7656';
@@ -49,4 +49,19 @@ test('a settle inside utility.forceBatch counts (miners since 2026-12-15, spec 1
   assert.equal(settleCallFor({ section: 'utility', method: 'forceBatch', args: [[{ ...settle, args: ['0x' + '22'.repeat(32)] }]] }, CH), false, 'another channel');
   assert.equal(settleCallFor({ section: 'computeChannel', method: 'forceSettle', args: [CH] }, CH), false);
   assert.equal(settleCallFor(undefined, CH), false);
+});
+
+test('openedEvent finds the ChannelOpened of our agent with that miner only (2026-12-17 Scribe 0x1e35… on edge-58)', () => {
+  const AG = '0x' + 'aa'.repeat(32); const MI = '0x' + 'bb'.repeat(32); const ID = '0x1e35706b02e0463ddbaf78425ec5441bb80fbf095ed977dde1119e2c76878101';
+  const h = (x) => ({ toHex: () => x });
+  const named = (o) => Object.assign([o.channelId, o.agent, o.miner, o.escrow], o);
+  const events = [
+    ev('computeChannel', 'ChannelOpened', named({ channelId: h('0x' + '11'.repeat(32)), agent: h('0x' + 'cc'.repeat(32)), miner: h(MI), escrow: 1n })),
+    ev('computeChannel', 'ChannelOpened', named({ channelId: h('0x' + '22'.repeat(32)), agent: h(AG), miner: h('0x' + 'dd'.repeat(32)), escrow: 2n })),
+    ev('computeChannel', 'Settled', named({ channelId: h(ID), agent: h(AG), miner: h(MI), escrow: 3n })),
+    ev('computeChannel', 'ChannelOpened', named({ channelId: h(ID.toUpperCase().replace('0X', '0x')), agent: h(AG.toUpperCase().replace('0X', '0x')), miner: h(MI), escrow: 3920000000000000000n })),
+  ];
+  assert.deepEqual(openedEvent(events, AG, MI), { channelId: ID, escrow: '3920000000000000000' });
+  assert.equal(openedEvent(events.slice(0, 3), AG, MI), null);
+  assert.deepEqual(openedEvent([ev('computeChannel', 'ChannelOpened', [h(ID), h(AG), h(MI), 5n])], AG, MI), { channelId: ID, escrow: '5' }, 'positional data');
 });

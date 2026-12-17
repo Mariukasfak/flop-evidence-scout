@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -594,4 +594,17 @@ test('a closed channel whose escrow went to the miner does not put that miner on
   // 0x34d0 came back (free 20.4 -> 32.4 before the next start): its miner did not settle, still avoided.
   assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0', '0x70dd']))], ['M_REFUNDED']);
   assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0']))].sort(), ['M_PAID', 'M_REFUNDED'], 'an open channel still counts');
+});
+
+test('listCandidates: ready tensormesh edges we do not avoid, cheapest floor first (2026-12-17)', () => {
+  const m = (n, o = {}) => ({ miner: `5${String(n).replace(/0/g, 'z').padStart(47, 'A')}`, endpoint: `https://edge-${n}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: '0.46', ...o });
+  const body = { data: [m(11, { minEscrowFlop: '0.39' }), m(40), m(41, { ready: false }), m(42, { acceptingNow: false }), m(53, { minEscrowFlop: '0.41' }), m(54, { minEscrowFlop: '0.7' }), m(60, { endpoint: 'https://evil.example' }), m(61, { model: 'other/model' }), m(62, { minEscrowFlop: 'x' })] };
+  const avoid = new Set([m(11).miner]);
+  const c = listCandidates(body, 600n, avoid);
+  assert.deepEqual(c.map((x) => x.endpoint), ['https://edge-53.f.tensormesh.app', 'https://edge-40.f.tensormesh.app']);
+  assert.equal(c[0].miner, m(53).miner);
+  assert.equal(listCandidates(body, 600n, avoid, 1).length, 1);
+  assert.equal(listCandidates(body, 800n, avoid).length, 3, 'a 0.7 floor fits 0.8');
+  assert.deepEqual(listCandidates({ error: 'unauthorized' }, 600n), []);
+  assert.deepEqual(listCandidates(null, 600n), []);
 });

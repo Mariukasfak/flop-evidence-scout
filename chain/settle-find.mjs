@@ -105,6 +105,34 @@ export async function findTerminal(api, channelId, fromBlock, { maxBlocks = 2400
   }
 }
 
+/**
+ * The ChannelOpened event of agent (public key hex) with miner (public key hex) in one block's
+ * events, or null. Field names as the runtime emits them: channelId, agent, miner, escrow.
+ */
+export function openedEvent(events, agentHex, minerHex) {
+  for (const { event } of events) {
+    if (event?.section !== 'computeChannel' || event?.method !== 'ChannelOpened') continue;
+    const d = event.data; const f = (k, i) => d?.[k] ?? d?.[i];
+    const hex = (v) => (v?.toHex ? v.toHex() : (v instanceof Uint8Array ? u8aToHex(v) : String(v))).toLowerCase();
+    if (hex(f('agent', 1)) === agentHex.toLowerCase() && hex(f('miner', 2)) === minerHex.toLowerCase()) return { channelId: hex(f('channelId', 0)), escrow: String(f('escrow', 3)) };
+  }
+  return null;
+}
+
+/**
+ * The first channel agent opened with miner between two finalized blocks (auto-spend: a session
+ * it had to kill never printed its channel id, so its escrow could not be refunded; 2026-12-17
+ * Scribe 0x1e35706b… 3.92 FLOP on edge-58, opened at block 1,525,767 and never attested).
+ */
+export async function findOpened(api, agentHex, minerHex, fromBlock, toBlock, batch = 8) {
+  for (let n = fromBlock; n <= toBlock; n += batch) {
+    const heights = []; for (let k = n; k < Math.min(n + batch, toBlock + 1); k++) heights.push(k);
+    const pages = await Promise.all(heights.map(async (k) => ({ k, events: await (await api.at(await api.rpc.chain.getBlockHash(k))).query.system.events() })));
+    for (const p of pages) { const o = openedEvent(p.events, agentHex, minerHex); if (o) return { ...o, block: p.k }; }
+  }
+  return null;
+}
+
 /** The finalized block whose timestamp is just before atMs (binary search within the last span blocks). */
 export async function blockBefore(api, atMs, span = 200_000) {
   const head = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();

@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -38,6 +38,7 @@ const PICK = 'https://flop.tensormesh.app/api/pick';
 // 55-61k for 2 FLOP on 8b), and under min(escrow, G_n x price) more G_n can only help.
 const MODELS = ['qwen/qwen3-14b', 'qwen/qwen3-8b'];
 const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
+const MINERS = 'https://flop.tensormesh.app/api/miners';
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const only = opt(args, 'agent', null);
@@ -209,7 +210,21 @@ try {
       }
       return null;
     };
-    const pick = (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askFallback());
+    // Other edges from tensormesh's own miner list (spend-lib listCandidates), on their signed offers.
+    const askList = async () => {
+      try {
+        const cands = listCandidates((await getJson(MINERS, 20_000)).body, escrow, avoid);
+        if (!cands.length) { why.push('tensormesh miner list: no ready edge we do not avoid within escrow'); return null; }
+        for (const m of cands) {
+          const offers = (await getJson(`${MAILBOX}?miner=${m.miner}`, 20_000)).body;
+          const c = checkOfferPick(m, offers, escrow, avoid);
+          if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli };
+          why.push(`tensormesh list ${m.endpoint.replace(/^https:\/\//, '').split('.')[0]}: ${c.why}`);
+        }
+      } catch (err) { why.push(`tensormesh miner list: ${err.message}`); }
+      return null;
+    };
+    const pick = (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const part = sessionEscrow(escrow, pick.minMilli ?? 0n, SPEND_POLICY, plan.openMilli);
@@ -232,7 +247,14 @@ try {
     try { fs.appendFileSync(path.join(HERE, 'direct-session-full.log'), `=== ${new Date().toISOString()} ${a} exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n${out.join('\n')}\n`); } catch { /* diagnosis only */ }
     if (r.status === null) {
       const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: SESSION_KILL_MS });
-      if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed`); }
+      // The killed session never printed its channel id: find its open on chain (channel-opened.mjs),
+      // so refundCandidates can take the escrow back after the window.
+      if (row) {
+        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(Date.now() - SESSION_KILL_MS - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 8 * 60_000 });
+        const id = /CHANNEL (0x[0-9a-f]{64})/i.exec(f.stdout ?? '')?.[1];
+        if (id) row.channelId = id.toLowerCase();
+      }
+      if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed${row.channelId ? ` (channel ${row.channelId})` : ' (channel not found)'}`); }
     }
     const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed/.test(l)).slice(0, 12);
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
