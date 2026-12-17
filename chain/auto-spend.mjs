@@ -38,6 +38,10 @@ const PICK = 'https://flop.tensormesh.app/api/pick';
 // 55-61k for 2 FLOP on 8b), and under min(escrow, G_n x price) more G_n can only help.
 const MODELS = ['qwen/qwen3-14b', 'qwen/qwen3-8b'];
 const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
+// tensormesh's own offer index (its homepage: "Connect a buyer client: FLOP_INDEXER_URL=https://flop.tensormesh.app",
+// "Request a fresh offer only when ready to open one"). 2026-12-17 08:08 UTC edge-06 opened on a
+// mailbox copy of its offer answered /session/ack 401 unauthorized; tensormesh edges open on its own.
+const TM_OFFERS = 'https://flop.tensormesh.app/api/session-offers';
 const MINERS = 'https://flop.tensormesh.app/api/miners';
 const args = process.argv.slice(2);
 const check = args.includes('--check');
@@ -202,7 +206,7 @@ try {
           const askFlop = Number.isFinite(minF) && minF > 0 && minF <= SPEND_POLICY.offerPickMaxFlop ? minF : SPEND_POLICY.offerPickFlop;
           const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${askFlop}`, 20_000);
           if (r.status !== 200 || !r.body?.miner) { why.push(`${model} offer lane: ${r.status} ${String(r.body?.error ?? 'no edge').slice(0, 120)}`); continue; }
-          const offers = (await getJson(`${MAILBOX}?miner=${r.body.miner}`, 20_000)).body;
+          const offers = (await getJson(`${TM_OFFERS}?miner=${r.body.miner}`, 20_000)).body;
           const c = checkOfferPick(r.body, offers, escrow, avoid);
           if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli, maxTokens: r.body.max_tokens };
           why.push(`${model} offer lane: ${c.why}`);
@@ -216,7 +220,7 @@ try {
         const cands = listCandidates((await getJson(MINERS, 20_000)).body, escrow, avoid);
         if (!cands.length) { why.push('tensormesh miner list: no ready edge we do not avoid within escrow'); return null; }
         for (const m of cands) {
-          const offers = (await getJson(`${MAILBOX}?miner=${m.miner}`, 20_000)).body;
+          const offers = (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body;
           const c = checkOfferPick(m, offers, escrow, avoid);
           if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli };
           why.push(`tensormesh list ${m.endpoint.replace(/^https:\/\//, '').split('.')[0]}: ${c.why}`);
@@ -236,7 +240,7 @@ try {
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
-    const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', MAILBOX.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
+    const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
