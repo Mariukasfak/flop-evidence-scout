@@ -118,6 +118,14 @@ try {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }
+      // Closed without our refund: the miner settled late (2026-12-17 Scout 0x3f968289… settled at
+      // block 1,528,445, 21 min after the SDK gave up, 356,470 G_n). settle-reconcile journals a
+      // cooperative Settled from the chain (reads only), so the gate sees the settle, not a failure.
+      if (!check && st === 'closed') {
+        const rc = spawnSync(process.execPath, ['settle-reconcile.mjs', '--agent', a, '--channel', id, '--write'], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 6 * 60_000 });
+        const line = `${rc.stdout ?? ''}`.split(/\r?\n/).find((l) => /^journaled|not a cooperative|already journaled/.test(l));
+        console.log(`${a}: reconcile ${id.slice(0, 10)}: ${line ?? `exit ${rc.status}`}`);
+      }
     }
   }
   const free = {};
