@@ -210,11 +210,16 @@ try {
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
     console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
+    // The prompt goes as a file (direct-session --prompt-file): the journal rows in it outgrow
+    // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
+    const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
+    fs.writeFileSync(promptPath, buildPrompt(j));
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', MAILBOX.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
-      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt', buildPrompt(j)
+      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: SESSION_KILL_MS, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).

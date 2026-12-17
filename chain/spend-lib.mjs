@@ -30,11 +30,19 @@ export const SPEND_POLICY = Object.freeze({
   // earn min(E, k x G_n x price) >= min(E, G_n x price). Same day a 1 FLOP offer session settled
   // while 8.93 (tensormesh edge-34) and 9.897 (uncleflop) FLOP ones missed the cooperative settle.
   // Cost: one open + settle fee (~0.05 FLOP) per session.
-  sessionMilli: 2000n,
+  // 2026-12-17: 600 (was 2000). Since runtime 1014057 (12-16 ~15:46 UTC) each cooperative settle
+  // issues the agent aggregateGn x 2e-8 vouchers (Scout 0x623f, block 1,522,690: 260,808 G_n ->
+  // 0.00521616 for a 2 FLOP escrow), far below any escrow, and G_n follows the prompt, not the
+  // escrow (0.629 FLOP -> 252,000, 12 FLOP -> 238,152 on 14b). The refill pays 2 x escrow spent
+  // however it is split, so the same FLOP in 0.6 sessions buys about three times the G_n.
+  sessionMilli: 600n,
   // 2026-12-14: at 88.7x an open costs 0.83 FLOP, 40% of a 2 FLOP session, and the refill pays
   // 2 x the escrow spent, so a FLOP of fees costs two of the next grant. A session is at least
   // sessionFeeRatio x its open fee (8.3 FLOP at 88.7x, still 2 FLOP below about 20x).
-  sessionFeeRatio: 10n,
+  // 2026-12-17: 2 (was 10). With vouchers per session fixed by G_n, an extra session is worth more
+  // than its open fee; a session of at least twice the open still grows the next refill
+  // (2 x escrow > escrow + open).
+  sessionFeeRatio: 2n,
   maxSessionsPerRun: 8,
   maxFailsPerDay: 2,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
@@ -113,8 +121,12 @@ export const SPEND_POLICY = Object.freeze({
   // 2026-12-09); we ask for that figure just to learn an edge, then open on the miner's offer.
   offerPickFlop: 30,
   offerPickMaxFlop: 1000,
-  promptSettledRows: 200,
-  promptFailedRows: 40
+  promptSettledRows: 400,
+  promptFailedRows: 80,
+  // The prompt's real journal rows are prefill G_n (~1.7 chars a token, 30 G_n a token on 14b,
+  // tensormesh reads ~15,500 G_n/s inside a 60 s turn). 36,000 chars is about 21k tokens and
+  // 40 s of prefill, under the picker's own 22k-token example task; the oldest rows go first.
+  maxPromptChars: 36000
 });
 
 /**
@@ -559,15 +571,22 @@ const f6 = (v) => (v === null || v === undefined ? '?' : (Number(BigInt(v) / 10n
  * FLOP), which we read back to tune escrow size and miner choice. Real data each time.
  */
 export function buildPrompt(journal, policy = SPEND_POLICY) {
-  const rows = journal.filter((e) => e.event === 'settled').slice(-policy.promptSettledRows).map((e) => {
+  let rows = journal.filter((e) => e.event === 'settled').slice(-policy.promptSettledRows).map((e) => {
     const fee = e.spentTotal && e.maxFlop ? BigInt(e.spentTotal) - BigInt(e.maxFlop) : null;
     return `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)} model ${e.model} escrow ${f6(e.maxFlop)} minerPaid ${f6(e.minerPaid)} G_n ${e.aggregateGn ?? '?'} tokens ${e.completionTokens ?? '?'} buyerFees ${f6(fee)}`;
   });
-  const fails = journal.filter((e) => e.event === 'failed').slice(-policy.promptFailedRows).map((e) => `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)}: ${String(e.error).slice(0, 160)}`);
-  return [
-    'You analyse the paid inference sessions of two FLOP Testnet agents. Each session escrows FLOP, the miner is paid 85% on a cooperative settle, and since 2026-12-09 the agent earns vouchers equal to min(escrow, G_n processed x a fixed network price).',
+  let fails = journal.filter((e) => e.event === 'failed').slice(-policy.promptFailedRows).map((e) => `${e.at.slice(0, 16)} ${e.agent} miner ${String(e.miner).slice(0, 8)}: ${String(e.error).slice(0, 160)}`);
+  const build = () => [
+    'You analyse the paid inference sessions of two FLOP Testnet agents. Each session escrows FLOP and the miner is paid 85% on a cooperative settle. The agent earns vouchers equal to min(escrow, G_n processed x a fixed network price); since runtime 1014057 (2026-12-16) that price is 2e-8 per G_n, so the G_n of a session, not its escrow, sets the voucher.',
     'Recent settled sessions:', ...(rows.length ? rows : ['(none yet)']),
     'Recent failed sessions:', ...(fails.length ? fails : ['(none)']),
     'Write a full report in plain text. 1) A table row per settled session: buyer fees as a percent of escrow, FLOP of escrow per 1000 G_n, G_n per completion token, completion tokens per FLOP. 2) Name outliers and explain each. 3) Say whether failures cluster on a miner, a model or a time of day, and what the error texts suggest. 4) Compare models by G_n per token. 5) Give three concrete recommendations for the next session (escrow size, token cap, model and miner choice) with the numbers behind each. Be thorough.'
   ].join('\n');
+  // Oldest rows leave first until the prompt fits (settled before failed, at least one of each kept).
+  let p = build();
+  while (p.length > policy.maxPromptChars && (rows.length > 1 || fails.length > 1)) {
+    if (rows.length > 1 && (rows.length >= fails.length || fails.length <= 1)) rows = rows.slice(1); else fails = fails.slice(1);
+    p = build();
+  }
+  return p;
 }

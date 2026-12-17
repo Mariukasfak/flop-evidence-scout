@@ -4,7 +4,7 @@
  * path that books compute spend on the account registered as the agent.
  *
  *   node direct-session.mjs --miner <ss58> --endpoint https://… [--model qwen/qwen2.5-0.5b-instruct]
- *        [--escrow-milli 10] [--agent scout] [--via auto|offer|force] [--prompt "…"] [--lifetime 600] [--check]
+ *        [--escrow-milli 10] [--agent scout] [--via auto|offer|force] [--prompt "…" | --prompt-file <path>] [--lifetime 600] [--check]
  *
  * --indexer <url> names an offer index for --via offer (https://mailbox.testnet.flop.network).
  * --lifetime sets the force-open channel lifetime in seconds (SDK 0.7+, needs --via force).
@@ -53,7 +53,11 @@ const via = opt('via', 'auto');
 const milli = BigInt(opt('escrow-milli', '10'));
 const lifetime = opt('lifetime') ? Number(opt('lifetime')) : undefined;
 if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 || lifetime > 3600 || via !== 'force')) { console.log('--lifetime must be 60..3600 seconds and needs --via force'); process.exit(1); }
-const prompt = opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?');
+// --prompt-file: auto-spend's prompt outgrows the Windows command line (32,767 chars) as the
+// journal grows (14,917 chars on 2026-12-17, ~170 more per settle), so it comes as a file.
+const promptFile = opt('prompt-file');
+const prompt = promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?');
+if (!prompt.trim()) { console.log('empty prompt'); process.exit(1); }
 const maxTokens = Number(opt('max-tokens', '64'));
 if (!miner || !endpoint) { console.log('need --miner <ss58> and --endpoint https://…'); process.exit(1); }
 if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 2048) { console.log('--max-tokens must be 1..2048'); process.exit(1); }

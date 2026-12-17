@@ -240,14 +240,28 @@ test('buildPrompt and maxTokens: 2026-12-09 voucher rule (min of escrow and G_n 
   const lines = [];
   for (let i = 0; i < 250; i++) lines.push(JSON.stringify({ at: `2026-12-0${1 + (i % 8)}T10:${String(i % 60).padStart(2, '0')}:00.000Z`, agent: 'scout', miner: `m${i}`, model: 'qwen/qwen3-8b', maxFlop: '9000000000000000000', event: 'settled', minerPaid: '7650000000000000000', aggregateGn: String(20000 + i), completionTokens: '384', spentTotal: '9010000000000000000' }));
   for (let i = 0; i < 50; i++) lines.push(JSON.stringify({ at: '2026-12-09T07:42:27.698Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: 'cooperative settlement deadline exceeded' }));
+  const small = buildPrompt(readJournal(lines.slice(0, 100).concat(lines.slice(250, 270)).join('\n')));
+  assert.equal((small.match(/ G_n 2\d{4} /g) || []).length, 100, 'a journal that fits goes in whole (more prefill G_n)');
+  assert.equal((small.match(/cooperative settlement deadline exceeded/g) || []).length, 20);
   const p = buildPrompt(readJournal(lines.join('\n')));
-  assert.equal((p.match(/ G_n 2\d{4} /g) || []).length, SPEND_POLICY.promptSettledRows, 'the last 200 settled rows go in (whole history: more prefill G_n)');
-  assert.match(p, /G_n 20249 /);
-  assert.match(p, /G_n 20050 /);
-  assert.doesNotMatch(p, /G_n 20049 /);
-  assert.equal((p.match(/cooperative settlement deadline exceeded/g) || []).length, SPEND_POLICY.promptFailedRows);
+  assert.match(p, /G_n 20249 /, 'the newest settle stays');
+  assert.doesNotMatch(p, /G_n 20000 /, 'the oldest leave first');
+  assert.match(p, /cooperative settlement deadline exceeded/);
   assert.match(p, /min\(escrow, G_n processed x a fixed network price\)/);
+  assert.match(p, /2e-8 per G_n/);
   assert.doesNotMatch(p, /Under 200 words/);
+});
+
+test('buildPrompt: the prompt stays under maxPromptChars, newest rows kept (2026-12-17, 14,917 chars and growing)', () => {
+  const lines = [];
+  for (let i = 0; i < 600; i++) lines.push(JSON.stringify({ at: `2026-12-1${i % 8}T10:${String(i % 60).padStart(2, '0')}:00.000Z`, agent: 'scribe', miner: `m${i}`, model: 'qwen/qwen3-14b', maxFlop: '600000000000000000', event: 'settled', minerPaid: '510000000000000000', aggregateGn: String(100000 + i), spentTotal: '700000000000000000' }));
+  for (let i = 0; i < 120; i++) lines.push(JSON.stringify({ at: '2026-12-17T04:48:00.000Z', agent: 'scout', miner: `f${i}`, event: 'failed', error: `cooperative settlement outcome unknown ${i} `.padEnd(200, 'x') }));
+  const p = buildPrompt(readJournal(lines.join('\n')));
+  assert.ok(p.length <= SPEND_POLICY.maxPromptChars, `${p.length} chars`);
+  assert.ok(p.length > SPEND_POLICY.maxPromptChars - 400, 'filled close to the cap');
+  assert.match(p, /G_n 100599 /);
+  assert.match(p, /unknown 119 /);
+  assert.ok(SPEND_POLICY.maxPromptChars <= 40_000, 'about 21k tokens: prefill stays well inside the 60 s turn (it goes as a file, not on the command line)');
 });
 
 test('checkFallback: uncleflop only with a ready proof and a signed mailbox offer that fit (2026-12-09 shapes)', () => {
@@ -299,35 +313,37 @@ test('probeEscrow: a miner that never settled for us gets 1 FLOP first (12-09 un
   assert.equal(probeEscrow(offerSettled, '5Shz', 9897n, { via: 'offer', operator: false }), PROBE_ESCROW_MILLI, 'other operators still probe');
 });
 
-test('sessionEscrow: a grant goes out in ~2 FLOP sessions, never leaving an unspendable rest', async () => {
+test('sessionEscrow: a grant goes out in 0.6 FLOP sessions (G_n vouchers, 2026-12-17), never leaving an unspendable rest', async () => {
   const { sessionEscrow } = await import('../chain/spend-lib.mjs');
-  assert.equal(sessionEscrow(8930n), 2000n);
-  assert.equal(sessionEscrow(2600n), 2600n, 'rest 0.6 would be below a session: take all');
-  assert.equal(sessionEscrow(2601n), 2000n);
-  assert.equal(sessionEscrow(1500n), 1500n);
-  assert.equal(sessionEscrow(8930n, 3500n), 3500n, 'miner minimum above 2 FLOP');
+  assert.equal(sessionEscrow(8930n), 600n);
+  assert.equal(sessionEscrow(1200n), 1200n, 'rest 0.6 is its own session only above 1.2: take all');
+  assert.equal(sessionEscrow(1201n), 600n);
+  assert.equal(sessionEscrow(900n), 900n);
+  assert.equal(sessionEscrow(8930n, 3500n), 3500n, 'miner minimum above 0.6 FLOP');
   assert.equal(sessionEscrow(4000n, 3500n), 4000n);
-  // 9.6 FLOP spendable -> 2 + 2 + 2 + 2 + 1.6: every FLOP leaves in a session.
+  // 9.6 FLOP spendable -> fourteen 0.6 sessions and a last 1.2: every FLOP leaves in a session.
   let left = 9600n; const parts = [];
   while (left >= SPEND_POLICY.minEscrowMilli) { const p = sessionEscrow(left); parts.push(p); left -= p; }
-  assert.deepEqual(parts, [2000n, 2000n, 2000n, 2000n, 1600n]);
+  assert.deepEqual(parts, [...Array(14).fill(600n), 1200n]);
+  assert.ok(SPEND_POLICY.sessionMilli >= SPEND_POLICY.minEscrowMilli, 'a session still pays the 0.425 refill minimum (85% of 0.6)');
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
 });
 
-test('sessionEscrow: the open fee stays at or under a tenth of the session (2026-12-14, 88.7x)', async () => {
+test('sessionEscrow: a session is at least twice its open fee, so the refill still grows (2026-12-17)', async () => {
   const { sessionEscrow, feePlan } = await import('../chain/spend-lib.mjs');
-  // Scribe 12-14 17:30 UTC: 10.96 FLOP spendable at 88.7x went out as a 2 FLOP session with a 0.829 open.
+  // At 88.7x the open is 0.829: sessions of 1.658, the next refill (2 x 1.658) beats 1.658 + 0.829.
   const p = feePlan(88.7);
   assert.equal(p.openMilli, 829n);
-  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, p.openMilli), 10_960n, 'a 2.67 rest would pay 31% in fees: one session');
-  assert.equal(sessionEscrow(20_000n, 300n, SPEND_POLICY, p.openMilli), 8_290n);
-  // Calm fees keep the 2 FLOP split; no fee given keeps the old behaviour.
-  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, feePlan(10).openMilli), 2_000n);
-  assert.equal(sessionEscrow(10_960n, 300n), 2_000n);
-  for (const m of [20, 50, 88.7, 110, 145]) {
+  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, p.openMilli), 1_658n);
+  assert.equal(sessionEscrow(3_000n, 300n, SPEND_POLICY, p.openMilli), 3_000n, 'a 1.34 rest would be under twice the open: one session');
+  // Calm fees: 0.6 sessions; no fee given keeps the same.
+  assert.equal(sessionEscrow(10_960n, 300n, SPEND_POLICY, feePlan(10).openMilli), 600n);
+  assert.equal(sessionEscrow(10_960n, 300n), 600n);
+  for (const m of [5, 20, 50, 88.7, 110, 145]) {
     const o = feePlan(m).openMilli;
     const s = sessionEscrow(50_000n, 0n, SPEND_POLICY, o);
-    assert.ok(o * 10n <= s, `at ${m}x the open ${o} is over a tenth of ${s}`);
+    assert.ok(o * 2n <= s, `at ${m}x the open ${o} is over half of ${s}`);
+    assert.ok(2n * s > s + o, 'refill (2 x escrow) beats escrow + open');
   }
 });
 
