@@ -499,6 +499,32 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
 }
 
 /**
+ * Miners that settled for us (either agent) in the last windowMs at least as often as they failed,
+ * best record first. 2026-12-17/18: eight edges (07, 16, 08, 12, 05, 40, 58, 57) gave all 15 paid
+ * settles; the other edges the picker and list named (21, 45, 28, 41, 13, 19, 42, 04, 24, 10)
+ * gave none and failed 12 times (killed at 35 min, ack or inference timeouts), each failure an
+ * open fee of ~0.9 FLOP at 95-100x and often a locked escrow whose refund costs ~2.1 FLOP.
+ */
+export function provenMiners(journal, now = Date.now(), windowMs = 48 * 3600_000) {
+  const stats = new Map();
+  for (const e of journal) {
+    if (!e?.miner || !(now - Date.parse(e.at) < windowMs)) continue;
+    const m = stats.get(e.miner) ?? { miner: e.miner, settled: 0, failed: 0, last: 0 };
+    if (isPaidSettle(e)) { m.settled++; m.last = Math.max(m.last, Date.parse(e.at)); }
+    else if (e.event === 'failed' && !isFeeGate(e.error)) m.failed++;
+    stats.set(e.miner, m);
+  }
+  return [...stats.values()].filter((m) => m.settled > 0 && m.settled >= m.failed)
+    .sort((x, y) => (y.settled - y.failed) - (x.settled - x.failed) || y.last - x.last).map((m) => m.miner);
+}
+
+/** The proven miners (in that order) that tensormesh's /api/miners lists ready within escrow and we do not avoid. */
+export function provenCandidates(body, escrow, proven, avoid = new Set()) {
+  const ready = new Map(listCandidates(body, escrow, avoid, Infinity).map((c) => [c.miner, c]));
+  return proven.map((m) => ready.get(m)).filter(Boolean);
+}
+
+/**
  * Operators who publicly invite outside agents to open direct sessions with their own miner,
  * tried only when the tensormesh picker has no usable miner. 2026-12-08 21:10 UTC tensormesh
  * began refusing every force open under 30 FLOP, which no 10 FLOP grant can reach, so Scout's

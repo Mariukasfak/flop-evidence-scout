@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, provenMiners, provenCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -628,4 +628,27 @@ test('listCandidates: ready tensormesh edges we do not avoid, cheapest floor fir
   assert.equal(listCandidates(body, 800n, avoid).length, 3, 'a 0.7 floor fits 0.8');
   assert.deepEqual(listCandidates({ error: 'unauthorized' }, 600n), []);
   assert.deepEqual(listCandidates(null, 600n), []);
+});
+
+test('provenMiners: edges that settled for us at least as often as they failed, best first; provenCandidates keeps the ready ones (2026-12-18)', () => {
+  const now = Date.parse('2026-12-18T17:30:00Z');
+  const at = (h) => new Date(now - h * 3600_000).toISOString();
+  const A = '5GHnpREuLrPGpRaSUHGzW8L3HnVXHBzyzRiqWVPaT8TPyBkz';
+  const B = '5GeLCDCkUFfL7K3Vvm1ruUTBEhjSkDUyJbPv3hbsUWgxZp4w';
+  const C = '5GpF3ztimbYePQTQymbnjr6VKhkpYbphggmkLVPEm4dydDaK';
+  const D = '5DAG35W6WybCbQDUrjTdkPR8KAJBacWQm2ywkWqXfcZMtEdk';
+  const ok = (m, h, agent = 'scribe') => ({ at: at(h), agent, event: 'settled', miner: m, minerPaid: '1' });
+  const bad = (m, h, error = 'direct-session killed after 35 min without a result') => ({ at: at(h), agent: 'scout', event: 'failed', miner: m, error });
+  const j = [ok(A, 30), ok(A, 20), ok(A, 5, 'scout'), ok(B, 10), bad(B, 9), ok(B, 2), bad(C, 1), ok(D, 60), bad(D, 3, 'chain fees are 120 times normal'),
+    { at: at(4), agent: 'scribe', event: 'settled', miner: C, minerPaid: null }];
+  assert.deepEqual(provenMiners(j, now), [A, B]);
+  assert.deepEqual(provenMiners([...j, bad(A, 1), bad(A, 1), bad(A, 1), bad(A, 1)], now), [B]);
+  const list = { data: [
+    { miner: A, endpoint: 'https://edge-07.f.tensormesh.app', model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: 0.42 },
+    { miner: B, endpoint: 'https://edge-16.f.tensormesh.app', model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: 0.4 },
+    { miner: C, endpoint: 'https://edge-24.f.tensormesh.app', model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: 0.38 }] };
+  assert.deepEqual(provenCandidates(list, 1774n, [A, B]).map((c) => c.miner), [A, B]);
+  assert.deepEqual(provenCandidates(list, 1774n, [A, B], new Set([A])).map((c) => c.miner), [B], 'avoided edges drop out');
+  assert.deepEqual(provenCandidates({ data: [{ ...list.data[0], ready: false }] }, 1774n, [A]), [], 'not ready, not chosen');
+  assert.deepEqual(provenCandidates(list, 400n, [A, B]).map((c) => c.miner), [B], 'floor above the escrow');
 });

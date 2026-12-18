@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -237,7 +237,19 @@ try {
       } catch (err) { why.push(`tensormesh miner list: ${err.message}`); }
       return null;
     };
-    const pick = (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback());
+    // Edges with a settle record for us first (spend-lib provenMiners), as force opens at their
+    // listed floor; the picker's load choice kept naming edges that never settled for us.
+    const proven = provenMiners(j, Date.now());
+    const askProven = async () => {
+      if (!proven.length) return null;
+      try {
+        const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, escrow, proven, avoid);
+        if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
+        why.push(`proven miners (${proven.length}): none ready within escrow or all avoided`);
+      } catch (err) { why.push(`proven miners: ${err.message}`); }
+      return null;
+    };
+    const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const part = sessionEscrow(escrow, pick.minMilli ?? 0n, SPEND_POLICY, plan.openMilli);
