@@ -302,6 +302,18 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
 export const reviewedPolicy = (policy = SPEND_POLICY) => ({ ...policy, maxFailsPerDay: Infinity, maxRefundedFailsPerDay: Infinity });
 
 /**
+ * The gate while the agent's grant is overdue (grantOverdue: no paid settle since the grant for
+ * urgentAfterMs). Unspent, the grant costs the whole next refill (2 x escrow settled, up to the
+ * 100 FLOP rolling cap) and the daily counts only clear 24 h after the failures. 2026-12-18:
+ * Scribe's 52 FLOP grant (04:49 UTC) sat 7 h on "4 failed sessions in 24 h"; all four channels
+ * were miners doing no work (lockedComputeConsumed 0, three closed by themselves), the --reviewed
+ * retry then failed on an RPC timeout, and the counts would have cleared only at 21:35 UTC with
+ * one more failure stopping it past its 04:49 UTC claim. Each count doubles; the pause after a
+ * failure stays, and failed miners stay on the avoid list, so retries go elsewhere.
+ */
+export const overdueGatePolicy = (policy = SPEND_POLICY) => ({ ...policy, maxFailsPerDay: policy.maxFailsPerDay * 2, maxRefundedFailsPerDay: policy.maxRefundedFailsPerDay * 2 });
+
+/**
  * Which call refunds one of our channels, if any, at block head? ch: computeChannel.channels JSON.
  * PendingAck (a force open the miner never acknowledged): expireForceOpen after ackDeadline.
  * Open: timeout after openedAt + sla.maxDuration. Anything else (closed, settled): nothing.

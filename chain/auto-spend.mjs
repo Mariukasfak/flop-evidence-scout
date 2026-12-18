@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -145,10 +145,11 @@ try {
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
     const j = journal();
     const closedIds = new Set(Object.entries(refundState()).filter(([, s]) => ['closed', 'refunded'].includes(s?.status)).map(([id]) => id.toLowerCase()));
-    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : SPEND_POLICY, free[a], closedIds);
-    if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}`); continue; }
-    // An overdue grant (spend-lib grantOverdue) accepts raised fees: unspent, it costs the next grant.
+    // An overdue grant (spend-lib grantOverdue) accepts raised fees and twice the failures
+    // (overdueGatePolicy): unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);
+    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : (due.overdue ? overdueGatePolicy() : SPEND_POLICY), free[a], closedIds);
+    if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}${due.overdue ? ' (grant overdue)' : ''}`); continue; }
     const enter = due.overdue ? (due.late ? SPEND_POLICY.lateEnterMultiplier : SPEND_POLICY.urgentEnterMultiplier) : SPEND_POLICY.enterMultiplier;
     if (due.overdue) console.log(`${a}: ${due.why}; entering at ${enter}x or lower`);
     let mult = now.mult;

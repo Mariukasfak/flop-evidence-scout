@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -460,6 +460,27 @@ test('spendGate: a failure whose channel was refunded later no longer keeps the 
   assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
   assert.equal(spendGate(four, 'scribe', now, reviewedPolicy()).ok, true);
   assert.equal(spendGate([...four, ...ack(10)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
+});
+
+test('spendGate: an overdue grant doubles both daily failure counts, the pause stays (2026-12-18)', () => {
+  // Scribe 2026-12-18: grant 04:49 UTC unspent, four fee-only failures since its last settle
+  // (miners did no work), then one costly (open outcome unknown, escrow locked).
+  const now = Date.parse('2026-12-18T12:20:00Z');
+  const at = (min) => new Date(now - min * 60_000).toISOString();
+  const E = '600000000000000000';
+  const ack = (min) => [{ at: at(min + 20), agent: 'scribe', event: 'start', maxFlop: E, freeBefore: '39456745470796236267' }, { at: at(min), agent: 'scribe', event: 'failed', maxFlop: E, channelId: `0x${min}`, error: 'miner acknowledgement timed out', freeAfter: '39052003413994846525' }];
+  const four = [...ack(970), ...ack(885), ...ack(800), ...ack(715)];
+  const costly = [{ at: at(17), agent: 'scribe', event: 'start', maxFlop: '1860000000000000000', freeBefore: '90300654269437152116' }, { at: at(15), agent: 'scribe', event: 'failed', maxFlop: '1860000000000000000', channelId: '0x4faa', error: 'open submission outcome unknown (channel 0x4faa)', freeAfter: '87594813407723844650' }];
+  const p = overdueGatePolicy();
+  // The four ack failures closed by themselves (ForceOpenExpired): fee only, escrow home.
+  const closed = new Set(['0x970', '0x885', '0x800', '0x715']);
+  assert.deepEqual([p.maxFailsPerDay, p.maxRefundedFailsPerDay, p.failPauseMs], [SPEND_POLICY.maxFailsPerDay * 2, SPEND_POLICY.maxRefundedFailsPerDay * 2, SPEND_POLICY.failPauseMs]);
+  assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
+  assert.equal(spendGate(four, 'scribe', now, p, null, closed).ok, true);
+  assert.match(spendGate([...four, ...costly], 'scribe', now, p, null, closed).why, /pausing/, 'the pause after a failure stays');
+  assert.equal(spendGate([...four, ...costly], 'scribe', now + 46 * 60_000, p, null, closed).ok, true);
+  const eight = [...four, ...ack(600), ...ack(500), ...ack(400), ...ack(300)];
+  assert.match(spendGate(eight, 'scribe', now, p, null, new Set([...closed, '0x600', '0x500', '0x400', '0x300'])).why, /8 failed sessions/, 'still a limit');
 });
 
 test('spendGate: failures whose escrow is back in the free balance do not stop the agent for a person (2026-12-14)', () => {
