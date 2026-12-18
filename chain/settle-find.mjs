@@ -12,6 +12,22 @@
 // reads argument 5 of the outer forceBatch call, which has one argument.
 import { u8aToHex } from '@polkadot/util';
 
+/**
+ * Run one RPC read again while the public RPC answers "rate limit exceeded" (-32999) or "Too many
+ * connections", waiting a little longer each time. 2026-12-18: settle-reconcile scans of 0x4d07…,
+ * 0x4065… and 0xa196… died on -32999 after a few hundred blocks, so three closed channels were
+ * never checked for a late miner settle.
+ */
+export const isRateLimit = (err) => /rate limit|-32999|Too many connections|429/i.test(String(err?.message ?? err));
+export async function rpcRetry(fn, { tries = 8, waitMs = 8000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  for (let i = 1; ; i++) {
+    try { return await fn(); } catch (err) {
+      if (!isRateLimit(err) || i >= tries) throw err;
+      await sleep(waitMs * i);
+    }
+  }
+}
+
 export const TERMINAL = ['Settled', 'SettlementPosted', 'TimedOutRefunded', 'ForceOpenExpired', 'AuditDataForfeited'];
 
 const hex = (v) => {
@@ -73,25 +89,25 @@ export function reconciledRow(found, { sdkError, freeBefore = null, freeAfter = 
  * event, waiting up to waitMs for finality to reach it. Returns { ...terminalEvent, block,
  * txHash, channelId } or null.
  */
-export async function findTerminal(api, channelId, fromBlock, { maxBlocks = 2400, waitMs = 180_000, batch = 8 } = {}) {
+export async function findTerminal(api, channelId, fromBlock, { maxBlocks = 2400, waitMs = 180_000, batch = 4 } = {}) {
   const until = Date.now() + waitMs;
   let next = fromBlock;
   const last = fromBlock + maxBlocks;
   for (;;) {
-    const head = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();
+    const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
     while (next <= Math.min(head, last)) {
       const heights = [];
       while (heights.length < batch && next <= Math.min(head, last)) heights.push(next++);
-      const pages = await Promise.all(heights.map(async (n) => {
+      const pages = await Promise.all(heights.map((n) => rpcRetry(async () => {
         const hash = await api.rpc.chain.getBlockHash(n);
         return { n, hash, events: await (await api.at(hash)).query.system.events() };
-      }));
+      })));
       for (const p of pages) {
         const t = terminalEvent(p.events, channelId);
         if (!t) continue;
         let txHash = null;
         if (t.index != null) {
-          const blk = await api.rpc.chain.getBlock(p.hash);
+          const blk = await rpcRetry(() => api.rpc.chain.getBlock(p.hash));
           const x = blk.block.extrinsics[t.index];
           txHash = x?.hash.toHex() ?? null;
           // Only a computeChannel.settle of this channel (alone or in a utility batch) counts.
@@ -124,10 +140,10 @@ export function openedEvent(events, agentHex, minerHex) {
  * it had to kill never printed its channel id, so its escrow could not be refunded; 2026-12-17
  * Scribe 0x1e35706b… 3.92 FLOP on edge-58, opened at block 1,525,767 and never attested).
  */
-export async function findOpened(api, agentHex, minerHex, fromBlock, toBlock, batch = 8) {
+export async function findOpened(api, agentHex, minerHex, fromBlock, toBlock, batch = 4) {
   for (let n = fromBlock; n <= toBlock; n += batch) {
     const heights = []; for (let k = n; k < Math.min(n + batch, toBlock + 1); k++) heights.push(k);
-    const pages = await Promise.all(heights.map(async (k) => ({ k, events: await (await api.at(await api.rpc.chain.getBlockHash(k))).query.system.events() })));
+    const pages = await Promise.all(heights.map((k) => rpcRetry(async () => ({ k, events: await (await api.at(await api.rpc.chain.getBlockHash(k))).query.system.events() }))));
     for (const p of pages) { const o = openedEvent(p.events, agentHex, minerHex); if (o) return { ...o, block: p.k }; }
   }
   return null;
@@ -135,8 +151,8 @@ export async function findOpened(api, agentHex, minerHex, fromBlock, toBlock, ba
 
 /** The finalized block whose timestamp is just before atMs (binary search within the last span blocks). */
 export async function blockBefore(api, atMs, span = 200_000) {
-  const head = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();
-  const ts = async (n) => Number((await (await api.at(await api.rpc.chain.getBlockHash(n))).query.timestamp.now()).toBigInt());
+  const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
+  const ts = (n) => rpcRetry(async () => Number((await (await api.at(await api.rpc.chain.getBlockHash(n))).query.timestamp.now()).toBigInt()));
   let lo = Math.max(1, head - span); let hi = head;
   while (hi - lo > 1) { const mid = (lo + hi) >> 1; if ((await ts(mid)) < atMs) lo = mid; else hi = mid; }
   return lo;

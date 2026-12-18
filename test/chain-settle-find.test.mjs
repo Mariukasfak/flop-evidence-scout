@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { terminalEvent, reconciledRow, settleCallFor, openedEvent } from '../chain/settle-find.mjs';
+import { terminalEvent, reconciledRow, settleCallFor, openedEvent, rpcRetry, isRateLimit } from '../chain/settle-find.mjs';
 import { isPaidSettle } from '../chain/spend-lib.mjs';
 
 const CH = '0xbf27ffe79e34f3e3dc4f8479e4fdae4738b754e2315bdd4f75a2b2b9b30c7656';
@@ -64,4 +64,18 @@ test('openedEvent finds the ChannelOpened of our agent with that miner only (202
   assert.deepEqual(openedEvent(events, AG, MI), { channelId: ID, escrow: '3920000000000000000' });
   assert.equal(openedEvent(events.slice(0, 3), AG, MI), null);
   assert.deepEqual(openedEvent([ev('computeChannel', 'ChannelOpened', [h(ID), h(AG), h(MI), 5n])], AG, MI), { channelId: ID, escrow: '5' }, 'positional data');
+});
+
+test('rpcRetry: waits out the public RPC rate limit, other errors and the last try throw (2026-12-18)', async () => {
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); };
+  let n = 0;
+  const flaky = async () => { n++; if (n < 3) throw new Error('-32999: RPC rate limit exceeded'); return 'block'; };
+  assert.equal(await rpcRetry(flaky, { sleep, waitMs: 10 }), 'block');
+  assert.deepEqual(waits, [10, 20]);
+  await assert.rejects(rpcRetry(async () => { throw new Error('genesis mismatch'); }, { sleep }), /genesis mismatch/);
+  let m = 0;
+  await assert.rejects(rpcRetry(async () => { m++; throw new Error('429 Too many connections'); }, { sleep, tries: 3 }), /Too many/);
+  assert.equal(m, 3);
+  assert.equal(isRateLimit(new Error('disconnected: 1006')), false);
 });
