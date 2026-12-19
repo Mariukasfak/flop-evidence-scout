@@ -103,7 +103,7 @@ try {
   };
   // Refunds first (spend-lib REFUND_POLICY): a stuck channel of ours is refunded when its fee is
   // cheap against the escrow and the free balance can pay it; what comes back is spent below.
-  // channel-timeout --auto decides on chain and says REFUND_STATUS; closed and failed are remembered.
+  // channel-timeout --auto decides on chain and says REFUND_STATUS; closed, failed and settling are remembered.
   for (const a of agents) {
     // An overdue grant blocks the next claim until a paid settle: its refund may cost more.
     const blocked = grantOverdue(claimState(), journal(), a).overdue ? ['--blocked'] : [];
@@ -114,7 +114,7 @@ try {
       const st = out.match(/REFUND_STATUS (\w+)/)?.[1] ?? null;
       const why = (out.match(/refund (?:plan|fee check): [^\r\n]*|channel-timeout: [^\r\n]*|refunded, [^\r\n]*/g) ?? []).join('; ');
       console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
-      if (!check && ['closed', 'failed', 'refunded'].includes(st)) {
+      if (!check && ['closed', 'failed', 'refunded', 'settling'].includes(st)) {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }

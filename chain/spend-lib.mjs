@@ -93,6 +93,10 @@ export const SPEND_POLICY = Object.freeze({
   enterMultiplier: 110,
   calmWaitMs: 8 * 60_000,
   calmPollMs: 3_000,
+  // Since runtime 1014057 the chain's multiplier stops at 100x (2026-12-19: 72 looks over 2.5 days,
+  // none above 100). Planning a climb to 130x kept 0.75 FLOP idle: Scout's 4.34 FLOP gave a
+  // 1.03 escrow instead of 1.75. A reading above this means the cap moved: the old rule applies.
+  chainMultCap: 101,
   multiplierSlack: 1.3,
   multiplierRoom: 10,
   // Overdue grant (2026-12-06): from 12-05 16:20 UTC the multiplier never came near 40x again
@@ -178,7 +182,8 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
   if (m > ceiling) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${ceiling}x ceiling (our open alone would burn about ${open} milli)` };
   // Room for the climb between this look and the signature a few blocks later (+3% a block):
   // a third, and never less than 10x, so a look at the bottom of a dip is not refused seconds later.
-  const planMult = Math.min(ceiling, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
+  const top = m <= policy.chainMultCap ? Math.min(ceiling, policy.chainMultCap) : ceiling;
+  const planMult = Math.min(top, Math.max(m * policy.multiplierSlack, m + policy.multiplierRoom));
   // Overdue: only the open at the planned multiplier. 2026-12-15: Scout (1.718 free, grant from
   // 12-14 17:23 UTC in forced settlements) missed a 67.4x dip by 2 milli because of the extra
   // 0.3 base reserve, although a cooperative session costs the buyer the open fee and nothing
@@ -324,7 +329,10 @@ export const overdueGatePolicy = (policy = SPEND_POLICY) => ({ ...policy, maxFai
 /**
  * Which call refunds one of our channels, if any, at block head? ch: computeChannel.channels JSON.
  * PendingAck (a force open the miner never acknowledged): expireForceOpen after ackDeadline.
- * Open: timeout after openedAt + sla.maxDuration. Anything else (closed, settled): nothing.
+ * Open: timeout after openedAt + sla.maxDuration. Settling (a forced settlement): finalize after
+ * challengeEnd, which pays the verified work and returns the rest; anyone may call it and nobody
+ * has to (2026-12-19: Scout's 28.4 FLOP from 12-14 and 1.86 from 12-19). Closed: nothing.
+ * pending: not due yet, look again later.
  */
 export function refundPlan(ch, head) {
   if (!ch) return { ok: false, why: 'channel not found (already closed?)' };
@@ -332,13 +340,18 @@ export function refundPlan(ch, head) {
   if (/^pendingack$/i.test(key)) {
     const dl = Number(ch.state[key]?.ackDeadline);
     if (!Number.isFinite(dl)) return { ok: false, why: 'pendingAck without ackDeadline' };
-    if (head <= dl) return { ok: false, why: `ack deadline at block ${dl}, now ${head}; nothing signed` };
+    if (head <= dl) return { ok: false, why: `ack deadline at block ${dl}, now ${head}; nothing signed`, pending: true };
     return { ok: true, call: 'expireForceOpen', why: `force open never acknowledged (deadline ${dl})` };
   }
   if (/^open$/i.test(key)) {
     const ends = Number(ch.openedAt) + Number(ch.sla?.maxDuration ?? 0);
-    if (!Number.isFinite(ends) || head <= ends) return { ok: false, why: `window ends at block ${ends}, now ${head}; nothing signed` };
+    if (!Number.isFinite(ends) || head <= ends) return { ok: false, why: `window ends at block ${ends}, now ${head}; nothing signed`, pending: true };
     return { ok: true, call: 'timeout', why: `open past its window (ended ${ends})` };
+  }
+  if (/^settling$/i.test(key)) {
+    const ends = Number(ch.state[key]?.challengeEnd ?? NaN);
+    if (!Number.isFinite(ends) || head <= ends) return { ok: false, why: `challenge window ends at block ${ends}, now ${head}; nothing signed`, pending: true, settling: true };
+    return { ok: true, call: 'finalize', why: `forced settlement past its challenge window (ended ${ends})` };
   }
   return { ok: false, why: `channel is ${key || 'in an unknown state'}; nothing signed` };
 }
@@ -349,21 +362,33 @@ export function refundPlan(ch, head) {
  * watches: Scout's 0.816 FLOP 0x4a58…1d87 (Open, acked, the SDK lost the open's outcome on an
  * RPC drop) needs ~1.1 FLOP of timeout fee at 75x with 0.27 free, Scribe's 2 FLOP 0xa1d3…23f3
  * (PendingAck) and 1 FLOP 0xbd4e…9e28 (Open) wait the same way. A refund is signed only when its
- * fee at a third above the multiplier just read fits the free balance and is at most
- * refundMaxShare of the escrow it brings back.
- * Fees, milli-FLOP per 1x: expireForceOpen 0.143 at 20.3x (7), timeout 1.470 at 100.7x (14.6).
+ * fee fits the free balance and is at most maxShare of the escrow it brings back.
+ * 2026-12-19: the fee is the chain's own answer (paymentInfo, channel-timeout --auto) with
+ * quoteSlack for the few blocks to inclusion; the model below (2.11 at 100x, the chain asked 1.354)
+ * is only the fallback. It kept Scribe's 1.152 FLOP 0xac44 locked through the 16x dip of 12-18.
+ * Fees, milli-FLOP per 1x: expireForceOpen 0.143 at 20.3x (7), timeout 1.470 at 100.7x (14.6),
+ * finalize 7.343 at 99.7x (73.6).
  */
 export const REFUND_POLICY = Object.freeze({
   feeBaseMilli: 30n,
-  feePerMult: { expireForceOpen: 8, timeout: 16 },
+  feePerMult: { expireForceOpen: 8, timeout: 16, finalize: 80 },
+  quoteSlack: 1.1,
   maxShare: 0.25,
+  // Small escrows: a quarter of 0.6 FLOP needs fees under 11x, which days go without. A fee up to
+  // smallFeeMilli (timeout at about 16x, the floor of an ordinary dip) goes at up to smallMaxShare.
+  smallFeeMilli: 240n,
+  smallMaxShare: 0.5,
+  // finalize pays the miner's verified work first, so what comes back is not known beforehand.
+  finalizeMaxShare: 0.1,
   // An agent whose grant is overdue (no paid settle since it) has its next claim refused until
   // it settles, so the refund that frees FLOP for that settle may cost up to this share
   // (2026-12-15: Scout's 0.816 FLOP in 0x4a58 was its only way back; 25% allowed it under ~8x).
   blockedMaxShare: 0.75,
   slack: 1.3,
   retryAfterFailMs: 6 * 3600_000,
-  lookbackMs: 14 * 24 * 3600_000
+  lookbackMs: 14 * 24 * 3600_000,
+  settlingRestMs: 3600_000,             // inside its challenge window: one look an hour
+  postedLookbackMs: 45 * 24 * 3600_000   // forced settlements: the challenge window alone is 604,800 blocks
 });
 
 /** Our fee for a refund call at this multiplier (milli), or null for an unknown call. */
@@ -374,35 +399,40 @@ export function refundFeeMilli(call, mult, policy = REFUND_POLICY) {
   return policy.feeBaseMilli + BigInt(Math.ceil(m * policy.slack * per));
 }
 
-/** May we sign this refund now? escrow and free in base units. */
-export function refundDecision({ call, mult, escrow, free, blocked = false }, policy = REFUND_POLICY) {
-  const fee = refundFeeMilli(call, mult, policy);
+/** May we sign this refund now? escrow, free and quote (the chain's fee for the call, if known) in base units. */
+export function refundDecision({ call, mult, escrow, free, blocked = false, quote = null }, policy = REFUND_POLICY) {
+  const fee = quote === null ? refundFeeMilli(call, mult, policy) : BigInt(Math.ceil(Number(BigInt(quote) / 10n ** 12n) * policy.quoteSlack / 1000));
   if (fee === null) return { ok: false, status: 'dear', why: `fee unknown (${call} at ${mult}x)` };
   const esc = BigInt(escrow ?? 0) / MILLI;
   const fr = BigInt(free ?? 0) / MILLI;
   const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${Number(esc) / 1000} FLOP back`;
   if (fee > fr) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: free ${Number(fr) / 1000} cannot pay it` };
-  const share = blocked ? policy.blockedMaxShare : policy.maxShare;
+  const share = call === 'finalize' ? policy.finalizeMaxShare
+    : blocked ? policy.blockedMaxShare
+      : fee <= policy.smallFeeMilli ? policy.smallMaxShare : policy.maxShare;
   if (Number(fee) > Number(esc) * share) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: over ${share * 100}% of the escrow${blocked ? ' (grant overdue)' : ''}` };
   return { ok: true, status: 'go', feeMilli: fee, why: tag };
 }
 
 /**
  * Channels of this agent worth a refund look: failed sessions with a channel id in the last
- * lookbackMs, not refunded later, not seen closed, and not failed a refund in the last retryAfterFailMs.
- * state: flop-refund-state.json, { [channelId]: { status, at } }.
+ * lookbackMs, and forced settlements (isPostedSettle) in the last postedLookbackMs, not refunded or
+ * finalized later, not seen closed, and not failed a refund in the last retryAfterFailMs.
+ * state: flop-refund-state.json, { [channelId]: { status, at } }; 'settling' is kept past lookbackMs.
  */
 export function refundCandidates(journal, agent, state = {}, now = Date.now(), policy = REFUND_POLICY) {
   const out = [];
   for (const e of journal) {
-    if (e.agent !== agent || e.event !== 'failed' || !/^0x[0-9a-f]{64}$/i.test(String(e.channelId ?? ''))) continue;
-    if (now - Date.parse(e.at) > policy.lookbackMs) continue;
+    const posted = isPostedSettle(e);
+    if (e.agent !== agent || !(e.event === 'failed' || posted) || !/^0x[0-9a-f]{64}$/i.test(String(e.channelId ?? ''))) continue;
+    if (now - Date.parse(e.at) > (posted || state[e.channelId.toLowerCase()]?.status === 'settling' ? policy.postedLookbackMs : policy.lookbackMs)) continue;
     const id = e.channelId.toLowerCase();
     if (out.includes(id)) continue;
-    if (journal.some((r) => r.event === 'refunded' && String(r.channelId ?? '').toLowerCase() === id)) continue;
+    if (journal.some((r) => ['refunded', 'finalized'].includes(r.event) && String(r.channelId ?? '').toLowerCase() === id)) continue;
     const s = state[id];
     if (s?.status === 'closed' || s?.status === 'refunded') continue;
     if (s?.status === 'failed' && now - Date.parse(s.at) < policy.retryAfterFailMs) continue;
+    if (s?.status === 'settling' && now - Date.parse(s.at) < policy.settlingRestMs) continue;
     out.push(id);
   }
   return out;

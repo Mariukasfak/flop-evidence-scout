@@ -6,7 +6,7 @@
  *   node channel-timeout.mjs --agent scout --channel 0x...            (prints the channel, signs nothing)
  *   node channel-timeout.mjs --agent scout --channel 0x... --send     (submits timeout, journals it)
  *   ... --auto [--send]   (auto-spend: also refuses when the fee is dear, spend-lib refundDecision,
- *                          and ends with a line REFUND_STATUS <closed|notdue|dear|refunded|failed>)
+ *                          and ends with a line REFUND_STATUS <closed|notdue|settling|dear|refunded|failed>)
  *
  * Use it only for a channel the miner itself says it cannot settle and only with the user's
  * decision: 2026-12-09 uncleflop (flop-labs/network#3197) asked us to refund channel
@@ -53,12 +53,14 @@ try {
   // channels after an RPC WebSocket drop); timeout refuses that state. spend-lib refundPlan decides.
   const plan = refundPlan(ch, head);
   console.log(`refund plan: ${plan.ok ? plan.call : 'none'} (${plan.why})`);
-  if (!plan.ok) status = /window ends|ack deadline/.test(plan.why) ? 'notdue' : (/pendingAck without/.test(plan.why) ? 'failed' : 'closed');
+  if (!plan.ok) status = plan.settling ? 'settling' : plan.pending ? 'notdue' : (/pendingAck without/.test(plan.why) ? 'failed' : 'closed');
   let go = plan.ok;
   if (plan.ok && auto) {
     const mult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6;
     const free = (await api.query.system.account(signer.address)).data.free.toBigInt();
-    const d = refundDecision({ call: plan.call, mult, escrow: BigInt(ch.escrow), free, blocked });
+    let quote = null;
+    try { quote = (await api.tx.computeChannel[plan.call](channelId).paymentInfo(signer.address)).partialFee.toBigInt(); } catch { /* the model decides */ }
+    const d = refundDecision({ call: plan.call, mult, escrow: BigInt(ch.escrow), free, blocked, quote });
     console.log(`refund fee check: ${d.ok ? 'ok' : 'refused'} (${d.why})`);
     if (!d.ok) { status = 'dear'; go = false; }
   }
@@ -72,7 +74,7 @@ try {
         if (r.dispatchError) {
           let why = r.dispatchError.toString();
           if (r.dispatchError.isModule) { const d = api.registry.findMetaError(r.dispatchError.asModule); why = `${d.section}.${d.name}`; }
-          unsub?.(); reject(new Error(`timeout failed: ${why}`)); return;
+          unsub?.(); reject(new Error(`${plan.call} failed: ${why}`)); return;
         }
         if (r.status.isFinalized) {
           const events = r.events.map(({ event }) => `${event.section}.${event.method} ${JSON.stringify(event.data.toJSON())}`);
@@ -82,7 +84,7 @@ try {
     });
     console.log(JSON.stringify(res, null, 1));
     const free = (await api.query.system.account(signer.address)).data.free.toString();
-    const line = { at: new Date().toISOString(), agent, event: 'refunded', call: plan.call, channelId, txHash: res.txHash, freeAfter: free, events: res.events };
+    const line = { at: new Date().toISOString(), agent, event: plan.call === 'finalize' ? 'finalized' : 'refunded', call: plan.call, channelId, txHash: res.txHash, freeAfter: free, events: res.events };
     fs.appendFileSync(path.join(DATA, 'data/local/flop-direct-sessions.jsonl'), `${JSON.stringify(line)}\n`);
     console.log(`refunded, ${agent} free now ${free}`);
     status = 'refunded';

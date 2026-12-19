@@ -177,7 +177,7 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.ok(feePlan(1, SPEND_POLICY, { overdue: true }).reserveMilli >= SPEND_POLICY.reserveMilli);
 });
 
-test('feePlan overdue: Scout 2026-12-15, 1.718 free, opens the 0.6 minimum under about 93x', () => {
+test('feePlan overdue: Scout 2026-12-15, 1.718 free, opens the 0.6 minimum up to the 100x cap', () => {
   const free = 1_717_940_688_681_892_813n;
   // 03:00 UTC dip to 67.4x: the old open + 0.3 base reserve left 598 milli, 2 under the minimum
   const dip = feePlan(67.4, SPEND_POLICY, { overdue: true });
@@ -185,13 +185,13 @@ test('feePlan overdue: Scout 2026-12-15, 1.718 free, opens the 0.6 minimum under
   assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli + 300n), null, 'old reserve: nothing to spend');
   assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli), 898n);
   // the escrow plus the open at the planned multiplier never exceeds the free balance
-  for (const m of [60, 77.7, 84, 92]) {
+  for (const m of [60, 77.7, 84, 92, 99.9]) {
     const p = feePlan(m, SPEND_POLICY, { overdue: true });
     const e = escrowMilli(free, SPEND_POLICY, p.reserveMilli);
     assert.ok(e !== null && e >= SPEND_POLICY.minEscrowMilli, `${m}x opens`);
     assert.ok(e + 30n + BigInt(Math.ceil(p.planMult * SPEND_POLICY.buyerOpenFeePerMult)) <= free / MILLI, `${m}x: escrow + open fit`);
   }
-  assert.equal(escrowMilli(free, SPEND_POLICY, feePlan(95, SPEND_POLICY, { overdue: true }).reserveMilli), null, 'above ~93x it waits');
+  assert.equal(escrowMilli(free, SPEND_POLICY, feePlan(110, SPEND_POLICY, { overdue: true }).reserveMilli), null, 'above the cap the climb is reserved');
   // the open model stays above what the buyer paid per cooperative session (journal 12-14 Scribe)
   assert.ok(feePlan(88.7).openMilli >= 752n);
   assert.ok(feePlan(92.8).openMilli >= 788n);
@@ -537,14 +537,16 @@ test('refundDecision: a refund is signed only when its fee fits the balance and 
   // measured fees stay under the model at the multiplier read (slack covers the climb)
   assert.ok(refundFeeMilli('timeout', 100.7) >= 1470n);
   assert.ok(refundFeeMilli('expireForceOpen', 20.3) >= 143n);
-  assert.equal(refundFeeMilli('finalize', 50), null);
+  assert.ok(refundFeeMilli('finalize', 99.7) >= 7343n);
+  assert.equal(refundFeeMilli('settle', 50), null);
   // Scout 2026-12-15: 0.816 FLOP Open, 0.270 free, 75x: cannot pay
   const now = refundDecision({ call: 'timeout', mult: 75, escrow: '0x00000000000000000b5303ad38b80000', free: 270413036090620069n });
   assert.equal(now.ok, false);
   assert.equal(now.status, 'dear');
   assert.match(now.why, /cannot pay/);
-  // the same channel in a night dip at 9x: fee about 0.217, a quarter of 0.816 is 0.204 -> still dear; at 8x it goes
-  assert.equal(refundDecision({ call: 'timeout', mult: 9, escrow: F(0.816), free: F(0.27) }).ok, false);
+  // the same channel in a night dip: up to 0.24 FLOP of fee a small escrow goes (under half of it)
+  assert.equal(refundDecision({ call: 'timeout', mult: 9, escrow: F(0.816), free: F(0.27) }).ok, true);
+  assert.equal(refundDecision({ call: 'timeout', mult: 9, escrow: F(0.4), free: F(0.27) }).ok, false, 'over half of the escrow');
   const dip = refundDecision({ call: 'timeout', mult: 8, escrow: F(0.816), free: F(0.27) });
   assert.equal(dip.ok, true, dip.why);
   // Scribe's 2 FLOP PendingAck: expireForceOpen goes up to about 44x, not at 75x
@@ -560,6 +562,49 @@ test('refundDecision: a refund is signed only when its fee fits the balance and 
   assert.match(refundDecision({ call: 'timeout', mult: 12, escrow: F(0.816), free: F(0.27), blocked: true }).why, /cannot pay/);
   assert.match(refundDecision({ call: 'timeout', mult: 40, escrow: F(1), free: F(5), blocked: true }).why, /75% of the escrow \(grant overdue\)/);
   assert.equal(REFUND_POLICY.blockedMaxShare, 0.75);
+  // 2026-12-19: the chain's own quote replaces the model (1.354 FLOP at 99.7x, the model says 2.11)
+  const q = (x) => F(x);
+  assert.equal(refundDecision({ call: 'timeout', mult: 99.7, escrow: F(1.86), free: F(60), quote: q(1.354) }).feeMilli, 1490n);
+  assert.equal(refundDecision({ call: 'timeout', mult: 99.7, escrow: F(1.86), free: F(60), quote: q(1.354) }).ok, false, 'a dip saves more than a FLOP');
+  // Scribe 0xac44 (1.152 FLOP) in the 16x dip of 12-18, and the 0.6 FLOP channels
+  assert.equal(refundDecision({ call: 'timeout', mult: 16, escrow: F(1.152), free: F(60), quote: q(0.217) }).ok, true);
+  assert.equal(refundDecision({ call: 'timeout', mult: 16, escrow: F(0.6), free: F(60), quote: q(0.217) }).ok, true);
+  assert.equal(refundDecision({ call: 'timeout', mult: 30, escrow: F(0.6), free: F(60), quote: q(0.407) }).ok, false);
+  // finalize: at most a tenth of the escrow, also for a blocked agent
+  assert.equal(refundDecision({ call: 'finalize', mult: 99.7, escrow: F(12), free: F(60), quote: q(7.343), blocked: true }).ok, false);
+  assert.equal(refundDecision({ call: 'finalize', mult: 14, escrow: F(12), free: F(60), quote: q(1.031) }).ok, true);
+});
+
+test('refundPlan and refundCandidates: a forced settlement is finalized after its challenge window', async () => {
+  const { refundPlan, refundCandidates } = await import('../chain/spend-lib.mjs');
+  const ch = { openedAt: 1413320, sla: { maxDuration: 1200 }, state: { settling: { claimedGn: 230955, challengeEnd: 2018280 } } };
+  const early = refundPlan(ch, 1628283);
+  assert.equal(early.ok, false);
+  assert.equal(early.pending, true, 'not closed: looked at again');
+  assert.match(early.why, /challenge window ends at block 2018280/);
+  assert.equal(refundPlan(ch, 2018281).call, 'finalize');
+  assert.equal(refundPlan({ ...ch, state: { closed: null } }, 2018281).pending, undefined);
+  const now = Date.parse('2026-12-30T07:00:00Z');
+  const id = (b) => '0x' + b.repeat(32);
+  const j = [
+    { at: '2026-12-14T18:14:16Z', agent: 'scout', event: 'settled', minerPaid: null, channelId: id('c6') },
+    { at: '2026-12-19T05:48:42Z', agent: 'scout', event: 'posted', channelId: id('30') },
+    { at: '2026-12-19T05:49:00Z', agent: 'scout', event: 'settled', minerPaid: '1581000000000000000', channelId: id('a7') }
+  ];
+  assert.deepEqual(refundCandidates(j, 'scout', {}, now), [id('c6'), id('30')]);
+  const f = [{ at: '2026-12-10T00:00:00Z', agent: 'scout', event: 'failed', channelId: id('30') }];
+  assert.deepEqual(refundCandidates(f, 'scout', {}, now), []);
+  assert.deepEqual(refundCandidates(f, 'scout', { [id('30')]: { status: 'settling', at: '2026-12-30T05:00:00Z' } }, now), [id('30')], 'a failure seen settling outlives 14 days');
+  assert.deepEqual(refundCandidates(f, 'scout', { [id('30')]: { status: 'settling', at: '2026-12-30T06:30:00Z' } }, now), [], 'one look an hour');
+  assert.deepEqual(refundCandidates([...j, { at: '2026-12-29T00:00:00Z', agent: 'scout', event: 'finalized', channelId: id('c6') }], 'scout', {}, now), [id('30')]);
+});
+
+test('feePlan: no reserve for fees above the chain cap of 100x', () => {
+  const p = feePlan(99.9);
+  assert.equal(p.planMult, 101);
+  assert.equal(p.reserveMilli, 2585n);
+  assert.equal(escrowMilli(4_340_300_000_000_000_000n, SPEND_POLICY, p.reserveMilli), 1755n, 'Scout 2026-12-19');
+  assert.equal(feePlan(110).planMult, 143, 'a reading above the cap: the old rule');
 });
 
 test('refundCandidates: failed channels not refunded, not seen closed, failed refunds rest 6 h', async () => {
