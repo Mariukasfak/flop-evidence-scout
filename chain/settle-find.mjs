@@ -84,37 +84,82 @@ export function reconciledRow(found, { sdkError, freeBefore = null, freeAfter = 
   };
 }
 
+/** The state name of a channel record ('Open', 'PendingAck', 'Settling', 'Closed'…), or null. */
+export function channelState(record) {
+  const raw = record?.isSome ? record.unwrap() : (record?.isNone ? null : record);
+  const ch = raw?.toJSON?.() ?? raw;
+  if (!ch) return null;
+  const key = ch.state && typeof ch.state === 'object' ? Object.keys(ch.state)[0] : ch.state;
+  return key ? String(key).toLowerCase() : null;
+}
+
 /**
- * Scan finalized blocks fromBlock..(finalized head, at most maxBlocks) for channelId's terminal
- * event, waiting up to waitMs for finality to reach it. Returns { ...terminalEvent, block,
+ * The first block in (lo, hi] where the channel reached the state it has at hi, by binary search:
+ * a channel only moves forward (pendingAck, open, settling, closed), so about 12 reads replace a
+ * scan of 3000 blocks. 2026-12-18/19: the public RPC rate limit made those scans outlast
+ * auto-spend's 6 minutes ("reconcile … exit null"), so eight closed channels were never checked.
+ * stateAt(n) returns channelState at block n. null when the channel is not finished at hi, or
+ * already was at lo.
+ */
+export async function stateChangeBlock(stateAt, lo, hi) {
+  const end = await stateAt(hi);
+  if (!['closed', 'settling'].includes(end) || (await stateAt(lo)) === end) return null;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if ((await stateAt(mid)) === end) hi = mid; else lo = mid;
+  }
+  return hi;
+}
+
+/**
+ * Find channelId's terminal event after fromBlock: the block by stateChangeBlock, or else a scan
+ * of finalized blocks fromBlock..(finalized head, at most maxBlocks), waiting up to waitMs for finality to reach it. Returns { ...terminalEvent, block,
  * txHash, channelId } or null.
  */
 export async function findTerminal(api, channelId, fromBlock, { maxBlocks = 2400, waitMs = 180_000, batch = 4 } = {}) {
   const until = Date.now() + waitMs;
   let next = fromBlock;
   const last = fromBlock + maxBlocks;
+  const eventIn = async (n) => {
+    const { hash, events } = await rpcRetry(async () => {
+      const h = await api.rpc.chain.getBlockHash(n);
+      return { hash: h, events: await (await api.at(h)).query.system.events() };
+    });
+    const t = terminalEvent(events, channelId);
+    if (!t) return null;
+    let txHash = null;
+    if (t.index != null) {
+      const blk = await rpcRetry(() => api.rpc.chain.getBlock(hash));
+      const x = blk.block.extrinsics[t.index];
+      txHash = x?.hash.toHex() ?? null;
+      // Only a computeChannel.settle of this channel (alone or in a utility batch) counts.
+      if (t.method === 'Settled' && !settleCallFor(x?.method, channelId)) return { ...t, method: 'SettledByOther', block: n, txHash, channelId };
+    }
+    return { ...t, block: n, txHash, channelId };
+  };
+  let stateAt = api.query?.computeChannel?.channels
+    ? (n) => rpcRetry(async () => channelState(await (await api.at(await api.rpc.chain.getBlockHash(n))).query.computeChannel.channels(channelId)))
+    : null;
   for (;;) {
     const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
+    if (stateAt && head > next) {
+      // The channel record says which block closed it; only that block's events are read.
+      const n = await stateChangeBlock(stateAt, next, head);
+      if (n !== null) { const hit = await eventIn(n); if (hit) return hit; }
+      else if (['open', 'pendingack'].includes(await stateAt(head))) {
+        if (Date.now() > until) return null;
+        await new Promise((r) => setTimeout(r, 6000));
+        continue;
+      }
+      // No record, or an event elsewhere: scan the blocks one by one.
+      stateAt = null;
+    }
     while (next <= Math.min(head, last)) {
       const heights = [];
       while (heights.length < batch && next <= Math.min(head, last)) heights.push(next++);
-      const pages = await Promise.all(heights.map((n) => rpcRetry(async () => {
-        const hash = await api.rpc.chain.getBlockHash(n);
-        return { n, hash, events: await (await api.at(hash)).query.system.events() };
-      })));
-      for (const p of pages) {
-        const t = terminalEvent(p.events, channelId);
-        if (!t) continue;
-        let txHash = null;
-        if (t.index != null) {
-          const blk = await rpcRetry(() => api.rpc.chain.getBlock(p.hash));
-          const x = blk.block.extrinsics[t.index];
-          txHash = x?.hash.toHex() ?? null;
-          // Only a computeChannel.settle of this channel (alone or in a utility batch) counts.
-          if (t.method === 'Settled' && !settleCallFor(x?.method, channelId)) return { ...t, method: 'SettledByOther', block: p.n, txHash, channelId };
-        }
-        return { ...t, block: p.n, txHash, channelId };
-      }
+      const hits = await Promise.all(heights.map(eventIn));
+      const hit = hits.find(Boolean);
+      if (hit) return hit;
     }
     if (next > last || Date.now() > until) return null;
     await new Promise((r) => setTimeout(r, 6000));

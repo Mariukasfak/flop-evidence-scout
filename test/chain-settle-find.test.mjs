@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { terminalEvent, reconciledRow, settleCallFor, openedEvent, rpcRetry, isRateLimit } from '../chain/settle-find.mjs';
+import { terminalEvent, reconciledRow, settleCallFor, openedEvent, rpcRetry, isRateLimit, channelState, stateChangeBlock, findTerminal } from '../chain/settle-find.mjs';
 import { isPaidSettle } from '../chain/spend-lib.mjs';
 
 const CH = '0xbf27ffe79e34f3e3dc4f8479e4fdae4738b754e2315bdd4f75a2b2b9b30c7656';
@@ -78,4 +78,45 @@ test('rpcRetry: waits out the public RPC rate limit, other errors and the last t
   await assert.rejects(rpcRetry(async () => { m++; throw new Error('429 Too many connections'); }, { sleep, tries: 3 }), /Too many/);
   assert.equal(m, 3);
   assert.equal(isRateLimit(new Error('disconnected: 1006')), false);
+});
+
+test('channelState reads the state name of a record', () => {
+  assert.equal(channelState({ isSome: true, unwrap: () => ({ toJSON: () => ({ state: 'Closed' }) }) }), 'closed');
+  assert.equal(channelState({ toJSON: () => ({ state: { settling: { claimedGn: 1 } } }) }), 'settling');
+  assert.equal(channelState({ isNone: true, toJSON: () => null }), null);
+});
+
+test('stateChangeBlock: a binary search finds the closing block in few reads (2026-12-19)', async () => {
+  let reads = 0;
+  const at = (closed) => async (n) => { reads++; return n < 110 ? null : (n < closed ? 'open' : 'closed'); };
+  assert.equal(await stateChangeBlock(at(1777), 100, 3100), 1777);
+  assert.ok(reads <= 15, `${reads} reads`);
+  assert.equal(await stateChangeBlock(at(3100), 100, 3100), 3100, 'closed in the last block');
+  assert.equal(await stateChangeBlock(at(9999), 100, 3100), null, 'still open');
+  assert.equal(await stateChangeBlock(async () => 'closed', 100, 3100), null, 'closed before the window');
+  assert.equal(await stateChangeBlock(async (n) => (n < 500 ? 'open' : 'settling'), 100, 3100), 500, 'posted by the miner');
+});
+
+// A fake chain: the channel closes at block `closes` with a cooperative settle (extrinsic 0).
+const fakeApi = ({ closes, head, record = true }) => {
+  const seen = { events: 0 };
+  const settle = { hash: { toHex: () => '0xtx' }, method: { section: 'computeChannel', method: 'settle', args: [CH] } };
+  const channels = async () => null;
+  return { seen,
+    query: record ? { computeChannel: { channels } } : {},
+    rpc: { chain: { getFinalizedHead: async () => head, getHeader: async () => ({ number: { toNumber: () => head } }), getBlockHash: async (n) => n, getBlock: async () => ({ block: { extrinsics: [settle] } }) } },
+    at: async (n) => ({ query: {
+      computeChannel: { channels: async () => ({ toJSON: () => ({ state: n >= closes ? 'Closed' : 'Open' }) }) },
+      system: { events: async () => { seen.events++; return n === closes ? [ev('computeChannel', 'Settled', [CH, 7n, 0n, 477410n, true], 0)] : []; } } } }) };
+};
+
+test('findTerminal reads one block of events when the channel record is there, scans when it is not', async () => {
+  const api = fakeApi({ closes: 2400, head: 9000 });
+  const t = await findTerminal(api, CH, 100, { maxBlocks: 3000, waitMs: 0 });
+  assert.deepEqual([t.method, t.block, t.aggregateGn, t.txHash], ['Settled', 2400, 477410n, '0xtx']);
+  assert.equal(api.seen.events, 1);
+  const old = fakeApi({ closes: 140, head: 9000, record: false });
+  assert.equal((await findTerminal(old, CH, 100, { maxBlocks: 3000, waitMs: 0 })).block, 140);
+  assert.ok(old.seen.events > 30);
+  assert.equal(await findTerminal(fakeApi({ closes: 99999, head: 9000 }), CH, 100, { waitMs: 0 }), null, 'still open');
 });
