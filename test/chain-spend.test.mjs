@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkFallback, listCandidates, provenMiners, provenCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, minerRecords, checkPick, checkFallback, listCandidates, provenMiners, provenCandidates, FALLBACK_MINERS, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, refundPlan, killedSessionRow, isPaidSettle, isPostedSettle, MILLI, SPEND_POLICY } from '../chain/spend-lib.mjs';
 
 const MINER = '5DMKf8ra2HZZEEZrCqgCiJPFVcPsmAeVDdXVKQjy4bdiVhH7';
 const pick = { model: 'qwen/qwen3-8b', miner: MINER, endpoint: 'https://edge-08.f.tensormesh.app', min_escrow_flop: 0.9, free_slots: 13 };
@@ -23,14 +23,14 @@ test('spendGate: in-flight start, two failures a day and the pause after a failu
   assert.equal(spendGate([{ at: at(10), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(10), agent: 'scribe', event: 'start' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(60), agent: 'scout', event: 'start' }], 'scout', now).ok, true);
-  assert.equal(spendGate([{ at: at(20), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
-  assert.equal(spendGate([{ at: at(50), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
+  assert.equal(spendGate([{ at: at(5), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
+  assert.equal(spendGate([{ at: at(11), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(1500), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   // auto-spend --reviewed lifts only the daily count; the pause after a failure stays.
   const reviewed = { ...SPEND_POLICY, maxFailsPerDay: Infinity };
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now, reviewed).ok, true);
-  assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(20), agent: 'scout', event: 'failed' }], 'scout', now, reviewed).ok, false);
+  assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(5), agent: 'scout', event: 'failed' }], 'scout', now, reviewed).ok, false);
   // 2026-12-01: two failures followed by a settle no longer block the next grant's spend.
   const healed = [{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(280), agent: 'scout', event: 'failed' }, { at: at(276), agent: 'scout', event: 'start' }, { at: at(273), agent: 'scout', event: 'settled' }];
   assert.equal(spendGate(healed, 'scout', now).ok, true);
@@ -370,8 +370,8 @@ test('spendGate: fee refusals do not count, refunded failures get more room (202
   assert.equal(spendGate([...three, ...refunded(100, B)], 'scout', now).ok, false);
   // two failures that kept their escrow stop as before
   assert.equal(spendGate([...kept(600, B), ...kept(200, B)], 'scout', now).ok, false);
-  // a refunded failure 20 min ago still pauses
-  assert.equal(spendGate(refunded(20, B), 'scout', now).ok, false);
+  // a refunded failure 5 min ago still pauses
+  assert.equal(spendGate(refunded(5, B), 'scout', now).ok, false);
   // an open the pool refused (free unchanged) neither counts, pauses nor marks the miner
   const invalid = [
     { at: at(30), agent: 'scribe', event: 'start', maxFlop: E, miner: 'M6', freeBefore: '19287512224385522415' },
@@ -459,7 +459,7 @@ test('spendGate: a failure whose channel was refunded later no longer keeps the 
   const four = [...ack(700), ...ack(500), ...ack(300), ...ack(200)];
   assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
   assert.equal(spendGate(four, 'scribe', now, reviewedPolicy()).ok, true);
-  assert.equal(spendGate([...four, ...ack(10)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
+  assert.equal(spendGate([...four, ...ack(5)], 'scribe', now, reviewedPolicy()).ok, false, 'the pause after a failure stays');
 });
 
 test('spendGate: an overdue grant doubles both daily failure counts, the pause stays (2026-12-18)', () => {
@@ -470,7 +470,7 @@ test('spendGate: an overdue grant doubles both daily failure counts, the pause s
   const E = '600000000000000000';
   const ack = (min) => [{ at: at(min + 20), agent: 'scribe', event: 'start', maxFlop: E, freeBefore: '39456745470796236267' }, { at: at(min), agent: 'scribe', event: 'failed', maxFlop: E, channelId: `0x${min}`, error: 'miner acknowledgement timed out', freeAfter: '39052003413994846525' }];
   const four = [...ack(970), ...ack(885), ...ack(800), ...ack(715)];
-  const costly = [{ at: at(17), agent: 'scribe', event: 'start', maxFlop: '1860000000000000000', freeBefore: '90300654269437152116' }, { at: at(15), agent: 'scribe', event: 'failed', maxFlop: '1860000000000000000', channelId: '0x4faa', error: 'open submission outcome unknown (channel 0x4faa)', freeAfter: '87594813407723844650' }];
+  const costly = [{ at: at(8), agent: 'scribe', event: 'start', maxFlop: '1860000000000000000', freeBefore: '90300654269437152116' }, { at: at(6), agent: 'scribe', event: 'failed', maxFlop: '1860000000000000000', channelId: '0x4faa', error: 'open submission outcome unknown (channel 0x4faa)', freeAfter: '87594813407723844650' }];
   const p = overdueGatePolicy();
   // The four ack failures closed by themselves (ForceOpenExpired): fee only, escrow home.
   const closed = new Set(['0x970', '0x885', '0x800', '0x715']);
@@ -478,7 +478,7 @@ test('spendGate: an overdue grant doubles both daily failure counts, the pause s
   assert.match(spendGate(four, 'scribe', now).why, /4 failed sessions/);
   assert.equal(spendGate(four, 'scribe', now, p, null, closed).ok, true);
   assert.match(spendGate([...four, ...costly], 'scribe', now, p, null, closed).why, /pausing/, 'the pause after a failure stays');
-  assert.equal(spendGate([...four, ...costly], 'scribe', now + 46 * 60_000, p, null, closed).ok, true);
+  assert.equal(spendGate([...four, ...costly], 'scribe', now + 11 * 60_000, p, null, closed).ok, true);
   const eight = [...four, ...ack(600), ...ack(500), ...ack(400), ...ack(300)];
   assert.match(spendGate(eight, 'scribe', now, p, null, new Set([...closed, '0x600', '0x500', '0x400', '0x300'])).why, /8 failed sessions/, 'still a limit');
 });
@@ -600,7 +600,7 @@ test('a failure whose channel is closed on chain kept no escrow (2026-12-15 Scri
   assert.equal(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, true);
   assert.match(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0'])).why, /kept their escrow/, 'one open channel and the killed session still stop it');
   assert.equal(spendGate(rows, 'scribe', now, SPEND_POLICY, free, new Set(['0x34d0', '0x70dd', '0xother'])).ok, true);
-  assert.equal(spendGate(rows, 'scribe', Date.parse('2026-12-15T15:30:00Z'), SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, false, 'the pause after a failure stays');
+  assert.equal(spendGate(rows, 'scribe', Date.parse('2026-12-15T15:10:00Z'), SPEND_POLICY, free, new Set(['0x34d0', '0x70dd'])).ok, false, 'the pause after a failure stays');
 });
 
 test('a closed channel whose escrow went to the miner does not put that miner on the avoid list', () => {
@@ -611,10 +611,30 @@ test('a closed channel whose escrow went to the miner does not put that miner on
     { at: '2026-12-15T15:00:59.528Z', agent: 'scribe', event: 'start', freeBefore: '32406940495146179013', maxFlop: '12000000000000000000' },
     { at: '2026-12-15T15:03:42.169Z', agent: 'scribe', event: 'failed', miner: 'M_PAID', channelId: '0x70DD', freeAfter: '19560737247403887486', maxFlop: '12000000000000000000', error: 'cooperative settlement outcome unknown' },
   ];
-  assert.deepEqual([...avoidMiners(rows, now)].sort(), ['M_PAID', 'M_REFUNDED'], 'without the chain look, as before');
-  // 0x34d0 came back (free 20.4 -> 32.4 before the next start): its miner did not settle, still avoided.
-  assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0', '0x70dd']))], ['M_REFUNDED']);
-  assert.deepEqual([...avoidMiners(rows, now, SPEND_POLICY, new Set(['0x34d0']))].sort(), ['M_PAID', 'M_REFUNDED'], 'an open channel still counts');
+  assert.deepEqual([...avoidMiners(rows, now)].sort(), ['M_PAID', 'M_REFUNDED'], 'not reconciled yet');
+  const settled = { at: '2026-12-15T15:20:00Z', agent: 'scribe', event: 'settled', miner: 'M_PAID', channelId: '0x70dd', minerPaid: '1', failedAt: '2026-12-15T15:03:42.169Z' };
+  assert.deepEqual([...avoidMiners([...rows, settled], now)], ['M_REFUNDED']);
+});
+
+test('avoidMiners and minerRecords: a refunded failure at 100x benches its miner, a strong record outlives one failure (2026-12-19)', () => {
+  const now = Date.parse('2026-12-19T01:00:00Z');
+  const at = (h) => new Date(now - h * 3600_000).toISOString();
+  const ok = (miner, h) => ({ at: at(h), agent: 'scribe', event: 'settled', miner, minerPaid: '1', channelId: `0xok${miner}${h}` });
+  const bad = (miner, h) => ({ at: at(h), agent: 'scribe', event: 'failed', miner, channelId: `0xbad${miner}${h}`, error: 'turn 0 timed out after 255017ms', maxFlop: '1760000000000000000', freeAfter: '66552804037909435613' });
+  const start = { at: at(3.5), agent: 'scribe', event: 'start', freeBefore: '68644273428779009511', maxFlop: '1760000000000000000' };
+  // E40: one settle, one refunded failure (2.09 FLOP of fees): avoided. E16: 4 settles, 1 failure: kept.
+  const j = [ok('E40', 20), ok('E16', 19), ok('E16', 18), ok('E16', 10), ok('E16', 5), start, bad('E40', 3), bad('E16', 2)];
+  assert.deepEqual([...avoidMiners(j, now)], ['E40']);
+  assert.deepEqual(provenMiners(j, now), ['E16', 'E40']);
+  const twice = [...j, bad('E16', 1)];
+  assert.equal(minerRecords(twice, now).get('E16').failingNow, true);
+  assert.deepEqual([...avoidMiners(twice, now)].sort(), ['E16', 'E40'], 'two failures in a row bench it');
+  assert.deepEqual(provenMiners(twice, now), ['E40']);
+  // The second one had settled after all (settle-reconcile): it counts once, as a settle.
+  const late = { ...ok('E16', 0.5), channelId: '0xBADE161', failedAt: at(1) };
+  assert.deepEqual([...avoidMiners([...twice, late], now)], ['E40']);
+  const r = minerRecords([...twice, late], now).get('E16');
+  assert.deepEqual([r.settled, r.failed, r.failingNow], [5, 1, false]);
 });
 
 test('listCandidates: ready tensormesh edges we do not avoid, cheapest floor first (2026-12-17)', () => {

@@ -47,7 +47,15 @@ export const SPEND_POLICY = Object.freeze({
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
-  failPauseMs: 45 * 60_000,
+  // 10 min (was 45): the failed edge is avoided or trusted on its record (avoidMiners), and the daily
+  // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
+  // and the pause another 45-50, so Scribe made 9 settles in 16 h with 62 FLOP idle.
+  failPauseMs: 10 * 60_000,
+  // Before the picker names an unknown edge, look this often for a proven one to accept again
+  // (acceptingNow flips within a minute). 2026-12-16..19: proven edges settled 20 of 28, first-time
+  // edges 11 of 28, and a failure costs ~2.1 FLOP and half an hour.
+  provenTries: 8,
+  provenPollMs: 30_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
   // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
@@ -417,24 +425,47 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = D
  * Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error), or
  * left one to a forced settlement (no cooperative settle: escrow locked ~12.6 days).
  */
-export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY, closed = null) {
+export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   const out = new Set();
-  // closed (see spendGate): a failure whose channel is closed on chain and whose escrow did not
-  // come back paid its miner in a cooperative settle; only our side lost the answer. 2026-12-16:
-  // Scribe's 15:03 UTC "failure" on 5DAG35W6… earned 12 vouchers, and avoiding that miner left
-  // Scribe with no usable miner at all.
-  // The escrow can come back after the row was written: the agent's next start shows it.
-  const returnedLater = (mine, e) => {
-    const next = mine.slice(mine.indexOf(e) + 1).find((r) => r.event === 'start');
-    try { return Boolean(next?.freeBefore && e.freeAfter && e.maxFlop) && BigInt(next.freeBefore) - BigInt(e.freeAfter) >= BigInt(e.maxFlop) / 2n; } catch { return false; }
-  };
-  const paidAnyway = (e) => {
-    if (!(closed && e.channelId && closed.has(String(e.channelId).toLowerCase())) || e.freeAfter == null) return false;
-    const mine = journal.filter((r) => r.agent === e.agent);
-    return !escrowReturned(mine, e) && !returnedLater(mine, e);
-  };
-  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && !paidAnyway(e) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  // A failure whose channel settle-reconcile later found settled on chain paid its miner; only our
+  // side lost the answer (2026-12-16: avoiding 5DAG35W6… for one left Scribe without a miner).
+  // Until 2026-12-19 this was guessed from the free balance, and at 100x a refunded failure
+  // (~2.1 FLOP of fees, 1.8 escrow) looked paid: edge-11 and edge-40 failed, were not avoided and
+  // failed again.
+  const paid = paidChannels(journal);
+  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && !paid.has(channelKey(e)) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  // One failure does not bench an edge with a strong record: edge-16 settled 13 of 16, and six of
+  // those settles came within a day of one of its failures.
+  for (const m of minerRecords(journal, now).values()) if (m.settled > 0 && m.settled >= 2 * m.failed && !m.failingNow) out.delete(m.miner);
   for (const e of journal) if (isPostedSettle(e) && e.miner && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  return out;
+}
+
+const channelKey = (e) => (e?.channelId ? String(e.channelId).toLowerCase() : null);
+const paidChannels = (journal) => new Set(journal.filter((e) => isPaidSettle(e) && e.channelId).map(channelKey));
+
+/**
+ * Per miner, our sessions (either agent) in the last windowMs: { miner, settled, failed, last (ms
+ * of the last settle), failingNow (its two latest both failed) }. Fee refusals do not count, and a
+ * failure whose channel was later found settled counts once, as the settle.
+ */
+export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000) {
+  const paid = paidChannels(journal);
+  const results = [];
+  for (const e of journal) {
+    const t = Date.parse(e?.failedAt ?? e?.at);
+    if (!e?.miner || !(now - t < windowMs)) continue;
+    if (isPaidSettle(e)) results.push({ miner: e.miner, t, ok: true });
+    else if (e.event === 'failed' && !isFeeGate(e.error) && !paid.has(channelKey(e))) results.push({ miner: e.miner, t, ok: false });
+  }
+  const out = new Map();
+  for (const r of results.sort((x, y) => x.t - y.t)) {
+    const m = out.get(r.miner) ?? { miner: r.miner, settled: 0, failed: 0, last: 0, failingNow: false, prevFailed: false };
+    if (r.ok) { m.settled++; m.last = r.t; } else m.failed++;
+    m.failingNow = !r.ok && m.prevFailed;
+    m.prevFailed = !r.ok;
+    out.set(r.miner, m);
+  }
   return out;
 }
 
@@ -506,15 +537,7 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * open fee of ~0.9 FLOP at 95-100x and often a locked escrow whose refund costs ~2.1 FLOP.
  */
 export function provenMiners(journal, now = Date.now(), windowMs = 48 * 3600_000) {
-  const stats = new Map();
-  for (const e of journal) {
-    if (!e?.miner || !(now - Date.parse(e.at) < windowMs)) continue;
-    const m = stats.get(e.miner) ?? { miner: e.miner, settled: 0, failed: 0, last: 0 };
-    if (isPaidSettle(e)) { m.settled++; m.last = Math.max(m.last, Date.parse(e.at)); }
-    else if (e.event === 'failed' && !isFeeGate(e.error)) m.failed++;
-    stats.set(e.miner, m);
-  }
-  return [...stats.values()].filter((m) => m.settled > 0 && m.settled >= m.failed)
+  return [...minerRecords(journal, now, windowMs).values()].filter((m) => m.settled > 0 && m.settled >= m.failed && !m.failingNow)
     .sort((x, y) => (y.settled - y.failed) - (x.settled - x.failed) || y.last - x.last).map((m) => m.miner);
 }
 

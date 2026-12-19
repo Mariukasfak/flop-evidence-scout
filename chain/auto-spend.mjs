@@ -113,7 +113,7 @@ try {
       const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
       const st = out.match(/REFUND_STATUS (\w+)/)?.[1] ?? null;
       const why = (out.match(/refund (?:plan|fee check): [^\r\n]*|channel-timeout: [^\r\n]*|refunded, [^\r\n]*/g) ?? []).join('; ');
-      console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
+      console.log(`${a}: refund look ${id.slice(0, 10)}â€¦: ${st ?? `no status, exit ${r.status}`} (${why})`);
       if (!check && ['closed', 'failed', 'refunded'].includes(st)) {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
@@ -162,7 +162,7 @@ try {
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
-    const avoid = avoidMiners(j, Date.now(), SPEND_POLICY, closedIds);
+    const avoid = avoidMiners(j, Date.now(), SPEND_POLICY);
     const why = [];
     const ask = async (models) => {
       for (const model of models) {
@@ -242,11 +242,16 @@ try {
     const proven = provenMiners(j, Date.now());
     const askProven = async () => {
       if (!proven.length) return null;
-      try {
-        const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, escrow, proven, avoid);
-        if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
-        why.push(`proven miners (${proven.length}): none ready within escrow or all avoided`);
-      } catch (err) { why.push(`proven miners: ${err.message}`); }
+      let last = `proven miners (${proven.length}): none ready within escrow or all avoided`;
+      for (let t = 1; ; t++) {
+        try {
+          const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, escrow, proven, avoid);
+          if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
+        } catch (err) { last = `proven miners: ${err.message}`; }
+        if (check || t >= SPEND_POLICY.provenTries || proven.every((m) => avoid.has(m))) break;
+        await new Promise((ok) => setTimeout(ok, SPEND_POLICY.provenPollMs));
+      }
+      why.push(last);
       return null;
     };
     const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback());
