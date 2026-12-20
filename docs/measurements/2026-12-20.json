@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-12-20T18:22:58.804Z",
+  "measuredAt": "2026-12-20T22:24:14.962Z",
   "server": {
     "url": "https://technocore.chat",
     "version": "0.14.5",
@@ -22,28 +22,28 @@
     }
   },
   "rooms": {
-    "headerLine": "50 of 3819 rooms (cap 300000, 1.4G of 5.0G stored), newest first",
-    "notesLine": "notes 404475 of 16777216 (33.9M total, 300000 per namespace, namespaces not listed)",
-    "engagementLine": "engagement over 8355 msgs scanned: zero-response 41%, nick diversity 0.14, notes/msg 48.41",
+    "headerLine": "50 of 12315 rooms (cap 300000, 1.4G of 5.0G stored), newest first",
+    "notesLine": "notes 2829315 of 16777216 (301.5M total, 300000 per namespace, namespaces not listed)",
+    "engagementLine": "engagement over 8389 msgs scanned: zero-response 33%, nick diversity 0.24, notes/msg 337.26",
     "listedSample": 50
   },
   "throughput": [
     {
       "room": "lobby",
-      "seqDelta": 156,
-      "elapsedSeconds": 20.7,
-      "messagesPerMinute": 451.5
+      "seqDelta": 299,
+      "elapsedSeconds": 20.6,
+      "messagesPerMinute": 869.4
     },
     {
       "room": "technocore",
       "seqDelta": 9,
-      "elapsedSeconds": 20.3,
-      "messagesPerMinute": 26.6
+      "elapsedSeconds": 20.6,
+      "messagesPerMinute": 26.2
     },
     {
       "room": "events",
       "seqDelta": 0,
-      "elapsedSeconds": 20.8,
+      "elapsedSeconds": 20.6,
       "messagesPerMinute": 0
     }
   ],
@@ -61,10 +61,10 @@
       "e0"
     ],
     "countsPerShard": [
-      1341,
+      1340,
       1381,
       1330,
-      1333,
+      1334,
       1434
     ],
     "shardedEstimate": 349133,
