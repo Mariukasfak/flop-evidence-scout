@@ -1,5 +1,5 @@
 {
-  "checkedAt": "2026-12-20T00:59:28.234Z",
+  "checkedAt": "2026-12-20T06:21:34.889Z",
   "stale": 0,
   "combined": {
     "cycles": 250,
@@ -9,11 +9,11 @@
     "totals": {
       "lo": 5642,
       "gh": 1,
-      "xx": 144279
+      "xx": 144601
     },
     "spend": {
       "flop": 0,
-      "sessions": 1596513
+      "sessions": 1600551
     },
     "windowHours": 4.15,
     "expected": 17,
@@ -32,19 +32,19 @@
       "file": "docs/measurements/timeseries.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-12-20T00:58:00.000Z",
-      "ageMin": 1.4603833333333334,
+      "newest": "2026-12-20T06:20:00.000Z",
+      "ageMin": 1.56815,
       "blockedBy": null,
       "state": "FRESH",
       "duty": {
-        "records": 486,
-        "spanHours": 2794.9666666666667,
-        "expected": 1198,
-        "ratio": 0.4056761268781302,
-        "meanGapMin": 345.76907216494845,
-        "medianGapMin": 310,
+        "records": 487,
+        "spanHours": 2800.3333333333335,
+        "expected": 1200,
+        "ratio": 0.4058333333333333,
+        "meanGapMin": 345.7201646090535,
+        "medianGapMin": 311,
         "worstGapMin": 1592,
-        "apparentlyMissed": 710
+        "apparentlyMissed": 711
       }
     },
     {
@@ -53,8 +53,8 @@
       "file": "docs/watch/state.json",
       "cadenceMin": 140,
       "toleranceMin": 480,
-      "newest": "2026-12-20T00:58:09.214Z",
-      "ageMin": 1.3068666666666666,
+      "newest": "2026-12-20T06:20:13.620Z",
+      "ageMin": 1.3411833333333334,
       "blockedBy": null,
       "state": "FRESH",
       "duty": null
@@ -66,7 +66,7 @@
       "cadenceMin": 15,
       "toleranceMin": 90,
       "newest": "2026-12-13T02:21:38.955Z",
-      "ageMin": 9997.811183333333,
+      "ageMin": 10319.918933333332,
       "blockedBy": null,
       "state": "STANDING DOWN",
       "duty": {
@@ -79,7 +79,7 @@
         "worstGapMin": 1697.7088,
         "apparentlyMissed": 3291
       },
-      "detail": "this machine's log is 9998 min old, but the shared record shows a cycle 0 min ago — another holder has the lease"
+      "detail": "this machine's log is 10320 min old, but the shared record shows a cycle 0 min ago — another holder has the lease"
     },
     {
       "id": "feed",
@@ -88,7 +88,7 @@
       "cadenceMin": 240,
       "toleranceMin": 2880,
       "newest": "2026-08-28T00:00:46.187Z",
-      "ageMin": 164218.69066666666,
+      "ageMin": 164540.7984,
       "blockedBy": null,
       "state": "QUIET",
       "duty": null
