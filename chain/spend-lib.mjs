@@ -46,6 +46,13 @@ export const SPEND_POLICY = Object.freeze({
   maxSessionsPerRun: 8,
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
+  // 2026-12-20: at 100x fees a stuck channel stays Open for days (its refund costs more than 25% of
+  // the escrow), so two 1.86 FLOP channels (edge-58 lost the session, edge-10 never settled) stopped
+  // Scribe from 14:19 UTC with 47.78 FLOP free. The count of 2 was set when one session was the whole
+  // grant. While the failures since the last settle lock at most smallLockShare of the free balance,
+  // the agent stops at maxSmallLockFails instead; each failed miner is on the avoid list anyway.
+  maxSmallLockFails: 4,
+  smallLockShare: 0.15,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
   // 10 min (was 45): the failed edge is avoided or trusted on its record (avoidMiners), and the daily
   // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
@@ -300,11 +307,23 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // its grant). Each one also puts its miner on the 24 h avoid list, so retries go elsewhere.
   const isClosed = (e) => Boolean(closed && e.channelId && closed.has(String(e.channelId).toLowerCase()));
   const costly = fails.filter((e) => !escrowReturned(mine, e, freeNow) && !isClosed(e));
-  if (costly.length >= policy.maxFailsPerDay) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
+  const costlyLimit = smallLock(costly, freeNow, policy) ? Math.max(policy.maxFailsPerDay, policy.maxSmallLockFails) : policy.maxFailsPerDay;
+  if (costly.length >= costlyLimit) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
   if (fails.length >= policy.maxRefundedFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
   const lastFail = fails[fails.length - 1];
   if (lastFail && now - Date.parse(lastFail.at) < policy.failPauseMs) return { ok: false, why: `last session failed at ${lastFail.at}; pausing` };
   return { ok: true, why: 'clear' };
+}
+
+/** Do these failures lock only a small part of the live free balance? Unknown amounts: no. */
+function smallLock(costly, freeNow, policy) {
+  if (freeNow === null || freeNow === undefined || !(policy.smallLockShare > 0)) return false;
+  let locked = 0n;
+  for (const e of costly) {
+    if (!/^[1-9]\d*$/.test(String(e.maxFlop ?? ''))) return false;
+    locked += BigInt(e.maxFlop);
+  }
+  return locked * 1000n <= BigInt(freeNow) * BigInt(Math.round(policy.smallLockShare * 1000));
 }
 
 /**

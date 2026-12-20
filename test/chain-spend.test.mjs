@@ -717,3 +717,17 @@ test('provenMiners: edges that settled for us at least as often as they failed, 
   assert.deepEqual(provenCandidates({ data: [{ ...list.data[0], ready: false }] }, 1774n, [A]), [], 'not ready, not chosen');
   assert.deepEqual(provenCandidates(list, 400n, [A, B]).map((c) => c.miner), [B], 'floor above the escrow');
 });
+
+test('spendGate: stuck channels that lock a small part of the balance stop the agent at four, not two (2026-12-20)', () => {
+  const now = Date.parse('2026-12-20T15:50:00Z');
+  const free = 47783795104762702037n;
+  const fail = (at, id, maxFlop = '1860000000000000000') => ({ at, agent: 'scribe', event: 'failed', miner: `5${id}`, maxFlop, channelId: id, error: `cooperative settlement outcome unknown (channel ${id})` });
+  const two = [fail('2026-12-20T12:18:59.593Z', '0x05'), fail('2026-12-20T14:19:14.669Z', '0x2c')];
+  assert.equal(spendGate(two, 'scribe', now, undefined, free).ok, true, spendGate(two, 'scribe', now, undefined, free).why);
+  assert.match(spendGate(two, 'scribe', now).why, /2 failed sessions in 24 h kept/, 'no live balance: the old count');
+  assert.match(spendGate(two, 'scribe', now, undefined, 10n * 10n ** 18n).why, /kept their escrow/, '3.72 of 10 FLOP is not small');
+  assert.match(spendGate([fail('2026-12-20T12:18:59.593Z', '0x05', undefined), { ...two[1], maxFlop: null }], 'scribe', now, undefined, free).why, /kept their escrow/, 'an unknown amount is not small');
+  const four = [fail('2026-12-20T10:00:00Z', '0x01'), fail('2026-12-20T11:00:00Z', '0x02'), ...two];
+  assert.match(spendGate(four, 'scribe', now, undefined, free).why, /4 failed sessions in 24 h kept/, 'still a limit');
+  assert.match(spendGate(two, 'scribe', Date.parse('2026-12-20T14:25:00Z'), undefined, free).why, /pausing/, 'the pause stays');
+});
