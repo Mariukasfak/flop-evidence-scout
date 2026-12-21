@@ -658,6 +658,18 @@ export function provenCandidates(body, escrow, proven, avoid = new Set()) {
 }
 
 /**
+ * Whom to ask at look t of the last-resort watch: miners with a good record of ours first (soft:
+ * their one old failure forgiven); one we have no settle from only in the last third of the looks.
+ * 2026-12-21 12:55 UTC the first look took edge-28, which had never settled for us; its turn timed
+ * out and the 2.2 FLOP of fees and 30 minutes were lost.
+ */
+export function lastResortPick(body, escrow, { proven = [], avoid = new Set(), soft = avoid, t = 1, tries = SPEND_POLICY.listTries } = {}) {
+  const [good] = provenCandidates(body, escrow, proven, soft);
+  if (good) return good;
+  return t > (tries * 2) / 3 ? listCandidates(body, escrow, avoid)[0] ?? null : null;
+}
+
+/**
  * Operators who publicly invite outside agents to open direct sessions with their own miner,
  * tried only when the tensormesh picker has no usable miner. 2026-12-08 21:10 UTC tensormesh
  * began refusing every force open under 30 FLOP, which no 10 FLOP grant can reach, so Scout's

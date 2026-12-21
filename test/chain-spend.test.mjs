@@ -790,3 +790,15 @@ test('lastResortAvoid: one old failure is forgiven to a miner that settled, noth
   assert.deepEqual([...avoidMiners(j, now)].sort(), ['fresh', 'never', 'one', 'posted', 'twice']);
   assert.deepEqual([...lastResortAvoid(j, now)].sort(), ['fresh', 'never', 'posted', 'twice']);
 });
+
+test('lastResortPick: a miner that settled for us first, an unknown one only late (2026-12-21)', async () => {
+  const { lastResortPick } = await import('../chain/spend-lib.mjs');
+  const A = '5FnRLpfGNtE7KUCtHV1ZsrBQTjo51em6gVmq8HahnFqDEiaC'; const B = '5CwogsYoTNXVcj1qSVEuDqDTXeXo7K3QHTaGDpg3RjdFghPn';
+  const m = (miner, n) => ({ miner, endpoint: `https://edge-${n}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: '0.5' });
+  const both = { data: [m(A, 28), m(B, 10)] }; const only = { data: [m(A, 28)] };
+  const o = { proven: [B], avoid: new Set([B]), soft: new Set(), tries: 30 };
+  assert.equal(lastResortPick(both, 3000n, { ...o, t: 1 }).miner, B);
+  assert.equal(lastResortPick(only, 3000n, { ...o, t: 1 }), null);
+  assert.equal(lastResortPick(only, 3000n, { ...o, t: 21 }).miner, A);
+  assert.equal(lastResortPick(both, 3000n, { ...o, soft: new Set([A, B]), avoid: new Set([A, B]), t: 30 }), null);
+});
