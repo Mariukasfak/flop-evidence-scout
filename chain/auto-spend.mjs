@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -256,7 +256,22 @@ try {
       why.push(last);
       return null;
     };
-    const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback());
+    // Last: watch the list for an edge that accepts right now, a second chance included.
+    const askLast = async () => {
+      if (check) return null;
+      const soft = lastResortAvoid(j, Date.now(), SPEND_POLICY);
+      for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
+        try {
+          const body = (await getJson(MINERS, 20_000)).body;
+          const [m] = [...listCandidates(body, escrow, avoid), ...listCandidates(body, escrow, soft)];
+          if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
+        } catch { /* next look */ }
+        if (t < SPEND_POLICY.listTries) await new Promise((ok) => setTimeout(ok, SPEND_POLICY.listPollMs));
+      }
+      why.push(`no edge accepted in ${SPEND_POLICY.listTries} looks`);
+      return null;
+    };
+    const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const part = sessionEscrow(escrow, pick.minMilli ?? 0n, growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan }), plan.openMilli);

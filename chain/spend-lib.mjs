@@ -66,6 +66,10 @@ export const SPEND_POLICY = Object.freeze({
   // edges 11 of 28, and a failure costs ~2.1 FLOP and half an hour.
   provenTries: 8,
   provenPollMs: 30_000,
+  // Nobody usable: keep looking at the operator's list, where edges accept for a few seconds.
+  listTries: 30,
+  listPollMs: 8_000,
+  secondChanceMs: 2 * 3600_000,
   inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
   // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
@@ -534,6 +538,19 @@ export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   return out;
 }
 
+/**
+ * The avoid list for a last resort: when nobody else accepts, a miner that settled for us in the
+ * last 48 h and whose single latest failure is over secondChanceMs old may be asked again.
+ * 2026-12-21 12:30 UTC: 43 edges ready, one to three accepting at a time for some seconds
+ * (28, 03, 10, 01), three of those benched for one failure each, and 83 FLOP stood idle.
+ */
+export function lastResortAvoid(journal, now = Date.now(), policy = SPEND_POLICY) {
+  const out = avoidMiners(journal, now, policy);
+  const posted = new Set(journal.filter((e) => isPostedSettle(e) && now - Date.parse(e.at) < policy.avoidMinerMs).map((e) => e.miner));
+  for (const m of minerRecords(journal, now).values()) if (m.settled > 0 && !m.failingNow && now - m.lastFail > policy.secondChanceMs && !posted.has(m.miner)) out.delete(m.miner);
+  return out;
+}
+
 const channelKey = (e) => (e?.channelId ? String(e.channelId).toLowerCase() : null);
 const paidChannels = (journal) => new Set(journal.filter((e) => isPaidSettle(e) && e.channelId).map(channelKey));
 
@@ -553,8 +570,8 @@ export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000
   }
   const out = new Map();
   for (const r of results.sort((x, y) => x.t - y.t)) {
-    const m = out.get(r.miner) ?? { miner: r.miner, settled: 0, failed: 0, last: 0, failingNow: false, prevFailed: false };
-    if (r.ok) { m.settled++; m.last = r.t; } else m.failed++;
+    const m = out.get(r.miner) ?? { miner: r.miner, settled: 0, failed: 0, last: 0, lastFail: 0, failingNow: false, prevFailed: false };
+    if (r.ok) { m.settled++; m.last = r.t; } else { m.failed++; m.lastFail = r.t; }
     m.failingNow = !r.ok && m.prevFailed;
     m.prevFailed = !r.ok;
     out.set(r.miner, m);

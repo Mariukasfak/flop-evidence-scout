@@ -775,3 +775,18 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   assert.equal(size('scribe', 45, [settle('scribe', 1)]), 12000n);
   assert.equal(growthPolicy({ claimState: {}, journal: [], agent: 'scout', free: F(12), plan }), SPEND_POLICY);
 });
+
+test('lastResortAvoid: one old failure is forgiven to a miner that settled, nothing else is (2026-12-21)', async () => {
+  const { lastResortAvoid } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-21T12:40:00Z');
+  const row = (miner, event, at, x = {}) => ({ miner, event, at, agent: 'scribe', channelId: '0x' + miner + at, ...(event === 'settled' ? { minerPaid: '1' } : { error: 'turn timed out' }), ...x });
+  const j = [
+    row('one', 'settled', '2026-12-20T18:21:35Z'), row('one', 'failed', '2026-12-20T18:39:45Z'),
+    row('fresh', 'settled', '2026-12-21T10:00:00Z'), row('fresh', 'failed', '2026-12-21T12:22:00Z'),
+    row('twice', 'settled', '2026-12-20T18:00:00Z'), row('twice', 'failed', '2026-12-20T19:00:00Z'), row('twice', 'failed', '2026-12-20T20:00:00Z'),
+    row('never', 'failed', '2026-12-20T18:00:00Z'),
+    row('posted', 'settled', '2026-12-20T17:00:00Z'), row('posted', 'failed', '2026-12-20T17:30:00Z'), row('posted', 'posted', '2026-12-20T18:00:00Z')
+  ];
+  assert.deepEqual([...avoidMiners(j, now)].sort(), ['fresh', 'never', 'one', 'posted', 'twice']);
+  assert.deepEqual([...lastResortAvoid(j, now)].sort(), ['fresh', 'never', 'posted', 'twice']);
+});
