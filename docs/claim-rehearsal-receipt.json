@@ -1,19 +1,19 @@
 {
-  "rehearsedAt": "2026-12-14T23:41:17.548Z",
+  "rehearsedAt": "2026-12-21T13:39:44.330Z",
   "host": "github-actions",
   "identitySource": "live",
-  "challenge": "flop-claim-rehearsal|2026-12-14|eda0515d74d1fb7d7db3c9285f0b2c7b",
+  "challenge": "flop-claim-rehearsal|2026-12-21|75a246d659da6c50ce2f1c19f45e4c32",
   "results": [
     {
       "agent": "Scout",
       "did": "did:key:z6MkvJAr8ZTs5n4d14e4SGVFAxo8nWndZTin8vc23Aks3zgn",
-      "signature": "_2HONJki2mrX7tJGhMwoPfZ7VnIkahujl-_fXW9ny-FSF-gWpc6Fr9OxYZ-1DzFY_tHCtxBARSqmGqic2J6yCA",
+      "signature": "u6OHJ8Jlfxkud3x7i3FAhXLY-xMNM1EPNqCRQ16ojRFyF-JA7pZOxeVLnDnyBnHEkT3AJfYR1doN39yMipt9Cw",
       "verified": true
     },
     {
       "agent": "Scribe",
       "did": "did:key:z6Mkfdd1cRSrTaA1yuUC45a2dXpHe4zPf4cE1DC3DmCpELvW",
-      "signature": "M1XIxI7g0V0N9D8d70a0xqhCN2HcLp6Pe0AducE1lTap5ZqbkRs6XyssAxoqKH9OHFAAVsHU2aFbe5lZPLg7CQ",
+      "signature": "dNRfHKvFN3yEJ5X4xsGmsXoxPOrkuB4k7tK-jRYipKhunwdPcKLumbscfg1Tklpgqz9cHW_KYnZOpYc38Lq8Aw",
       "verified": true
     }
   ],
