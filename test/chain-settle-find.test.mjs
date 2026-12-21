@@ -132,6 +132,8 @@ test('withHistory connects again while the node has discarded the state (2026-12
   assert.deepEqual([made, closed], [3, 3], 'every connection is closed');
   await assert.rejects(withHistory(conn, async () => { throw pruned; }, { tries: 2, sleep }), /discarded/);
   made = 0;
+  assert.equal(await withHistory(conn, async (api) => { if (api.n < 2) throw new Error('disconnected from wss://x: 1006:: Abnormal Closure'); return api.n; }, { sleep }), 2, 'a dropped socket too');
+  made = 0;
   await assert.rejects(withHistory(conn, async () => { throw new Error('other'); }, { sleep }), /other/);
   assert.equal(made, 1, 'other errors are not retried');
 });

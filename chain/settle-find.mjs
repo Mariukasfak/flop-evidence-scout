@@ -39,7 +39,8 @@ export async function withHistory(connectFn, fn, { tries = 12, waitMs = 1500, sl
   for (let i = 1; ; i++) {
     const { api } = await connectFn();
     try { return await fn(api); } catch (err) {
-      if (!isPruned(err) || i >= tries) throw err;
+      // A dropped socket (1006) after the provider's own retries: these are reads, so start over too.
+      if (!(isPruned(err) || /disconnected from |WebSocket is not connected/.test(String(err?.message ?? err))) || i >= tries) throw err;
     } finally { try { await api.disconnect(); } catch { /* already gone */ } }
     await sleep(waitMs);
   }
