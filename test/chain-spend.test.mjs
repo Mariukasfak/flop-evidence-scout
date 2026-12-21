@@ -747,3 +747,31 @@ test('a closed channel is asked about again until settle-reconcile knows how it 
   assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at, reconcile: 'done', tries: 1 } }, now), []);
   assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at } }, now), []);
 });
+
+test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (2026-12-21)', async () => {
+  const { growthPolicy, sessionEscrow } = await import('../chain/spend-lib.mjs');
+  const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
+  const claimState = { scout: { lastFundedAt: '2026-12-21T09:30:39Z' }, scribe: { lastFundedAt: '2026-12-21T09:45:21Z' } };
+  const plan = feePlan(100);
+  const settle = (agent, x) => ({ at: '2026-12-21T10:00:00Z', agent, event: 'settled', minerPaid: String(F(x * 0.85)), maxFlop: String(F(x)) });
+  const size = (agent, free, journal, p = plan) => {
+    const escrow = escrowMilli(F(free), SPEND_POLICY, p.reserveMilli);
+    return sessionEscrow(escrow, 300n, growthPolicy({ claimState, journal, agent, free: F(free), plan: p }), p.openMilli);
+  };
+  // Scribe, 83.4 free, 1.86 settled since a 90 FLOP grant: about 15 sessions of 3.2 instead of 21 of 1.86
+  const e = size('scribe', 83.4, [{ ...settle('scribe', 1.86), at: '2026-12-21T10:37:49Z' }]);
+  assert.ok(e > 2800n && e < 3600n, `${e}`);
+  // Scout, 12.4 free: half before the first settle, the rest after it
+  assert.equal(size('scout', 12.4, []), 4442n);
+  assert.equal(size('scout', 7.0, [settle('scout', 4.4)]), 4415n);
+  // rows before the grant do not count
+  assert.equal(size('scout', 12.4, [{ ...settle('scout', 40), at: '2026-12-21T01:00:00Z' }]), 4442n);
+  // a full refill earned: the smallest sessions, whatever the fee
+  assert.equal(size('scribe', 40, [settle('scribe', 50.5)]), 600n);
+  // cheap fees: the normal small sessions reach the cap by number
+  const cheap = feePlan(1);
+  assert.equal(size('scribe', 90, [], cheap), 600n);
+  // never above the cap, unknown grant: the old size
+  assert.equal(size('scribe', 45, [settle('scribe', 1)]), 12000n);
+  assert.equal(growthPolicy({ claimState: {}, journal: [], agent: 'scout', free: F(12), plan }), SPEND_POLICY);
+});

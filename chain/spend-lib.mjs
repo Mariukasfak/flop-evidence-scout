@@ -43,6 +43,9 @@ export const SPEND_POLICY = Object.freeze({
   // than its open fee; a session of at least twice the open still grows the next refill
   // (2 x escrow > escrow + open).
   sessionFeeRatio: 2n,
+  refillCapMilli: 100_000n,  // faucet /limits rolling24HourCapFlop
+  refillMultiplier: 2n,      // faucet /limits refillSpendMultiplier
+  sessionLossPct: 220n,      // a settled session's overhead in % of its open fee: the open plus half a failure (~2.2 FLOP at 100x)
   maxSessionsPerRun: 8,
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
@@ -247,6 +250,40 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
   let rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
   if (byFee > rest) rest = byFee;
   return e <= target + rest ? e : target;
+}
+
+/**
+ * How large should this agent's next session be, so that its next refill grows to the faucet's cap?
+ * The refill pays refillMultiplier x the escrow settled since the last grant, at least 10 and at
+ * most 100 FLOP in 24 h. Grants 2026-12-13..21 against the escrow settled before them: 12 -> 24,
+ * 5.75 -> 11, 10.9 -> 21, 26.2 -> 52, 36.9 -> 77, 46.8 -> 90. G_n does not follow the escrow, so
+ * up to the cap a FLOP of escrow comes back double while an extra session costs about sessionLoss x its
+ * open fee (the open plus its share of failed sessions). Scout stood at 10 FLOP a day for a week
+ * with 1.86 FLOP sessions; Scribe reached 90.
+ *   need = what still has to settle for a full refill; sessions = what the rest of the balance
+ *   pays for beside it; the escrow is need / sessions, up to capMilli.
+ * Before the first settle of a grant at most half goes into one session: a forced settlement locks
+ * its escrow for 10 days, and without a settle the next claim is refused.
+ * Returns the policy for sessionEscrow, or the given one when the grant time is unknown.
+ */
+export function growthPolicy({ claimState, journal, agent, free, plan }, policy = SPEND_POLICY) {
+  const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
+  if (!Number.isFinite(funded) || !plan?.ok) return policy;
+  let settled = 0n;
+  for (const e of journal) {
+    if (e.agent !== agent || !isPaidSettle(e) || !(Date.parse(e.at) > funded)) continue;
+    try { settled += BigInt(e.maxFlop ?? e.minerPaid) / MILLI; } catch { /* amount unknown */ }
+  }
+  const need = policy.refillCapMilli / policy.refillMultiplier - settled;
+  // A full refill is earned: escrow buys nothing more, sessions do.
+  if (need <= 0n) return { ...policy, sessionMilli: policy.minEscrowMilli, sessionFeeRatio: 0n };
+  const spendable = BigInt(free) / MILLI - plan.reserveMilli;
+  const loss = plan.openMilli * policy.sessionLossPct / 100n;
+  const sessions = loss > 0n ? (spendable - need) / loss : 0n;
+  let target = sessions >= 1n ? need / sessions : policy.capMilli;
+  if (settled === 0n && target > (spendable - plan.openMilli) / 2n) target = (spendable - plan.openMilli) / 2n;
+  if (target > policy.capMilli) target = policy.capMilli;
+  return target > policy.sessionMilli ? { ...policy, sessionMilli: target } : policy;
 }
 
 /**
