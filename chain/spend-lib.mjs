@@ -406,6 +406,7 @@ export const REFUND_POLICY = Object.freeze({
   slack: 1.3,
   retryAfterFailMs: 6 * 3600_000,
   lookbackMs: 14 * 24 * 3600_000,
+  reconcileTries: 6,                    // runs that ask how a closed channel ended before giving up
   settlingRestMs: 3600_000,             // inside its challenge window: one look an hour
   postedLookbackMs: 45 * 24 * 3600_000   // forced settlements: the challenge window alone is 604,800 blocks
 });
@@ -417,6 +418,9 @@ export function refundFeeMilli(call, mult, policy = REFUND_POLICY) {
   if (!per || !Number.isFinite(m) || m <= 0) return null;
   return policy.feeBaseMilli + BigInt(Math.ceil(m * policy.slack * per));
 }
+
+/** Did settle-reconcile's output settle how the closed channel ended? 'done' or 'retry'. */
+export const reconcileVerdict = (line) => (/^journaled|^already journaled|^not a cooperative settle \((?!no terminal event found)/.test(String(line ?? '')) ? 'done' : 'retry');
 
 /** May we sign this refund now? escrow, free and quote (the chain's fee for the call, if known) in base units. */
 export function refundDecision({ call, mult, escrow, free, blocked = false, quote = null }, policy = REFUND_POLICY) {
@@ -449,7 +453,10 @@ export function refundCandidates(journal, agent, state = {}, now = Date.now(), p
     if (out.includes(id)) continue;
     if (journal.some((r) => ['refunded', 'finalized'].includes(r.event) && String(r.channelId ?? '').toLowerCase() === id)) continue;
     const s = state[id];
-    if (s?.status === 'closed' || s?.status === 'refunded') continue;
+    // Closed, but settle-reconcile could not say how (2026-12-21: 0x8f23… and 0xad3a…, "exit 1" on a
+    // pruned RPC node): looked at again, a few times, or a paid settle would stay a failure.
+    const recheck = s?.status === 'closed' && s.reconcile === 'retry' && Number(s.tries) < policy.reconcileTries;
+    if ((s?.status === 'closed' && !recheck) || s?.status === 'refunded') continue;
     if (s?.status === 'failed' && now - Date.parse(s.at) < policy.retryAfterFailMs) continue;
     if (s?.status === 'settling' && now - Date.parse(s.at) < policy.settlingRestMs) continue;
     out.push(id);

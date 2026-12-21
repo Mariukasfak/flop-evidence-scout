@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { terminalEvent, reconciledRow, settleCallFor, openedEvent, rpcRetry, isRateLimit, channelState, stateChangeBlock, findTerminal } from '../chain/settle-find.mjs';
+import { terminalEvent, reconciledRow, settleCallFor, openedEvent, rpcRetry, isRateLimit, channelState, stateChangeBlock, findTerminal, withHistory, isPruned, blockBefore } from '../chain/settle-find.mjs';
 import { isPaidSettle } from '../chain/spend-lib.mjs';
 
 const CH = '0xbf27ffe79e34f3e3dc4f8479e4fdae4738b754e2315bdd4f75a2b2b9b30c7656';
@@ -119,4 +119,29 @@ test('findTerminal reads one block of events when the channel record is there, s
   assert.equal((await findTerminal(old, CH, 100, { maxBlocks: 3000, waitMs: 0 })).block, 140);
   assert.ok(old.seen.events > 30);
   assert.equal(await findTerminal(fakeApi({ closes: 99999, head: 9000 }), CH, 100, { waitMs: 0 }), null, 'still open');
+});
+
+test('withHistory connects again while the node has discarded the state (2026-12-21)', async () => {
+  const pruned = new Error('4003: Client error: Api called for an unknown Block: State already discarded for 0x1bb3');
+  assert.equal(isPruned(pruned), true);
+  assert.equal(isPruned(new Error('disconnected from wss://x')), false);
+  let made = 0; let closed = 0;
+  const conn = async () => { const n = ++made; return { api: { n, disconnect: async () => { closed++; } } }; };
+  const sleep = async () => {};
+  assert.equal(await withHistory(conn, async (api) => { if (api.n < 3) throw pruned; return api.n; }, { sleep }), 3);
+  assert.deepEqual([made, closed], [3, 3], 'every connection is closed');
+  await assert.rejects(withHistory(conn, async () => { throw pruned; }, { tries: 2, sleep }), /discarded/);
+  made = 0;
+  await assert.rejects(withHistory(conn, async () => { throw new Error('other'); }, { sleep }), /other/);
+  assert.equal(made, 1, 'other errors are not retried');
+});
+
+test('blockBefore stays near the head for a recent time', async () => {
+  const head = 1_000_000; const now = Date.now(); let lowest = head;
+  const api = {
+    rpc: { chain: { getFinalizedHead: async () => head, getHeader: async () => ({ number: { toNumber: () => head } }), getBlockHash: async (n) => n } },
+    at: async (n) => { lowest = Math.min(lowest, n); return { query: { timestamp: { now: async () => ({ toBigInt: () => BigInt(now - (head - n) * 1500) }) } } }; }
+  };
+  assert.ok(Math.abs((await blockBefore(api, now - 30 * 60_000)) - (head - 1200)) <= 1);
+  assert.ok(lowest >= head - 2500, `read back to ${head - lowest}`);
 });

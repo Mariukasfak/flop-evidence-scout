@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, reconcileVerdict, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -115,7 +115,7 @@ try {
       const why = (out.match(/refund (?:plan|fee check): [^\r\n]*|channel-timeout: [^\r\n]*|refunded, [^\r\n]*/g) ?? []).join('; ');
       console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
       if (!check && ['closed', 'failed', 'refunded', 'settling'].includes(st)) {
-        const s = refundState(); s[id] = { status: st, at: new Date().toISOString() };
+        const s = refundState(); s[id] = { ...(st === 'closed' ? { tries: s[id]?.tries ?? 0 } : {}), status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }
       // Closed without our refund: the miner settled late (2026-12-17 Scout 0x3f968289… settled at
@@ -124,7 +124,9 @@ try {
       if (!check && st === 'closed') {
         const rc = spawnSync(process.execPath, ['settle-reconcile.mjs', '--agent', a, '--channel', id, '--write'], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 6 * 60_000 });
         const line = `${rc.stdout ?? ''}`.split(/\r?\n/).find((l) => /^journaled|not a cooperative|already journaled/.test(l));
-        console.log(`${a}: reconcile ${id.slice(0, 10)}: ${line ?? `exit ${rc.status}`}`);
+        const s = refundState(); s[id] = { ...s[id], reconcile: reconcileVerdict(line), tries: Number(s[id]?.tries ?? 0) + 1 };
+        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+        console.log(`${a}: reconcile ${id.slice(0, 10)}: ${line ?? `exit ${rc.status}`}${s[id].reconcile === 'retry' ? ` (asked ${s[id].tries} times; again next run)` : ''}`);
       }
     }
   }

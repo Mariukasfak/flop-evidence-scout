@@ -36,7 +36,7 @@ import path from 'node:path';
 import { u8aToHex } from '@polkadot/util';
 import { runDirectSession } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
-import { findTerminal, reconciledRow } from './settle-find.mjs';
+import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -139,7 +139,12 @@ try {
   // the finalized Settled event says what happened, so the journal records that.
   let found = null;
   if (channelId && startBlock !== null && /cooperative settlement outcome unknown/.test(err.message)) {
-    try { found = await findTerminal(api, channelId, startBlock); } catch (e) { causes.push(`settle lookup: ${e.message}`); }
+    try {
+      found = await findTerminal(api, channelId, startBlock).catch((e) => {
+        if (!isPruned(e)) throw e;
+        return withHistory(() => connect(networkConfig()), (a) => findTerminal(a, channelId, startBlock, { waitMs: 60_000 }));
+      });
+    } catch (e) { causes.push(`settle lookup: ${e.message}`); }
   }
   if (found?.method === 'Settled' && found.cooperative) {
     exit = 0;

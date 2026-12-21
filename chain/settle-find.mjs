@@ -28,6 +28,23 @@ export async function rpcRetry(fn, { tries = 8, waitMs = 8000, sleep = (ms) => n
   }
 }
 
+/**
+ * Run fn(api) on a node that still holds the state it reads. 2026-12-21: wss://testnet.flop.network
+ * answers from several nodes; one kept every state, one 6,000 blocks back, one about 600 (14 min),
+ * and the last two throw "4003 … State already discarded". A new connection may land on another
+ * node, so the whole read is tried again on a fresh one. connectFn: async () => ({ api }).
+ */
+export const isPruned = (err) => /State already discarded|Api called for an unknown Block/i.test(String(err?.message ?? err));
+export async function withHistory(connectFn, fn, { tries = 12, waitMs = 1500, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  for (let i = 1; ; i++) {
+    const { api } = await connectFn();
+    try { return await fn(api); } catch (err) {
+      if (!isPruned(err) || i >= tries) throw err;
+    } finally { try { await api.disconnect(); } catch { /* already gone */ } }
+    await sleep(waitMs);
+  }
+}
+
 export const TERMINAL = ['Settled', 'SettlementPosted', 'TimedOutRefunded', 'ForceOpenExpired', 'AuditDataForfeited'];
 
 const hex = (v) => {
@@ -198,7 +215,11 @@ export async function findOpened(api, agentHex, minerHex, fromBlock, toBlock, ba
 export async function blockBefore(api, atMs, span = 200_000) {
   const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
   const ts = (n) => rpcRetry(async () => Number((await (await api.at(await api.rpc.chain.getBlockHash(n))).query.timestamp.now()).toBigInt()));
+  // Blocks take over a second, so the elapsed seconds bound the distance: a node that keeps only
+  // recent states can answer for a recent time (200,000 blocks back needs an archive node).
+  const near = Math.max(1, head - Math.ceil(Math.max(0, Date.now() - atMs) / 1000) - 600);
   let lo = Math.max(1, head - span); let hi = head;
+  if (near > lo && (await ts(near)) < atMs) lo = near;
   while (hi - lo > 1) { const mid = (lo + hi) >> 1; if ((await ts(mid)) < atMs) lo = mid; else hi = mid; }
   return lo;
 }

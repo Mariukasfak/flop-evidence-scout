@@ -731,3 +731,19 @@ test('spendGate: stuck channels that lock a small part of the balance stop the a
   assert.match(spendGate(four, 'scribe', now, undefined, free).why, /4 failed sessions in 24 h kept/, 'still a limit');
   assert.match(spendGate(two, 'scribe', Date.parse('2026-12-20T14:25:00Z'), undefined, free).why, /pausing/, 'the pause stays');
 });
+
+test('a closed channel is asked about again until settle-reconcile knows how it ended (2026-12-21)', async () => {
+  const { refundCandidates, reconcileVerdict } = await import('../chain/spend-lib.mjs');
+  assert.equal(reconcileVerdict('journaled: scout settled 0x4d2b2da1… minerPaid 1 block 1530460'), 'done');
+  assert.equal(reconcileVerdict('already journaled as settled; nothing to do'), 'done');
+  assert.equal(reconcileVerdict('not a cooperative settle (TimedOutRefunded); journal unchanged'), 'done');
+  assert.equal(reconcileVerdict('not a cooperative settle (no terminal event found); journal unchanged'), 'retry');
+  assert.equal(reconcileVerdict(undefined), 'retry');
+  const id = '0x' + '8f'.repeat(32); const now = Date.parse('2026-12-21T12:00:00Z');
+  const j = [{ at: '2026-12-21T10:29:28Z', agent: 'scout', event: 'failed', channelId: id }];
+  const at = '2026-12-21T10:31:00Z';
+  assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at, reconcile: 'retry', tries: 1 } }, now), [id]);
+  assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at, reconcile: 'retry', tries: 6 } }, now), []);
+  assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at, reconcile: 'done', tries: 1 } }, now), []);
+  assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at } }, now), []);
+});

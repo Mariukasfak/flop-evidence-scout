@@ -9,7 +9,7 @@
 import { u8aToHex } from '@polkadot/util';
 import { decodeAddress } from '@polkadot/util-crypto';
 import { connect, networkConfig, agentSigner, opt } from './net.mjs';
-import { findOpened, blockBefore } from './settle-find.mjs';
+import { findOpened, blockBefore, withHistory } from './settle-find.mjs';
 
 const args = process.argv.slice(2);
 const agent = opt(args, 'agent', '');
@@ -22,17 +22,16 @@ if (!['scout', 'scribe'].includes(agent) || !miner || !Number.isFinite(since) ||
 let found = null;
 // The public RPC drops connections often (1006); a dropped lookup is tried again, three times in all.
 for (let attempt = 1; attempt <= 3 && !found; attempt++) {
-  let api = null;
   try {
     const agentHex = u8aToHex((await agentSigner(agent)).publicKey);
     const minerHex = u8aToHex(decodeAddress(miner));
-    ({ api } = await connect(networkConfig()));
-    const from = await blockBefore(api, since - 60_000);
-    const to = await blockBefore(api, Math.min(Date.now(), since + minutes * 60_000));
-    found = await findOpened(api, agentHex, minerHex, from, to);
+    found = await withHistory(() => connect(networkConfig()), async (api) => {
+      const from = await blockBefore(api, since - 60_000);
+      const to = await blockBefore(api, Math.min(Date.now(), since + minutes * 60_000));
+      return findOpened(api, agentHex, minerHex, from, to);
+    });
     if (found) console.log(JSON.stringify(found)); else break;
   } catch (err) { console.log(`lookup ${attempt} failed: ${err.message}`); }
-  try { await api?.disconnect(); } catch { /* next attempt connects anew */ }
 }
 console.log(`CHANNEL ${found?.channelId ?? 'none'}`);
 process.exit(0);
