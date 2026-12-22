@@ -19,12 +19,22 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: chain/package-lock.json
+
+      # The tests of chain/ import the libraries those scripts run on. Without this step every
+      # run from 2026-12-13 to 12-22 failed, and nobody looked.
+      - name: Install the chain libraries
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix chain
 
       - name: Run the test suite
         run: npm test
 
+      # These two say something of their own, so a failing test no longer skips them.
       - name: Refuse to ship a key
+        if: ${{ !cancelled() }}
         run: node scripts/check-no-secrets.mjs
 
       - name: Status board matches its source
+        if: ${{ !cancelled() }}
         run: node tools/build-facts.mjs --check
