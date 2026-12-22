@@ -57,6 +57,14 @@ export const SPEND_POLICY = Object.freeze({
   maxSmallLockFails: 4,
   smallLockShare: 0.15,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
+  // A stop on a failure count waited for a person, up to a whole night, with 70+ FLOP free. While
+  // the stuck escrow is small (smallLockShare), one more try is allowed every countRestMs instead:
+  // at 100x a failure costs ~1-2.5 FLOP, a missed refill up to 100. Hard stop at maxRestedFails.
+  countRestMs: 2 * 3600_000,
+  maxRestedFails: 8,
+  // direct-session --fast-fail (session-watch.mjs) leaves the escrow locked until fees allow a
+  // refund, so only while a session is at most this share of the free balance.
+  fastFailShare: 0.08,
   // 10 min (was 45): the failed edge is avoided or trusted on its record (avoidMiners), and the daily
   // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
   // and the pause another 45-50, so Scribe made 9 settles in 16 h with 62 FLOP idle.
@@ -70,7 +78,7 @@ export const SPEND_POLICY = Object.freeze({
   listTries: 30,
   listPollMs: 8_000,
   secondChanceMs: 2 * 3600_000,
-  inflightMs: 40 * 60_000,   // a session start younger than this without an end = still running
+  inflightMs: 50 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
   // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
   // chain fee multiplier (about 2.7 FLOP per 1x), so tensormesh miners refused a 10 FLOP open
@@ -314,6 +322,21 @@ export function costNothing(rows, fail) {
 }
 
 /**
+ * Was this failed session's open refused by the pool, so that no channel ever existed? 2026-12-22:
+ * Scribe's 0xd9d0… ("1010: Invalid Transaction: Transaction is outdated", balance unchanged) was
+ * searched for a settle on every run, up to 6 min each, while 78 FLOP waited.
+ */
+export function neverOpened(rows, fail) {
+  return fail?.event === 'failed' && /open (?:submission )?outcome unknown/.test(String(fail.error))
+    && (fail.causes ?? []).some((c) => /\b1010\b|Invalid Transaction/.test(String(c))) && costNothing(rows, fail);
+}
+
+/** May this session give up as soon as the miner failed it (SPEND_POLICY.fastFailShare)? */
+export function fastFail(sentMilli, free, policy = SPEND_POLICY) {
+  return Number(sentMilli) > 0 && Number(sentMilli) <= Number(BigInt(free) / MILLI) * policy.fastFailShare;
+}
+
+/**
  * Did this failed session's escrow come back (fee lost only), when journaled, by a later refund,
  * or as the agent's free balance shows now? freeNow (base units, optional): 2026-12-14 Scout's
  * 12 FLOP channel 0x3bf5… was journaled with the escrow still locked and closed by itself later,
@@ -358,10 +381,13 @@ export function spendGate(journal, agent, now = Date.now(), policy = SPEND_POLIC
   // its grant). Each one also puts its miner on the 24 h avoid list, so retries go elsewhere.
   const isClosed = (e) => Boolean(closed && e.channelId && closed.has(String(e.channelId).toLowerCase()));
   const costly = fails.filter((e) => !escrowReturned(mine, e, freeNow) && !isClosed(e));
-  const costlyLimit = smallLock(costly, freeNow, policy) ? Math.max(policy.maxFailsPerDay, policy.maxSmallLockFails) : policy.maxFailsPerDay;
+  const lastFail = fails[fails.length - 1];
+  const small = smallLock(costly, freeNow, policy);
+  const rested = small && fails.length < policy.maxRestedFails && lastFail && now - Date.parse(lastFail.at) >= policy.countRestMs;
+  if (rested) return { ok: true, why: `clear: ${fails.length} failures, the last over ${policy.countRestMs / 3600_000} h ago, little escrow stuck` };
+  const costlyLimit = small ? Math.max(policy.maxFailsPerDay, policy.maxSmallLockFails) : policy.maxFailsPerDay;
   if (costly.length >= costlyLimit) return { ok: false, why: `${costly.length} failed sessions in 24 h kept their escrow; a person looks first` };
   if (fails.length >= policy.maxRefundedFailsPerDay) return { ok: false, why: `${fails.length} failed sessions in 24 h; a person looks first` };
-  const lastFail = fails[fails.length - 1];
   if (lastFail && now - Date.parse(lastFail.at) < policy.failPauseMs) return { ok: false, why: `last session failed at ${lastFail.at}; pausing` };
   return { ok: true, why: 'clear' };
 }

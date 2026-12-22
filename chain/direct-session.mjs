@@ -10,6 +10,8 @@
  * --lifetime sets the force-open channel lifetime in seconds (SDK 0.7+, needs --via force).
  * The SDK default 120 s is what network#166 saw end in AttestationStale; settled
  * examples there ran 600 s.
+ * --fast-fail reports a session the miner already refused at once (session-watch.mjs) instead of
+ * waiting 30-37 min for the refund window; the escrow stays locked until auto-spend refunds it.
  * --check stops after the genesis and balance check: nothing is signed.
  *
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
@@ -37,6 +39,7 @@ import { u8aToHex } from '@polkadot/util';
 import { runDirectSession } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
+import { sessionWatch, watchedFetch } from './session-watch.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -109,7 +112,21 @@ try {
   // reserve was sized for (auto-spend feePlan: up to 400x for a late grant), so it replaces that
   // default (2026-12-12 10:22 UTC: Scout's late grant refused at 51.8x, nothing signed).
   const feeCap = maxFeeMult !== undefined ? { maxFeeMultiplierRaw: BigInt(Math.ceil(maxFeeMult * 1e6)) * 10n ** 12n } : {};
-  const r = await runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
+  let lost = null;
+  if (args.includes('--fast-fail')) {
+    const watch = sessionWatch();
+    globalThis.fetch = watchedFetch(watch, globalThis.fetch);
+    lost = new Promise((_, reject) => {
+      setInterval(() => {
+        const why = watch.dead();
+        if (why) reject(Object.assign(new Error(`miner failed the session: ${why}${watch.channelId ? ` (channel ${watch.channelId})` : ''}`), { channelId: watch.channelId }));
+      }, 5_000).unref();
+    });
+  }
+  const session = runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
+  // The loser of the race may still reject while the failure is journaled.
+  if (lost) { session.catch(() => {}); lost.catch(() => {}); }
+  const r = await (lost ? Promise.race([session, lost]) : session);
   const after = await free();
   const rc = r.receipts[0] ?? {};
   // The SDK falls back to forceSettle when the miner does not submit the cooperative settle:
@@ -132,7 +149,7 @@ try {
 } catch (err) {
   exit = 2;
   const after = await free().catch(() => null);
-  const channelId = err.channelId ? u8aToHex(err.channelId) : null;
+  const channelId = err.channelId ? (typeof err.channelId === 'string' ? err.channelId : u8aToHex(err.channelId)) : null;
   const causes = [];
   for (let c = err.cause; c && causes.length < 4; c = c.cause) causes.push(c.errors ? c.errors.map((x) => x.message).join(' | ') : c.message);
   // SDK 0.16.0 on the upgraded runtime loses every cooperative settle outcome (settle-find.mjs):

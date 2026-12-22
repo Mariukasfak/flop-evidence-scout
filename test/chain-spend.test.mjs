@@ -835,3 +835,52 @@ test('lastResortPick: a miner that settled for us first, an unknown one only lat
   assert.equal(lastResortPick(only, 3000n, { ...o, t: 21 }).miner, A);
   assert.equal(lastResortPick(both, 3000n, { ...o, soft: new Set([A, B]), avoid: new Set([A, B]), t: 30 }), null);
 });
+
+test('spendGate: a failure count rests 2 h while little escrow is stuck, never past maxRestedFails (2026-12-22)', () => {
+  const T0 = Date.parse('2026-12-22T14:00:00Z'); const flop = (n) => BigInt(Math.round(n * 1000)) * 10n ** 15n;
+  const fails = (n) => Array.from({ length: n }, (_, i) => ({ agent: 'scribe', event: 'failed', error: 'turn 0 timed out', channelId: `0x${i}`, maxFlop: String(flop(2)), at: new Date(T0 + i * 60_000).toISOString() }));
+  const at = (n, min) => T0 + (n - 1 + min) * 60_000;
+  assert.equal(spendGate(fails(4), 'scribe', at(4, 30), SPEND_POLICY, flop(75)).ok, false, 'four failures stop');
+  assert.equal(spendGate(fails(4), 'scribe', at(4, 121), SPEND_POLICY, flop(75)).ok, true, 'one more try after 2 h');
+  assert.equal(spendGate(fails(4), 'scribe', at(4, 121), SPEND_POLICY, flop(20)).ok, false, 'too much of a small balance is stuck');
+  assert.equal(spendGate(fails(8), 'scribe', at(8, 121), SPEND_POLICY, flop(200)).ok, false, 'hard stop');
+});
+
+test('neverOpened: an open the pool refused is not searched for a settle (2026-12-22, 0xd9d0…)', async () => {
+  const { neverOpened, fastFail } = await import('../chain/spend-lib.mjs');
+  const start = { agent: 'scribe', event: 'start', freeBefore: '77919159991429735626' };
+  const fail = { agent: 'scribe', event: 'failed', channelId: '0xd9', freeAfter: '77919159991429735626', error: 'open submission outcome unknown; retain the original intent and reconcile before retrying (channel 0xd9)', causes: ['Transaction outcome unconfirmed (SubmissionError, 0xed)', '1010: Invalid Transaction: Transaction is outdated'] };
+  assert.equal(neverOpened([start, fail], fail), true);
+  const paid = { ...fail, freeAfter: '74000000000000000000' };
+  assert.equal(neverOpened([start, paid], paid), false, 'the balance moved');
+  const timeout = { ...fail, causes: ['Transaction outcome unconfirmed (Timeout, 0xab)'] };
+  assert.equal(neverOpened([start, timeout], timeout), false, 'a timeout may still land');
+  assert.equal(neverOpened([], undefined), false);
+  assert.equal(fastFail(2680n, 73956770490183992085n), true);
+  assert.equal(fastFail(2618n, 5203849584879029135n), false, 'Scout keeps the SDK refund');
+});
+
+test('sessionWatch: a refused or endless session is lost at once, a verified one never', async () => {
+  const { sessionWatch, watchedFetch } = await import('../chain/session-watch.mjs');
+  const id = `0x${'ab'.repeat(32)}`; const E = 'https://edge-23.f.tensormesh.app';
+  const call = (w, path, t, ok, dur = 1000, init) => w.end(w.start(`${E}/session/${path}`, init, t), { ok, why: 'HTTP 401' }, t + dur);
+  let w = sessionWatch();
+  assert.equal(w.start('https://flop.tensormesh.app/api/miners', undefined, 0), null);
+  assert.equal(w.dead(1e9), null, 'no session call yet: the open or the acknowledgement is the SDK\'s to judge');
+  call(w, 'info', 0, false); call(w, 'info', 1500, true); // the first one only fetches the challenge
+  call(w, 'open', 3000, true, 1000, { body: JSON.stringify({ channelId: id }) });
+  assert.equal(w.channelId, id);
+  w.start(`${E}/session/turn`, {}, 5000);
+  assert.equal(w.dead(5000 + 255_000), null, 'the SDK allows 255 s');
+  assert.match(w.dead(5000 + 331_000), /no verified answer/);
+  w.start(`${E}/session/ack`, {}, 200_000);
+  assert.equal(w.dead(1e9), null, 'verified: the SDK settles');
+  w = sessionWatch(); call(w, 'turn', 0, false);
+  assert.equal(w.dead(60_000), null, 'time for a retry');
+  assert.match(w.dead(92_000), /turn failed: HTTP 401/);
+  w = sessionWatch();
+  await assert.rejects(watchedFetch(w, async () => { throw new Error('aborted'); })(`${E}/session/open`, {}), /aborted/);
+  assert.match(w.dead(Date.now() + 91_000), /open failed: aborted/);
+  const res = { ok: true, status: 200 };
+  assert.equal(await watchedFetch(w, async () => res)(`${E}/session/ack`, {}), res);
+});
