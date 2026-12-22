@@ -127,7 +127,8 @@ try {
         const s = refundState(); s[id] = { ...(st === 'closed' ? { tries: s[id]?.tries ?? 0 } : {}), status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }
-      if (st === 'notdue') (due4refund[a] ??= []).push(journal().find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id)?.maxFlop ?? 0);
+      // No status: the refund was sent but not confirmed in time (0x3b673f4f, 2026-12-22 20:50 UTC).
+      if (st === 'notdue' || st === null) (due4refund[a] ??= []).push(journal().find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id)?.maxFlop ?? 0);
       if (!check && st === 'dear') {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString(), mult: feesNow, blocked: blocked.length > 0 };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
