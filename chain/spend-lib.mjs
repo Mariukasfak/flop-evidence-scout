@@ -585,7 +585,7 @@ export function refundDecision({ call, mult, escrow, free, blocked = false, quot
  * state: flop-refund-state.json, { [channelId]: { status, at } }; 'settling' is kept past lookbackMs.
  */
 export function refundCandidates(journal, agent, state = {}, now = Date.now(), policy = REFUND_POLICY) {
-  const out = [];
+  const out = []; const size = {};
   for (const e of journal) {
     const posted = isPostedSettle(e);
     if (e.agent !== agent || !(e.event === 'failed' || posted) || !/^0x[0-9a-f]{64}$/i.test(String(e.channelId ?? ''))) continue;
@@ -600,9 +600,11 @@ export function refundCandidates(journal, agent, state = {}, now = Date.now(), p
     if ((s?.status === 'closed' && !recheck) || s?.status === 'refunded') continue;
     if (s?.status === 'failed' && now - Date.parse(s.at) < policy.retryAfterFailMs) continue;
     if (s?.status === 'settling' && now - Date.parse(s.at) < policy.settlingRestMs) continue;
-    out.push(id);
+    out.push(id); size[id] = Number(e.maxFlop) || 0;
   }
-  return out;
+  // The largest escrow first: on 2026-12-22 fees dipped to 74x, 14 channels of 0.6-2.7 FLOP were
+  // looked at again, and the 12 FLOP one, due for 9 minutes, came last after 7 more.
+  return out.sort((a, b) => size[b] - size[a]);
 }
 
 /**

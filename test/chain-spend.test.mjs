@@ -783,6 +783,13 @@ test('a closed channel is asked about again until settle-reconcile knows how it 
   assert.deepEqual(refundCandidates(j, 'scout', { [id]: { status: 'closed', at } }, now), []);
 });
 
+test('refundCandidates: the largest escrow is looked at first (2026-12-22)', async () => {
+  const { refundCandidates } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-22T20:55:00Z');
+  const row = (c, x) => ({ at: '2026-12-22T19:00:00Z', agent: 'scribe', event: 'failed', channelId: `0x${c.repeat(64)}`, maxFlop: String(BigInt(Math.round(x * 1000)) * MILLI), error: 'turn 0 timed out' });
+  assert.deepEqual(refundCandidates([row('a', 1.86), row('b', 0.6), row('c', 12), row('d', 1.86)], 'scribe', {}, now).map((id) => id[2]), ['c', 'a', 'd', 'b']);
+});
+
 test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (2026-12-21)', async () => {
   const { growthPolicy, sessionEscrow } = await import('../chain/spend-lib.mjs');
   const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
