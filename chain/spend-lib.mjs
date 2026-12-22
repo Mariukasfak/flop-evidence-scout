@@ -521,8 +521,8 @@ export function refundCandidates(journal, agent, state = {}, now = Date.now(), p
 
 /**
  * Which refund candidates to look at now. Each look is a process with its own RPC connection.
- * 2026-12-22: 19 looks at an unchanged 100x took 6-8 minutes of every run before a session could
- * start, and the public RPC was dropping our sockets meanwhile. A channel found 'dear' rests while
+ * 2026-12-22: 19 looks at an unchanged 100x took about 2 minutes of every run (6-7 s each) and as
+ * many connections to a public RPC that drops our sockets. A channel found 'dear' rests while
  * the multiplier stays above dearFallShare of the one it was refused at and 'blocked' is the same.
  * After dearRestMs it is looked at anyway (a late settle, a new balance), the longest unseen
  * first, dearLooksPerRun a run. Multiplier unknown now or then: looked at, as before.
