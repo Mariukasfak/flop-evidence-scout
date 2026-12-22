@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -104,10 +104,16 @@ try {
   // Refunds first (spend-lib REFUND_POLICY): a stuck channel of ours is refunded when its fee is
   // cheap against the escrow and the free balance can pay it; what comes back is spent below.
   // channel-timeout --auto decides on chain and says REFUND_STATUS; closed, failed and settling are remembered.
+  // At unchanged fees a channel found too dear is skipped (spend-lib dearLooks).
+  let feesNow = NaN;
+  try { feesNow = (await read(agents[0])).mult; } catch { /* unknown: every channel is looked at */ }
   for (const a of agents) {
     // An overdue grant blocks the next claim until a paid settle: its refund may cost more.
     const blocked = grantOverdue(claimState(), journal(), a).overdue ? ['--blocked'] : [];
-    for (const id of refundCandidates(journal(), a, refundState())) {
+    const candidates = refundCandidates(journal(), a, refundState());
+    const looks = dearLooks(candidates, refundState(), { mult: feesNow, blocked: blocked.length > 0 });
+    if (looks.length < candidates.length) console.log(`${a}: ${candidates.length - looks.length} stuck channels still too dear to refund at ${feesNow.toFixed(1)}x; not asked again`);
+    for (const id of looks) {
       const r = spawnSync(process.execPath, ['channel-timeout.mjs', '--agent', a, '--channel', id, '--auto', ...blocked, ...(check ? [] : ['--send'])],
         { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 5 * 60_000 });
       const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
@@ -116,6 +122,10 @@ try {
       console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
       if (!check && ['closed', 'failed', 'refunded', 'settling'].includes(st)) {
         const s = refundState(); s[id] = { ...(st === 'closed' ? { tries: s[id]?.tries ?? 0 } : {}), status: st, at: new Date().toISOString() };
+        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+      }
+      if (!check && st === 'dear') {
+        const s = refundState(); s[id] = { status: st, at: new Date().toISOString(), mult: feesNow, blocked: blocked.length > 0 };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }
       // Closed without our refund: the miner settled late (2026-12-17 Scout 0x3f968289… settled at

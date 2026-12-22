@@ -629,6 +629,26 @@ test('refundCandidates: failed channels not refunded, not seen closed, failed re
   assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'failed', at: '2026-12-15T00:30:00Z' } }, now), [B], 'failed 6.5 h ago: tries again');
   assert.deepEqual(refundCandidates([...j, j[3]], 'scout', {}, now), [A], 'one look per channel');
 });
+test('dearLooks: a channel too dear to refund rests until fees fall, blocked changes or an hour passes', async () => {
+  const { dearLooks, refundCandidates } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-22T12:00:00Z');
+  const id = (b) => '0x' + b.repeat(32);
+  const ids = ['a1', 'a2', 'a3', 'a4'].map(id);
+  const dear = (at, more = {}) => ({ status: 'dear', at, mult: 100, blocked: false, ...more });
+  const fresh = Object.fromEntries(ids.map((i) => [i, dear('2026-12-22T11:50:00Z')]));
+  assert.deepEqual(dearLooks(ids, {}, { mult: 100 }, now), ids, 'never seen: looked at');
+  assert.deepEqual(dearLooks(ids, fresh, { mult: 99.8 }, now), [], 'same fees: rest');
+  assert.deepEqual(dearLooks(ids, fresh, { mult: 89 }, now), ids, 'fees fell more than a tenth');
+  assert.deepEqual(dearLooks(ids, fresh, { mult: 100, blocked: true }, now), ids, 'an overdue grant may pay more');
+  assert.deepEqual(dearLooks(ids, fresh, { mult: NaN }, now), ids, 'fees unknown: as before');
+  assert.deepEqual(dearLooks(ids, { ...fresh, [id('a2')]: dear('2026-12-22T11:50:00Z', { mult: null }) }, { mult: 100 }, now), [id('a2')], 'recorded without a multiplier');
+  const old = { [id('a1')]: dear('2026-12-22T10:30:00Z'), [id('a2')]: dear('2026-12-22T10:10:00Z'), [id('a3')]: dear('2026-12-22T10:20:00Z'), [id('a4')]: dear('2026-12-22T11:30:00Z') };
+  assert.deepEqual(dearLooks(ids, old, { mult: 100 }, now), [id('a2'), id('a3')], 'after an hour, two a run, longest unseen first');
+  assert.deepEqual(dearLooks(ids, { ...fresh, [id('a3')]: { status: 'closed', reconcile: 'retry', tries: 1 } }, { mult: 100 }, now), [id('a3')], 'other states are not held back');
+  const j = [{ at: '2026-12-22T11:00:00Z', agent: 'scout', event: 'failed', channelId: id('a1') }];
+  assert.deepEqual(refundCandidates(j, 'scout', fresh, now), [id('a1')], 'a dear channel stays a candidate');
+});
+
 test('a failure whose channel is closed on chain kept no escrow (2026-12-15 Scribe)', () => {
   const now = Date.parse('2026-12-16T07:30:00Z');
   const B = 46099843388206179013n;

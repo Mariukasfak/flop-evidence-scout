@@ -448,6 +448,10 @@ export const REFUND_POLICY = Object.freeze({
   retryAfterFailMs: 6 * 3600_000,
   lookbackMs: 14 * 24 * 3600_000,
   reconcileTries: 6,                    // runs that ask how a closed channel ended before giving up
+  // A channel found too dear is not asked again while fees stand where they stood (dearLooks).
+  dearRestMs: 3600_000,
+  dearFallShare: 0.9,
+  dearLooksPerRun: 2,
   settlingRestMs: 3600_000,             // inside its challenge window: one look an hour
   postedLookbackMs: 45 * 24 * 3600_000   // forced settlements: the challenge window alone is 604,800 blocks
 });
@@ -503,6 +507,26 @@ export function refundCandidates(journal, agent, state = {}, now = Date.now(), p
     out.push(id);
   }
   return out;
+}
+
+/**
+ * Which refund candidates to look at now. Each look is a process with its own RPC connection.
+ * 2026-12-22: 19 looks at an unchanged 100x took 6-8 minutes of every run before a session could
+ * start, and the public RPC was dropping our sockets meanwhile. A channel found 'dear' rests while
+ * the multiplier stays above dearFallShare of the one it was refused at and 'blocked' is the same.
+ * After dearRestMs it is looked at anyway (a late settle, a new balance), the longest unseen
+ * first, dearLooksPerRun a run. Multiplier unknown now or then: looked at, as before.
+ */
+export function dearLooks(ids, state = {}, { mult, blocked = false } = {}, now = Date.now(), policy = REFUND_POLICY) {
+  const rests = (id) => {
+    const s = state[id];
+    return s?.status === 'dear' && Boolean(s.blocked) === Boolean(blocked) && Number(s.mult) > 0
+      && Number(mult) > 0 && Number(mult) >= Number(s.mult) * policy.dearFallShare;
+  };
+  const at = (id) => Date.parse(state[id].at) || 0;
+  const again = new Set(ids.filter((id) => rests(id) && now - at(id) >= policy.dearRestMs)
+    .sort((a, b) => at(a) - at(b)).slice(0, policy.dearLooksPerRun));
+  return ids.filter((id) => !rests(id) || again.has(id));
 }
 
 /**
