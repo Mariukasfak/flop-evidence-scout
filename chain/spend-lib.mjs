@@ -179,9 +179,19 @@ export function grantOverdue(claimState, journal, agent, now = Date.now(), polic
   const settledAfter = journal.some((e) => e.agent === agent && isPaidSettle(e) && Date.parse(e.at) > funded);
   if (settledAfter) return { overdue: false, why: 'grant already spent' };
   const waited = now - funded;
-  if (waited < policy.urgentAfterMs) return { overdue: false, why: `grant waiting ${(waited / 3600_000).toFixed(1)} h` };
+  if (waited < policy.urgentAfterMs) return { overdue: false, unspent: true, why: `grant waiting ${(waited / 3600_000).toFixed(1)} h` };
   const late = waited >= policy.lateAfterMs;
-  return { overdue: true, late, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent${late ? ' (late)' : ''}` };
+  return { overdue: true, unspent: true, late, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent${late ? ' (late)' : ''}` };
+}
+
+/**
+ * Who goes first in a run: an overdue grant, then a grant without a paid settle yet (without one
+ * the next claim is refused), then the given order. 2026-12-22: Scribe, already safe with two
+ * settles, had up to 8 sessions in a run ahead of Scout, whose new grant had none.
+ */
+export function agentOrder(agents, claimState, journal, now = Date.now(), policy = SPEND_POLICY) {
+  const rank = (a) => { const g = grantOverdue(claimState, journal, a, now, policy); return g.overdue ? 0 : g.unspent ? 1 : 2; };
+  return [...agents].sort((x, y) => rank(x) - rank(y));
 }
 
 /**

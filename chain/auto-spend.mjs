@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -141,14 +141,12 @@ try {
     }
   }
   const free = {};
-  // An agent with an overdue grant goes first: one 8-minute wait for a dip fills a run, and a
+  // An agent whose grant has no paid settle yet goes first (spend-lib agentOrder), an overdue one before all: one 8-minute wait for a dip fills a run, and a
   // fresh grant waiting for 40x must not starve the overdue one behind it.
-  const states = claimState(); const j0 = journal();
-  agents.sort((x, y) => Number(grantOverdue(states, j0, y).overdue) - Number(grantOverdue(states, j0, x).overdue));
 
   // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
   // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
-  const queue = [...agents];
+  const queue = agentOrder(agents, claimState(), journal());
   const ran = {};
   while (queue.length) {
     const a = queue.shift();

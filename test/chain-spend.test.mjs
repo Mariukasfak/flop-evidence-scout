@@ -629,6 +629,19 @@ test('refundCandidates: failed channels not refunded, not seen closed, failed re
   assert.deepEqual(refundCandidates(j, 'scribe', { [B]: { status: 'failed', at: '2026-12-15T00:30:00Z' } }, now), [B], 'failed 6.5 h ago: tries again');
   assert.deepEqual(refundCandidates([...j, j[3]], 'scout', {}, now), [A], 'one look per channel');
 });
+test('agentOrder: the agent whose grant has no paid settle yet goes first (2026-12-22 Scout)', async () => {
+  const { agentOrder } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-22T13:00:00Z');
+  const cs = { scout: { result: 'funded', doneAt: '2026-12-22T10:01:59Z' }, scribe: { result: 'funded', doneAt: '2026-12-22T10:11:04Z' } };
+  const paid = (agent, at) => ({ at, agent, event: 'settled', minerPaid: '2023000000000000000' });
+  const both = ['scribe', 'scout'];
+  assert.deepEqual(agentOrder(both, cs, [], now), both, 'both unspent: the given order');
+  assert.deepEqual(agentOrder(both, cs, [paid('scribe', '2026-12-22T12:29:18Z')], now), ['scout', 'scribe']);
+  assert.deepEqual(agentOrder(both, cs, [paid('scribe', '2026-12-22T12:29:18Z'), paid('scout', '2026-12-22T12:40:00Z')], now), both, 'both safe');
+  assert.deepEqual(agentOrder(both, { ...cs, scout: { result: 'funded', doneAt: '2026-12-22T05:00:00Z' } }, [], now), ['scout', 'scribe'], 'overdue before unspent');
+  assert.deepEqual(agentOrder(['scribe'], cs, [], now), ['scribe']);
+});
+
 test('dearLooks: a channel too dear to refund rests until fees fall, blocked changes or an hour passes', async () => {
   const { dearLooks, refundCandidates } = await import('../chain/spend-lib.mjs');
   const now = Date.parse('2026-12-22T12:00:00Z');
