@@ -331,6 +331,17 @@ export function neverOpened(rows, fail) {
     && (fail.causes ?? []).some((c) => /\b1010\b|Invalid Transaction/.test(String(c))) && costNothing(rows, fail);
 }
 
+/**
+ * Did the agent's latest session, started at or after since, end before anything was submitted
+ * (an offer that expired between the list and the open)? Another miner may be tried at once:
+ * 2026-12-22 16:14 UTC edge-45's stale offer ended a whole run with 72 FLOP free, nothing signed.
+ */
+export function nothingSubmitted(journal, agent, since) {
+  const last = journal.filter((e) => e.agent === agent).at(-1);
+  return last?.event === 'failed' && last.channelId === null && /No channel was submitted/.test(String(last.error))
+    && Date.parse(last.at) >= since && costNothing(journal, last);
+}
+
 /** May this session give up as soon as the miner failed it (SPEND_POLICY.fastFailShare)? */
 export function fastFail(sentMilli, free, policy = SPEND_POLICY) {
   return Number(sentMilli) > 0 && Number(sentMilli) <= Number(BigInt(free) / MILLI) * policy.fastFailShare;

@@ -884,3 +884,15 @@ test('sessionWatch: a refused or endless session is lost at once, a verified one
   const res = { ok: true, status: 200 };
   assert.equal(await watchedFetch(w, async () => res)(`${E}/session/ack`, {}), res);
 });
+
+test('nothingSubmitted: an expired offer lets the run try another miner (2026-12-22)', async () => {
+  const { nothingSubmitted } = await import('../chain/spend-lib.mjs');
+  const t = Date.parse('2026-12-22T16:14:30Z');
+  const start = { at: '2026-12-22T16:14:38Z', agent: 'scribe', event: 'start', freeBefore: '72' };
+  const fail = { at: '2026-12-22T16:14:42Z', agent: 'scribe', event: 'failed', channelId: null, freeAfter: '72', error: 'no live signed offer matches the miner, model, escrow and duration; verify the offer source or wait for fresh terms. No channel was submitted' };
+  assert.equal(nothingSubmitted([start, fail], 'scribe', t), true);
+  assert.equal(nothingSubmitted([start, fail], 'scribe', t + 60_000), false, 'an older failure');
+  assert.equal(nothingSubmitted([start, { ...fail, freeAfter: '70' }], 'scribe', t), false, 'a fee was paid');
+  assert.equal(nothingSubmitted([start, { ...fail, channelId: '0x1' }], 'scribe', t), false);
+  assert.equal(nothingSubmitted([], 'scribe', t), false);
+});

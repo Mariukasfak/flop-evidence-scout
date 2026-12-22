@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, fastFail, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -155,6 +155,7 @@ try {
   // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
   const queue = agentOrder(agents, claimState(), journal());
   const ran = {};
+  const again = {};
   while (queue.length) {
     const a = queue.shift();
     const now = await read(a);
@@ -299,6 +300,7 @@ try {
     fs.writeFileSync(promptPath, buildPrompt(j));
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
+    const began = Date.now();
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
@@ -322,7 +324,11 @@ try {
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
     // One agent at a time: after anything but a settle the other agent waits for the next run,
     // so a path that just broke costs one open fee, not two.
-    if (r.status !== 0) { exit = 2; break; }
+    if (r.status !== 0) {
+      // Nothing was submitted: the miner is on the avoid list now, so the next pick is another one.
+      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; queue.unshift(a); continue; }
+      exit = 2; break;
+    }
     ran[a] = (ran[a] ?? 0) + 1;
     if (ran[a] < SPEND_POLICY.maxSessionsPerRun) queue.unshift(a);
   }
