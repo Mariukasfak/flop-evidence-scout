@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -108,6 +108,7 @@ try {
   // channel-timeout --auto decides on chain and says REFUND_STATUS; closed, failed and settling are remembered.
   // At unchanged fees a channel found too dear is skipped (spend-lib dearLooks).
   let feesNow = NaN;
+  const due4refund = {}; // escrows of stuck channels still inside their window, per agent (refundHold)
   try { feesNow = (await read(agents[0])).mult; } catch { /* unknown: every channel is looked at */ }
   for (const a of agents) {
     // An overdue grant blocks the next claim until a paid settle: its refund may cost more.
@@ -126,6 +127,7 @@ try {
         const s = refundState(); s[id] = { ...(st === 'closed' ? { tries: s[id]?.tries ?? 0 } : {}), status: st, at: new Date().toISOString() };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
       }
+      if (st === 'notdue') (due4refund[a] ??= []).push(journal().find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id)?.maxFlop ?? 0);
       if (!check && st === 'dear') {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString(), mult: feesNow, blocked: blocked.length > 0 };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
@@ -178,21 +180,27 @@ try {
     }
     const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
+    const hold = refundHold(due4refund[a] ?? [], mult);
+    if (hold > 0n) { plan.reserveMilli += hold; plan.why += `, ${Number(hold) / 1000} kept for a refund due soon`; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const avoid = avoidMiners(j, Date.now(), SPEND_POLICY);
     const why = [];
+    const grown = growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan });
+    // Miners are asked only for sessions up to the ceiling: one that wants more is passed over.
+    const ceiling = sessionCeiling(grown, { overdue: due.overdue });
+    const reach = escrow < ceiling ? escrow : ceiling;
     const ask = async (models) => {
       for (const model of models) {
         try {
           // The picker names one edge by load; one we avoid (failed us in 24 h) is asked again a
           // few seconds later (2026-12-17: whole runs skipped while it kept naming edge-11).
-          let r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          let r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(reach) / 1000}`, 20_000);
           for (let t = 1; t < SPEND_POLICY.pickTries && r.status === 200 && avoid.has(r.body?.miner); t++) {
             await new Promise((ok) => setTimeout(ok, 5_000));
-            r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+            r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(reach) / 1000}`, 20_000);
           }
-          const c = checkPick(r.body, escrow, avoid);
+          const c = checkPick(r.body, reach, avoid);
           // The picker's own minimum sizes the session: a force open below it is never
           // acknowledged (2026-12-11/12: four 2 FLOP opens against a 4.4 FLOP minimum timed out).
           if (r.status === 200 && c.ok) return { ...r.body, via: 'force', operator: true, minMilli: BigInt(Math.ceil(Number(r.body.min_escrow_flop) * 1000)), maxTokens: r.body.max_tokens };
@@ -216,7 +224,7 @@ try {
           });
           const proof = res.ok ? await res.json() : null;
           const offers = (await getJson(`${MAILBOX}?miner=${op.miner}`, 20_000)).body;
-          const c = checkFallback(op, { proof, offers }, escrow, avoid);
+          const c = checkFallback(op, { proof, offers }, reach, avoid);
           if (c.ok) return { miner: op.miner, endpoint: op.endpoint, model: op.model, via: 'force', operator: false, minMilli: c.minMilli };
           why.push(`${op.source}: ${c.why}`);
         } catch (err) { why.push(`${op.source}: ${err.message}`); }
@@ -228,13 +236,13 @@ try {
     const askOffer = async (models) => {
       for (const model of models) {
         try {
-          const refusal = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(escrow) / 1000}`, 20_000);
+          const refusal = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(reach) / 1000}`, 20_000);
           const minF = Number(refusal.body?.min_escrow_flop);
           const askFlop = Number.isFinite(minF) && minF > 0 && minF <= SPEND_POLICY.offerPickMaxFlop ? minF : SPEND_POLICY.offerPickFlop;
           const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${askFlop}`, 20_000);
           if (r.status !== 200 || !r.body?.miner) { why.push(`${model} offer lane: ${r.status} ${String(r.body?.error ?? 'no edge').slice(0, 120)}`); continue; }
           const offers = (await getJson(`${TM_OFFERS}?miner=${r.body.miner}`, 20_000)).body;
-          const c = checkOfferPick(r.body, offers, escrow, avoid);
+          const c = checkOfferPick(r.body, offers, reach, avoid);
           if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli, maxTokens: r.body.max_tokens };
           why.push(`${model} offer lane: ${c.why}`);
         } catch (err) { why.push(`${model} offer lane: ${err.message}`); }
@@ -244,11 +252,11 @@ try {
     // Other edges from tensormesh's own miner list (spend-lib listCandidates), on their signed offers.
     const askList = async () => {
       try {
-        const cands = listCandidates((await getJson(MINERS, 20_000)).body, escrow, avoid);
+        const cands = listCandidates((await getJson(MINERS, 20_000)).body, reach, avoid);
         if (!cands.length) { why.push('tensormesh miner list: no ready edge we do not avoid within escrow'); return null; }
         for (const m of cands) {
           const offers = (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body;
-          const c = checkOfferPick(m, offers, escrow, avoid);
+          const c = checkOfferPick(m, offers, reach, avoid);
           if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli };
           why.push(`tensormesh list ${m.endpoint.replace(/^https:\/\//, '').split('.')[0]}: ${c.why}`);
         }
@@ -263,7 +271,7 @@ try {
       let last = `proven miners (${proven.length}): none ready within escrow or all avoided`;
       for (let t = 1; ; t++) {
         try {
-          const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, escrow, proven, avoid);
+          const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, reach, proven, avoid);
           if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
         } catch (err) { last = `proven miners: ${err.message}`; }
         if (check || t >= SPEND_POLICY.provenTries || proven.every((m) => avoid.has(m))) break;
@@ -279,7 +287,7 @@ try {
       for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
         try {
           const body = (await getJson(MINERS, 20_000)).body;
-          const m = lastResortPick(body, escrow, { proven: provenMiners(j), avoid, soft, t });
+          const m = lastResortPick(body, reach, { proven: provenMiners(j), avoid, soft, t });
           if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
         } catch { /* next look */ }
         if (t < SPEND_POLICY.listTries) await new Promise((ok) => setTimeout(ok, SPEND_POLICY.listPollMs));
@@ -290,7 +298,8 @@ try {
     const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
-    const part = sessionEscrow(escrow, pick.minMilli ?? 0n, growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan }), plan.openMilli);
+    const whole = sessionEscrow(escrow, pick.minMilli ?? 0n, grown, plan.openMilli);
+    const part = whole < reach ? whole : reach;
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
     console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;

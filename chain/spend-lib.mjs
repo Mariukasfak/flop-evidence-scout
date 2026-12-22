@@ -46,6 +46,9 @@ export const SPEND_POLICY = Object.freeze({
   refillCapMilli: 100_000n,  // faucet /limits rolling24HourCapFlop
   refillMultiplier: 2n,      // faucet /limits refillSpendMultiplier
   sessionLossPct: 220n,      // a settled session's overhead in % of its open fee: the open plus half a failure (~2.2 FLOP at 100x)
+  // A miner's own minimum may raise a session to twice the planned size, never less than this
+  // (sessionCeiling); a dearer lane is passed over and the next one asked.
+  ceilingMilli: 5000n,
   maxSessionsPerRun: 8,
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
@@ -340,6 +343,33 @@ export function nothingSubmitted(journal, agent, since) {
   const last = journal.filter((e) => e.agent === agent).at(-1);
   return last?.event === 'failed' && last.channelId === null && /No channel was submitted/.test(String(last.error))
     && Date.parse(last.at) >= since && costNothing(journal, last);
+}
+
+/**
+ * The largest session (milli) worth opening for this plan (growthPolicy's result): twice the planned
+ * size, at least ceilingMilli. 2026-12-22 20:04 UTC: Scribe had 3.6 FLOP left to settle for a full
+ * refill and was sending 1.86 a session, when tensormesh edge-45's signed offer asked for 8 FLOP;
+ * sessionEscrow gave it all 12, the open's outcome was lost and 12 of 16.5 FLOP were locked. A paid
+ * session earns its G_n at any escrow, so that money buys four small ones instead. An overdue grant
+ * takes any miner that will settle: no ceiling.
+ */
+export function sessionCeiling(plan, { overdue = false } = {}, policy = SPEND_POLICY) {
+  if (overdue) return policy.capMilli;
+  const twice = 2n * plan.sessionMilli;
+  const top = twice > policy.ceilingMilli ? twice : policy.ceilingMilli;
+  return top < policy.capMilli ? top : policy.capMilli;
+}
+
+/**
+ * FLOP (milli) to keep free for a refund that comes due soon: the timeout fee, when one of these
+ * channels (escrows in base units, still inside their window) is large enough to be refunded at
+ * this multiplier. 2026-12-22: 12 FLOP locked with 3.37 free; one more failed session would have
+ * left less than the 1.53 FLOP fee that brings them back. Refunds pay for one another, so one fee.
+ */
+export function refundHold(escrows, mult, policy = REFUND_POLICY) {
+  const fee = refundFeeMilli('timeout', mult, policy);
+  if (fee === null) return 0n;
+  return escrows.some((e) => { try { return Number(BigInt(e) / MILLI) * policy.maxShare >= Number(fee); } catch { return false; } }) ? fee : 0n;
 }
 
 /** May this session give up as soon as the miner failed it (SPEND_POLICY.fastFailShare)? */

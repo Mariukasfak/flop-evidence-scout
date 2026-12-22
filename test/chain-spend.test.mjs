@@ -896,3 +896,38 @@ test('nothingSubmitted: an expired offer lets the run try another miner (2026-12
   assert.equal(nothingSubmitted([start, { ...fail, channelId: '0x1' }], 'scribe', t), false);
   assert.equal(nothingSubmitted([], 'scribe', t), false);
 });
+
+test('sessionCeiling: a dear lane does not swallow a grant that is spent in small sessions (2026-12-22)', async () => {
+  const { sessionCeiling, growthPolicy, checkOfferPick } = await import('../chain/spend-lib.mjs');
+  const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
+  const plan = feePlan(100);
+  const claimState = { scribe: { lastFundedAt: '2026-12-22T10:11:04Z' }, scout: { lastFundedAt: '2026-12-22T10:01:59Z' } };
+  const paid = [{ agent: 'scribe', event: 'settled', at: '2026-12-22T18:40:31Z', maxFlop: String(F(46.38)), minerPaid: String(F(39.43)) }];
+  // Scribe at 20:04 UTC: 16.54 free, 3.62 to go; edge-45's offer asked for 8 FLOP.
+  const top = sessionCeiling(growthPolicy({ claimState, journal: paid, agent: 'scribe', free: F(16.537), plan }));
+  assert.equal(top, 5000n);
+  const miner = '5EjWy4fHSfN8Xs2JB8EHp7CBaWcoZP92Xoot7gbExXtbCopu';
+  const pick = { miner, endpoint: 'https://edge-45.f.tensormesh.app', model: 'qwen/qwen3-14b' };
+  const offers = { data: [{ offer: { miner, minEscrow: String(F(8)) } }] };
+  assert.equal(checkOfferPick(pick, offers, 12000n).ok, true);
+  assert.equal(checkOfferPick(pick, offers, top).ok, false);
+  // A small grant that must grow in few large sessions keeps its size.
+  const scout = growthPolicy({ claimState, journal: [], agent: 'scout', free: F(11.7), plan });
+  assert.equal(sessionCeiling(scout) >= 2n * scout.sessionMilli, true);
+  // A full refill earned: small sessions, but a 4.4 FLOP minimum still works.
+  assert.equal(sessionCeiling({ ...SPEND_POLICY }) >= 4400n, true);
+  assert.equal(sessionCeiling({ ...SPEND_POLICY }, { overdue: true }), SPEND_POLICY.capMilli);
+});
+
+test('refundHold: the fee that brings a large escrow back is not spent on another session (2026-12-22)', async () => {
+  const { refundHold, refundFeeMilli } = await import('../chain/spend-lib.mjs');
+  const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
+  const fee = refundFeeMilli('timeout', 100);
+  assert.equal(refundHold([String(F(12))], 100), fee);
+  assert.equal(refundHold([String(F(12)), String(F(12))], 100), fee);
+  assert.equal(refundHold([String(F(1.86))], 100), 0n); // too dear to refund anyway
+  assert.equal(refundHold([], 100), 0n);
+  assert.equal(refundHold([undefined, 0], 100), 0n);
+  assert.equal(refundHold([String(F(12))], NaN), 0n);
+  assert.equal(escrowMilli(F(3.37), SPEND_POLICY, feePlan(100).reserveMilli + fee), null);
+});
