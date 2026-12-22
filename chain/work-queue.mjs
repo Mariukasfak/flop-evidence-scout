@@ -1,0 +1,158 @@
+/**
+ * What our paid turns read. Every turn gets text nobody here has read yet, once: public issues and
+ * comments of flop-labs/network (issue-feed.mjs). The answers are notes our own checks search when a
+ * session fails. When nothing unread is left there is no job, and a session simply has fewer turns:
+ * never pad a turn and never send the same text twice.
+ *
+ * Files under data/local/work: items.jsonl (unread texts in reading order), state.json (how far they
+ * were read, and the feed's own place), notes.jsonl (answers), titles.json (issue titles).
+ * One spend run at a time holds auto-spend's lock, so the files have one writer.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const WORK_POLICY = Object.freeze({
+  // Tokens of reading per turn. A tensormesh turn has 60 s, reads about 15,000 G_n/s (some 400
+  // tokens/s on qwen3-14b) and then writes up to 384 tokens: 13,000 leaves room. The first turn is
+  // shorter: if it fails the whole session is lost, while a later one costs only itself.
+  turnTokens: 13_000,
+  firstTokens: 9_000,
+  maxTries: 2,                 // a text two miners could not read is left out
+  refillBelow: 14              // fetch more when fewer jobs than this are waiting
+});
+
+/**
+ * Tokens of a text for the Qwen tokenizers, estimated: digits are one token each, words about one
+ * per 5.5 letters with a minimum of one, everything else about two characters a token.
+ */
+export function estTokens(text) {
+  const s = String(text ?? '');
+  let n = 0;
+  for (const m of s.matchAll(/[A-Za-z]+|\d|[^\sA-Za-z\d]+|\n+/g)) {
+    const w = m[0]; const c = w.charCodeAt(0);
+    if ((c > 64 && c < 91) || (c > 96 && c < 123)) n += Math.max(1, w.length / 5.5);
+    else if (c > 47 && c < 58) n += 1;
+    else if (c === 10) n += 0.6;
+    else n += Math.max(1, w.length / 2);
+  }
+  return Math.ceil(n);
+}
+
+const head = (x, title) => (x.kind === 'issue'
+  ? `### Issue ${x.issue} (${String(x.at).slice(0, 10)}, ${x.state ?? 'open'}): ${x.title ?? ''}`
+  : `### Comment on issue ${x.issue}${title ? ` "${title}"` : ''} (${String(x.at).slice(0, 10)}, by a ${x.by})`);
+
+/** The answer starts inside the first note: a completion model then goes on in that form. */
+export const ANSWER_START = '{"issue":';
+const TASK = 'You read the public issue tracker of FLOP Network, a testnet where agents escrow FLOP and pay miners for inference in compute channels. Our two agents buy inference there. Below are messages from the tracker. Note what helps such a buyer: a failure and its cause, a fix or workaround, an official answer, a limit, fee or price, a miner that serves outside agents. Skip greetings, hardware lists and validator seats.';
+
+/** Reading items as one prompt. */
+export function workPrompt(items, titles = {}) {
+  const nums = [...new Set(items.map((x) => x.issue))].join(', ');
+  return [TASK, '', ...items.flatMap((x) => [head(x, titles[x.issue]), x.text, '']),
+    `NOTES on issues ${nums}. One JSON object per line, at most 12 lines, only what a buyer can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "miner"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
+    ANSWER_START].join('\n');
+}
+
+/** The notes of an answer to workPrompt: only complete lines about issues that were asked. */
+export function readNotes(answer, issues) {
+  const known = new Set(issues); const out = []; const seen = new Set();
+  for (const line of `${ANSWER_START}${answer}`.split(/\r?\n/)) {
+    if (/^\s*END\b/.test(line)) break;
+    let o; try { o = JSON.parse(line.trim().replace(/,$/, '')); } catch { continue; }
+    const issue = Number(o?.issue); const note = String(o?.note ?? '').trim();
+    if (!known.has(issue) || note.length < 12 || seen.has(`${issue}|${note}`)) continue;
+    seen.add(`${issue}|${note}`);
+    out.push({ issue, kind: String(o.kind ?? '').slice(0, 20), note: note.slice(0, 400) });
+  }
+  return out;
+}
+
+/**
+ * The queue over a directory. next({ tokens }) names a job without taking it; done() moves past it
+ * and keeps its notes; release() leaves it for another turn, or out after maxTries.
+ */
+export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () => new Date().toISOString() } = {}) {
+  const f = (n) => path.join(dir, n);
+  const readJson = (n, dflt) => { try { return JSON.parse(fs.readFileSync(f(n), 'utf8')); } catch { return dflt; } };
+  const writeJson = (n, v) => { fs.writeFileSync(f(`${n}.tmp`), JSON.stringify(v)); fs.renameSync(f(`${n}.tmp`), f(n)); };
+  fs.mkdirSync(dir, { recursive: true });
+  const state = () => ({ offset: 0, tries: 0, read: 0, feed: undefined, ...readJson('state.json', {}) });
+  const save = (patch) => writeJson('state.json', { ...state(), ...patch });
+
+  /** Items from a byte offset on, up to about bytes of file: [{ item, end }]. */
+  const lines = (offset, bytes = 1 << 20) => {
+    let fd; try { fd = fs.openSync(f('items.jsonl'), 'r'); } catch { return []; }
+    try {
+      const buf = Buffer.alloc(bytes); const n = fs.readSync(fd, buf, 0, bytes, offset);
+      const out = []; let at = 0;
+      for (let nl = buf.indexOf(10, at); nl >= 0 && nl < n; nl = buf.indexOf(10, at)) {
+        const end = offset + nl + 1;
+        try { out.push({ item: JSON.parse(buf.toString('utf8', at, nl)), end }); } catch { out.push({ item: null, end }); }
+        at = nl + 1;
+      }
+      return out;
+    } finally { fs.closeSync(fd); }
+  };
+
+  const api = {
+    /** The next job of at most tokens, or null when everything was read. */
+    next({ tokens = policy.turnTokens } = {}) {
+      const { offset } = state(); const titles = readJson('titles.json', {});
+      const items = []; let end = offset; let sum = 250;
+      for (const l of lines(offset)) {
+        const cost = l.item ? estTokens(l.item.text) + 40 : 0;
+        if (items.length && sum + cost > tokens) break;
+        if (l.item) { items.push(l.item); sum += cost; }
+        end = l.end;
+      }
+      if (!items.length) return null;
+      return { items, tokens: sum, offset, end, issues: [...new Set(items.map((x) => x.issue))], prompt: workPrompt(items, titles) };
+    },
+    /** Jobs waiting, estimated from the unread bytes (one token is about 3.4 of them). */
+    waiting() {
+      let size = 0; try { size = fs.statSync(f('items.jsonl')).size; } catch { /* none yet */ }
+      return Math.floor(Math.max(0, size - state().offset) / 3.4 / policy.turnTokens);
+    },
+    done(job, { answer = '', ...meta } = {}) {
+      const s = state();
+      if (s.offset !== job.offset) { log('the queue moved on meanwhile; this answer is kept, its place is not'); } else save({ offset: job.end, tries: 0, read: s.read + job.items.length });
+      const notes = readNotes(answer, job.issues);
+      fs.appendFileSync(f('notes.jsonl'), `${JSON.stringify({ at: now(), ...meta, issues: job.issues, notes, ...(notes.length ? {} : { raw: String(answer).slice(0, 1500) }) })}\n`);
+      return notes.length;
+    },
+    release(job, why, { failed = false } = {}) {
+      if (!failed) return;
+      const s = state(); if (s.offset !== job.offset) return;
+      if (s.tries + 1 >= policy.maxTries) { log(`issues ${job.issues.join(', ')} left out after ${s.tries + 1} failed turns (${String(why).slice(0, 100)})`); save({ offset: job.end, tries: 0 }); } else save({ tries: s.tries + 1 });
+    },
+    /** Append unread items; what was read is dropped from the file once it is most of it. */
+    add(items) {
+      if (!items.length) return 0;
+      const titles = readJson('titles.json', {});
+      for (const x of items) if (x.kind === 'issue' && x.title) titles[x.issue] = x.title;
+      writeJson('titles.json', titles);
+      const s = state();
+      if (s.offset > 4_000_000) {
+        const rest = fs.readFileSync(f('items.jsonl')).subarray(s.offset);
+        fs.writeFileSync(f('items.jsonl.tmp'), rest); fs.renameSync(f('items.jsonl.tmp'), f('items.jsonl')); save({ offset: 0 });
+      }
+      fs.appendFileSync(f('items.jsonl'), items.map((x) => `${JSON.stringify(x)}\n`).join(''));
+      return items.length;
+    },
+    feedState: () => state().feed,
+    saveFeed: (feed) => save({ feed })
+  };
+  return api;
+}
+
+/** Fetch more reading when little is left. feedRound and get come from issue-feed.mjs. */
+export async function refill(queue, feedRound, get, { policy = WORK_POLICY, rounds = 3 } = {}) {
+  const before = queue.waiting(); let added = 0; let why = `${before} jobs waiting`;
+  for (let i = 0; i < rounds && queue.waiting() < policy.refillBelow; i++) {
+    const r = await feedRound(queue.feedState(), get);
+    added += queue.add(r.items); queue.saveFeed(r.state); why = r.why;
+    if (r.why !== 'round done') break;
+  }
+  return { added, waiting: queue.waiting(), why };
+}

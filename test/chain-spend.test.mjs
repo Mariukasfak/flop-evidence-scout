@@ -22,7 +22,9 @@ test('spendGate: in-flight start, two failures a day and the pause after a failu
   assert.equal(spendGate([], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(10), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(10), agent: 'scribe', event: 'start' }], 'scout', now).ok, true);
-  assert.equal(spendGate([{ at: at(60), agent: 'scout', event: 'start' }], 'scout', now).ok, true);
+  // A session takes up to 65 min since 2026-12-22 (many turns), so a start is in flight that long.
+  assert.equal(spendGate([{ at: at(60), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
+  assert.equal(spendGate([{ at: at(75), agent: 'scout', event: 'start' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(5), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(11), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
@@ -787,9 +789,9 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   const claimState = { scout: { lastFundedAt: '2026-12-21T09:30:39Z' }, scribe: { lastFundedAt: '2026-12-21T09:45:21Z' } };
   const plan = feePlan(100);
   const settle = (agent, x) => ({ at: '2026-12-21T10:00:00Z', agent, event: 'settled', minerPaid: String(F(x * 0.85)), maxFlop: String(F(x)) });
-  const size = (agent, free, journal, p = plan) => {
+  const size = (agent, free, journal, p = plan, now = Date.parse('2026-12-21T10:40:00Z')) => {
     const escrow = escrowMilli(F(free), SPEND_POLICY, p.reserveMilli);
-    return sessionEscrow(escrow, 300n, growthPolicy({ claimState, journal, agent, free: F(free), plan: p }), p.openMilli);
+    return sessionEscrow(escrow, 300n, growthPolicy({ claimState, journal, agent, free: F(free), plan: p, now }), p.openMilli);
   };
   // Scribe, 83.4 free, 1.86 settled since a 90 FLOP grant: about 15 sessions of 3.2 instead of 21 of 1.86
   const e = size('scribe', 83.4, [{ ...settle('scribe', 1.86), at: '2026-12-21T10:37:49Z' }]);
@@ -803,7 +805,12 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   assert.equal(size('scribe', 40, [settle('scribe', 50.5)]), 600n);
   // cheap fees: the normal small sessions reach the cap by number
   const cheap = feePlan(1);
-  assert.equal(size('scribe', 90, [], cheap), 600n);
+  assert.equal(size('scribe', 90, [settle('scribe', 30)], cheap), 600n);
+  // 2026-12-22: a session holds the lane for about 40 minutes, so the hours left bound the number
+  // too. 20 h before the claim 30 sessions fit, 5 h before it only 6: 50 FLOP then need 8 each.
+  const hours = (h) => Date.parse('2026-12-22T09:45:21Z') - h * 3600_000;
+  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(20)), 1646n);
+  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(5)), 7057n);
   // never above the cap, unknown grant: the old size
   assert.equal(size('scribe', 45, [settle('scribe', 1)]), 12000n);
   assert.equal(growthPolicy({ claimState: {}, journal: [], agent: 'scout', free: F(12), plan }), SPEND_POLICY);
@@ -858,6 +865,11 @@ test('neverOpened: an open the pool refused is not searched for a settle (2026-1
   assert.equal(neverOpened([], undefined), false);
   assert.equal(fastFail(2680n, 73956770490183992085n), true);
   assert.equal(fastFail(2618n, 5203849584879029135n), false, 'Scout keeps the SDK refund');
+  // 2026-12-22: at 100x that refund costs 1.53 FLOP, so waiting 37 min for it is no gain; in a fee
+  // dip, or for a large escrow, it is.
+  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 100 }), true);
+  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 16 }), false);
+  assert.equal(fastFail(12000n, 16_500_000_000_000_000_000n, { mult: 100 }), false);
 });
 
 test('sessionWatch: a refused or endless session is lost at once, a verified one never', async () => {
@@ -904,7 +916,8 @@ test('sessionCeiling: a dear lane does not swallow a grant that is spent in smal
   const claimState = { scribe: { lastFundedAt: '2026-12-22T10:11:04Z' }, scout: { lastFundedAt: '2026-12-22T10:01:59Z' } };
   const paid = [{ agent: 'scribe', event: 'settled', at: '2026-12-22T18:40:31Z', maxFlop: String(F(46.38)), minerPaid: String(F(39.43)) }];
   // Scribe at 20:04 UTC: 16.54 free, 3.62 to go; edge-45's offer asked for 8 FLOP.
-  const top = sessionCeiling(growthPolicy({ claimState, journal: paid, agent: 'scribe', free: F(16.537), plan }));
+  const now = Date.parse('2026-12-22T20:04:00Z');
+  const top = sessionCeiling(growthPolicy({ claimState, journal: paid, agent: 'scribe', free: F(16.537), plan, now }));
   assert.equal(top, 5000n);
   const miner = '5EjWy4fHSfN8Xs2JB8EHp7CBaWcoZP92Xoot7gbExXtbCopu';
   const pick = { miner, endpoint: 'https://edge-45.f.tensormesh.app', model: 'qwen/qwen3-14b' };
@@ -912,7 +925,7 @@ test('sessionCeiling: a dear lane does not swallow a grant that is spent in smal
   assert.equal(checkOfferPick(pick, offers, 12000n).ok, true);
   assert.equal(checkOfferPick(pick, offers, top).ok, false);
   // A small grant that must grow in few large sessions keeps its size.
-  const scout = growthPolicy({ claimState, journal: [], agent: 'scout', free: F(11.7), plan });
+  const scout = growthPolicy({ claimState, journal: [], agent: 'scout', free: F(11.7), plan, now });
   assert.equal(sessionCeiling(scout) >= 2n * scout.sessionMilli, true);
   // A full refill earned: small sessions, but a 4.4 FLOP minimum still works.
   assert.equal(sessionCeiling({ ...SPEND_POLICY }) >= 4400n, true);

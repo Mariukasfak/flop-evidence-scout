@@ -20,6 +20,11 @@
  * 1014047), and above its ceiling nothing is signed. direct-session.mjs logs the
  * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
  *
+ * Since 2026-12-22 a session carries up to SPEND_POLICY.sessionTurns turns (multi-turn.mjs) that
+ * read the public issue tracker, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
+ * takes about 38 min. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
+ * starts that could not end inside it.
+ *
  * Testnet only: refuses unless the network file is testnet with the pinned genesis.
  * Never prints keys. --check reads balances and the picker and signs nothing.
  */
@@ -29,6 +34,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
+import { workQueue, refill } from './work-queue.mjs';
+import { feedRound, githubGet } from './issue-feed.mjs';
 import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -62,9 +69,12 @@ try {
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
-// 45 min (was 35): the SDK refunds a failed session itself once its 1,200-block window ends, and
-// at 1.87 s a block (2026-12-22) that is 37 min after the open.
-const SESSION_KILL_MS = 45 * 60_000;
+// 65 min (was 45): a session uses most of its 1,200-block window, 37 min at 1.87 s a block
+// (2026-12-22) and 46 at 2.3 s, after an open and an acknowledgement of a few minutes.
+const SESSION_KILL_MS = 65 * 60_000;
+const RUN_STARTED = Date.now();
+const RUN_MS = Math.max(70, Number(process.env.FLOP_RUN_MINUTES) || 78) * 60_000;
+const timeForSession = () => Date.now() - RUN_STARTED + SESSION_KILL_MS <= RUN_MS;
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
 const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
@@ -156,11 +166,13 @@ try {
 
   // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
   // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
+  const work = workQueue(path.join(DATA, 'data/local/work'), { log: console.log });
   const queue = agentOrder(agents, claimState(), journal());
   const ran = {};
   const again = {};
   while (queue.length) {
     const a = queue.shift();
+    if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${SESSION_KILL_MS / 60_000}; the next run goes on`); break; }
     const now = await read(a);
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
@@ -308,13 +320,15 @@ try {
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
+    // Reading for the turns: a tracker that does not answer only means the older texts or fewer turns.
+    try { const w = await refill(work, feedRound, githubGet()); console.log(`reading: ${w.added} new texts, about ${w.waiting} turns waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
     const began = Date.now();
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
-      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, ...(fastFail(sent, free[a]) ? ['--fast-fail'] : [])
+      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(SPEND_POLICY.sessionTurns), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: SESSION_KILL_MS, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).
@@ -330,7 +344,7 @@ try {
       }
       if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed${row.channelId ? ` (channel ${row.channelId})` : ' (channel not found)'}`); }
     }
-    const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed/.test(l)).slice(0, 12);
+    const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed| turns, |aggregateGn/.test(l)).slice(0, 14);
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
     // One agent at a time: after anything but a settle the other agent waits for the next run,
     // so a path that just broke costs one open fee, not two.

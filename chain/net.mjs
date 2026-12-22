@@ -11,11 +11,15 @@
  * refused (testnet opened 2026-11-24 while faucet.flop.network still served devnet),
  * and with `rpc` set the scripts read the chain before any faucet exists.
  * network.testnet.json / network.devnet.json hold both; use-network.mjs switches.
+ *
+ * `transport` (or FLOP_RPC_TRANSPORT) is "https" where the RPC's sockets do not last (testnet,
+ * steady-rpc.mjs), "ws" otherwise.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { SteadyHttpProvider } from './steady-rpc.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // faucet.flop.network serves testnet since 2026-11-25 ~07:00 UTC; devnet moved to faucet.devnet.
@@ -43,6 +47,7 @@ export function networkConfig() {
     rpc: process.env.FLOP_RPC || f.rpc || (onDevnet ? DEVNET.rpc : null),
     indexer: process.env.FLOP_INDEXER_URL || f.indexer || (onDevnet ? DEVNET.indexer : null),
     gateway: process.env.FLOP_GATEWAY || f.gateway || DEVNET.gateway,
+    transport: (process.env.FLOP_RPC_TRANSPORT || f.transport) === 'https' ? 'https' : 'ws',
     genesis: (process.env.FLOP_GENESIS || f.genesis || '').toLowerCase() || null,
     network: f.network ?? (onDevnet ? 'devnet' : null)
   };
@@ -80,7 +85,6 @@ export async function chainInfo(cfg = networkConfig()) {
   return resolveChainInfo(cfg, r);
 }
 
-/** Connect to the network's RPC and refuse a genesis that differs from the faucet's. */
 /**
  * May a JSON-RPC call that failed on a dropped socket be sent again after the reconnect?
  * Never sent ("WebSocket is not connected"): always. In flight when the socket closed
@@ -113,6 +117,10 @@ export function patientProviderClass(WsProvider, { waitMs = 60_000, tries = 4 } 
   };
 }
 
+/** Which transport the i-th try to connect uses: https first where it is configured, the socket when that fails. */
+export const transportFor = (cfg, i) => (cfg.transport === 'https' && i < 5 ? 'https' : 'ws');
+
+/** Connect to the network's RPC and refuse a genesis that differs from the faucet's. */
 export async function connect(cfg = networkConfig()) {
   const { ApiPromise, WsProvider: BaseWsProvider } = await import('@polkadot/api');
   const WsProvider = patientProviderClass(BaseWsProvider);
@@ -122,8 +130,13 @@ export async function connect(cfg = networkConfig()) {
   // The public testnet RPC answers "Too many connections" now and then: a few spaced tries.
   let api;
   for (let i = 0; ; i++) {
-    const provider = new WsProvider(rpc);
-    try { api = await ApiPromise.create({ provider, noInitWarn: true, throwOnConnect: true }); break; } catch (err) {
+    const provider = transportFor(cfg, i) === 'https' ? new SteadyHttpProvider(rpc, { patienceMs: 20_000 }) : new WsProvider(rpc);
+    try {
+      api = await ApiPromise.create({ provider, noInitWarn: true, throwOnConnect: true });
+      // Short while the socket is still an alternative; a session under way waits out a longer pause.
+      if (provider instanceof SteadyHttpProvider) provider.opts.patienceMs = 120_000;
+      break;
+    } catch (err) {
       await provider.disconnect().catch(() => {});
       if (i >= 9) throw new Error(`rpc ${rpc}: ${err?.message || 'connect failed'} (busy public RPC: 429 Too many connections; try again later)`);
       await new Promise((res) => setTimeout(res, Math.min(3000 * (i + 1), 15_000)));

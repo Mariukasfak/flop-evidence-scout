@@ -50,6 +50,12 @@ export const SPEND_POLICY = Object.freeze({
   // (sessionCeiling); a dearer lane is passed over and the next one asked.
   ceilingMilli: 5000n,
   maxSessionsPerRun: 8,
+  // 2026-12-22: a session carries many turns and stays open for most of its 1,200 blocks
+  // (multi-turn.mjs): about seven times the G_n for the same open fee, and about 38 min of the one
+  // lane both agents share, so the hours left before the next claim bound the number of sessions too.
+  sessionTurns: 16,
+  sessionLaneMs: 40 * 60_000,
+  refillEveryMs: 24 * 3600_000,
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
   // 2026-12-20: at 100x fees a stuck channel stays Open for days (its refund costs more than 25% of
@@ -81,7 +87,7 @@ export const SPEND_POLICY = Object.freeze({
   listTries: 30,
   listPollMs: 8_000,
   secondChanceMs: 2 * 3600_000,
-  inflightMs: 50 * 60_000,   // a session start younger than this without an end = still running
+  inflightMs: 70 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
   // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
   // chain fee multiplier (about 2.7 FLOP per 1x), so tensormesh miners refused a 10 FLOP open
@@ -164,7 +170,10 @@ export const SPEND_POLICY = Object.freeze({
   // The prompt's real journal rows are prefill G_n (~1.7 chars a token, 30 G_n a token on 14b,
   // tensormesh reads ~15,500 G_n/s inside a 60 s turn). 36,000 chars is about 21k tokens and
   // 40 s of prefill, under the picker's own 22k-token example task; the oldest rows go first.
-  maxPromptChars: 36000
+  // 2026-12-22: 30,000. Four of 47 failures were "session inference deadline exceeded" and the
+  // prompt had grown to 760,000 G_n, 50 s at the picker's own 15,115 G_n/s. This report is only the
+  // first turn when no unread text is left (work-queue.mjs).
+  maxPromptChars: 30000
 });
 
 /**
@@ -286,12 +295,13 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
  * open fee (the open plus its share of failed sessions). Scout stood at 10 FLOP a day for a week
  * with 1.86 FLOP sessions; Scribe reached 90.
  *   need = what still has to settle for a full refill; sessions = what the rest of the balance
- *   pays for beside it; the escrow is need / sessions, up to capMilli.
+ *   pays for beside it, at most what fits in the time left until the next claim (sessionLaneMs
+ *   each); the escrow is need / sessions, up to capMilli.
  * Before the first settle of a grant at most half goes into one session: a forced settlement locks
  * its escrow for 10 days, and without a settle the next claim is refused.
  * Returns the policy for sessionEscrow, or the given one when the grant time is unknown.
  */
-export function growthPolicy({ claimState, journal, agent, free, plan }, policy = SPEND_POLICY) {
+export function growthPolicy({ claimState, journal, agent, free, plan, now = Date.now() }, policy = SPEND_POLICY) {
   const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
   if (!Number.isFinite(funded) || !plan?.ok) return policy;
   let settled = 0n;
@@ -304,7 +314,9 @@ export function growthPolicy({ claimState, journal, agent, free, plan }, policy 
   if (need <= 0n) return { ...policy, sessionMilli: policy.minEscrowMilli, sessionFeeRatio: 0n };
   const spendable = BigInt(free) / MILLI - plan.reserveMilli;
   const loss = plan.openMilli * policy.sessionLossPct / 100n;
-  const sessions = loss > 0n ? (spendable - need) / loss : 0n;
+  const paid = loss > 0n ? (spendable - need) / loss : 0n;
+  const fit = BigInt(Math.max(2, Math.floor((funded + policy.refillEveryMs - now) / policy.sessionLaneMs)));
+  const sessions = paid < fit ? paid : fit;
   let target = sessions >= 1n ? need / sessions : policy.capMilli;
   if (settled === 0n && target > (spendable - plan.openMilli) / 2n) target = (spendable - plan.openMilli) / 2n;
   if (target > policy.capMilli) target = policy.capMilli;
@@ -372,9 +384,16 @@ export function refundHold(escrows, mult, policy = REFUND_POLICY) {
   return escrows.some((e) => { try { return Number(BigInt(e) / MILLI) * policy.maxShare >= Number(fee); } catch { return false; } }) ? fee : 0n;
 }
 
-/** May this session give up as soon as the miner failed it (SPEND_POLICY.fastFailShare)? */
-export function fastFail(sentMilli, free, policy = SPEND_POLICY) {
-  return Number(sentMilli) > 0 && Number(sentMilli) <= Number(BigInt(free) / MILLI) * policy.fastFailShare;
+/**
+ * May this session give up as soon as the miner failed it? When its escrow is a small part of the
+ * balance (SPEND_POLICY.fastFailShare), or when the refund it would wait for is too dear at this
+ * multiplier anyway: the SDK refunds at any price, 1.53 FLOP at 100x for an escrow of 1.86, after
+ * holding the lane for 37 minutes. Left alone, the channel is refunded in a fee dip (REFUND_POLICY).
+ */
+export function fastFail(sentMilli, free, { mult = NaN } = {}, policy = SPEND_POLICY) {
+  if (!(Number(sentMilli) > 0)) return false;
+  const fee = refundFeeMilli('timeout', mult);
+  return Number(sentMilli) <= Number(BigInt(free) / MILLI) * policy.fastFailShare || (fee !== null && Number(fee) > Number(sentMilli) * REFUND_POLICY.maxShare);
 }
 
 /**

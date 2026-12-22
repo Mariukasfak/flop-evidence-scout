@@ -231,6 +231,9 @@ export function ollamaBackend({ model = process.env.OLLAMA_MODEL || 'qwen2.5:3b'
   };
 }
 
+/** Groq's own replacement for llama-3.1-8b-instant, which it shut down for free accounts on 2026-08-16. */
+const GROQ_MODEL = 'openai/gpt-oss-20b';
+
 /**
  * Where the API backend's configuration may live, in priority order.
  *
@@ -249,7 +252,7 @@ export function loadApiConfig({ env = process.env, secretsPath = '.secrets/infer
     return {
       url: fromEnv.url || 'https://api.groq.com/openai/v1/chat/completions',
       key: fromEnv.key,
-      model: fromEnv.model || 'llama-3.1-8b-instant',
+      model: fromEnv.model || GROQ_MODEL,
       source: 'environment'
     };
   }
@@ -260,7 +263,7 @@ export function loadApiConfig({ env = process.env, secretsPath = '.secrets/infer
       return {
         url: parsed.url || 'https://api.groq.com/openai/v1/chat/completions',
         key: parsed.key,
-        model: parsed.model || 'llama-3.1-8b-instant',
+        model: parsed.model || GROQ_MODEL,
         source: secretsPath
       };
     }

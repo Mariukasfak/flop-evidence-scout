@@ -1,0 +1,142 @@
+/**
+ * Reading matter for our paid turns: the public issue tracker of flop-labs/network, each issue and
+ * comment once.
+ *
+ * 2026-12-22: about 4,300 issues and 17,400 comments, where operators, buyers and the FLOP team
+ * describe the same failures we meet (challenges changing mid-session, settles that never land,
+ * refused grants). Nobody here has read more than a few of them. The paid turns of work-queue.mjs
+ * read them newest first and note what an agent that buys compute can use.
+ *
+ * GitHub gives an unauthenticated address 60 requests an hour, shared with tools/watch-sources.mjs
+ * and close1's watch on the same line, so this feed keeps to hourlyLimit. Texts are other people's
+ * words: they are sent on as data to read and never followed here. Logins are not kept.
+ */
+const REPO = 'https://api.github.com/repos/flop-labs/network';
+const API = /^https:\/\/api\.github\.com\/(repos\/flop-labs\/network|repositories\/\d+)\/issues[/?]/;
+
+export const FEED_POLICY = Object.freeze({
+  hourlyLimit: 25,
+  leaveForOthers: 15,        // stop while the shared hourly allowance is this low
+  newestEveryMs: 6 * 3600_000,
+  roundRequests: 7,          // one page of issues and the comments of the same days
+  minChars: 80,              // "thanks", "+1"
+  maxChars: 9000             // the rest of a longer text is logs
+});
+
+/** Identifiers and links carry no meaning for a reader and cost a token a character: keep their start. */
+export function trimText(s, maxChars = FEED_POLICY.maxChars) {
+  const t = String(s ?? '').replace(/\r\n?/g, '\n')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '[image]')
+    .replace(/<img [^>]*>/gi, '[image]')
+    .replace(/\bdata:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, '[data]')
+    .replace(/0x[0-9a-fA-F]{16,}/g, (h) => `${h.slice(0, 8)}…`)
+    .replace(/\b(?:sha256:)?[0-9a-f]{32,}\b/g, (h) => `${h.slice(0, 12)}…`)
+    .replace(/\b[1-9A-HJ-NP-Za-km-z]{44,}\b/g, (h) => `${h.slice(0, 6)}…`)
+    .replace(/[A-Za-z0-9+/=_-]{120,}/g, (h) => `${h.slice(0, 16)}…`)
+    .replace(/[=\-_*#~]{6,}/g, '---')
+    .replace(/[ \t]+$/gm, '').replace(/[ \t]{3,}/g, '  ').replace(/\n{3,}/g, '\n\n').trim();
+  return t.length > maxChars ? `${t.slice(0, maxChars)}\n[cut]` : t;
+}
+
+const role = (x) => (x.user?.type === 'Bot' ? 'bot' : (x.author_association && x.author_association !== 'NONE' ? 'contributor' : 'user'));
+
+/** An issue or comment of the GitHub API as a reading item, or null when it says nothing. */
+export function toItem(x, policy = FEED_POLICY) {
+  const issue = Number(x.number ?? /\/issues\/(\d+)$/.exec(String(x.issue_url))?.[1]);
+  const text = trimText(x.body, policy.maxChars);
+  if (!Number.isSafeInteger(issue) || text.length < policy.minChars || role(x) === 'bot') return null;
+  return x.number !== undefined
+    ? { id: `i${issue}`, issue, kind: 'issue', at: x.created_at, by: role(x), state: x.state, title: trimText(x.title, 200), text }
+    : { id: `c${x.id}`, issue, kind: 'comment', at: x.created_at, by: role(x), text };
+}
+
+/** Next page's address from a Link header, only on GitHub's issue API. */
+export function nextLink(link) {
+  const u = /<([^>]+)>;\s*rel="next"/.exec(String(link ?? ''))?.[1] ?? null;
+  return u && API.test(u) ? u : null;
+}
+const lastPage = (link) => Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(String(link ?? ''))?.[1] ?? NaN);
+
+/**
+ * One round of fetching. state (kept by the caller): { asked: [ms], newestAt, issues: { top, down },
+ * comments: { topPage, topId, downPage } }. get(url) resolves { status, link, remaining, body }.
+ * Returns { items, state, why }: items grouped by issue, bodies before comments; state is the
+ * given one, changed only by pages that were read.
+ */
+export async function feedRound(state, get, { now = () => Date.now(), policy = FEED_POLICY } = {}) {
+  const s = { asked: [], newestAt: 0, ...state, issues: { top: 0, down: undefined, ...state?.issues }, comments: { topPage: 0, topId: 0, downPage: undefined, ...state?.comments } };
+  s.asked = s.asked.filter((t) => now() - t < 3600_000);
+  const items = []; let why = 'round done'; let used = 0;
+  const ask = async (url) => {
+    if (used >= policy.roundRequests) { why = 'round done'; return null; }
+    if (s.asked.length >= policy.hourlyLimit) { why = `hourly limit of ${policy.hourlyLimit} requests`; return null; }
+    if (s.remaining !== undefined && s.remaining <= policy.leaveForOthers && now() < (s.resetAt ?? 0)) { why = `GitHub allowance down to ${s.remaining}, left for the other watchers`; return null; }
+    used++; s.asked.push(now());
+    const r = await get(url);
+    if (Number.isFinite(r.remaining)) { s.remaining = r.remaining; s.resetAt = now() + 3600_000; }
+    if (r.status !== 200 || !Array.isArray(r.body)) { why = `GitHub answered ${r.status}`; return null; }
+    return r;
+  };
+  const take = (list) => { for (const x of list) { const i = toItem(x, policy); if (i) items.push(i); } };
+  const comments = (page) => `${REPO}/issues/comments?sort=created&direction=asc&per_page=100&page=${page}`;
+  const oldest = (list) => Date.parse(list.at(-1)?.created_at ?? '');
+
+  if (now() - s.newestAt > policy.newestEveryMs) {
+    // What is new since the last look (the first look starts the walk back).
+    let floor = NaN;
+    const i = await ask(`${REPO}/issues?state=all&sort=created&direction=desc&per_page=100`);
+    if (i) {
+      const fresh = i.body.filter((x) => x.number > s.issues.top);
+      take(fresh);
+      if (s.issues.down === undefined) { s.issues.down = nextLink(i.link); floor = oldest(i.body); }
+      s.issues.top = Math.max(s.issues.top, ...i.body.map((x) => x.number));
+    }
+    if (i && !s.comments.topPage) {
+      const head = await ask(comments(1));
+      const last = head ? lastPage(head.link) : NaN;
+      if (Number.isSafeInteger(last)) { s.comments.topPage = last; s.comments.downPage = last - 1; }
+    }
+    while (i && s.comments.topPage) {
+      const c = await ask(comments(s.comments.topPage));
+      if (!c) break;
+      take(c.body.filter((x) => x.id > s.comments.topId));
+      s.comments.topId = Math.max(s.comments.topId, ...c.body.map((x) => x.id));
+      if (c.body.length < 100) { s.newestAt = now(); break; }
+      s.comments.topPage++;
+    }
+    if (Number.isFinite(floor)) await back(floor);
+  } else if (s.issues.down || s.comments.downPage > 0) {
+    let floor = NaN;
+    if (s.issues.down) {
+      const i = await ask(s.issues.down);
+      if (i) { take(i.body); s.issues.down = nextLink(i.link); floor = oldest(i.body); }
+    }
+    await back(floor);
+  } else why = 'everything read';
+
+  /** Comments of the same days: older pages until one reaches back past floor. */
+  async function back(floor) {
+    while (s.comments.downPage > 0) {
+      const c = await ask(comments(s.comments.downPage));
+      if (!c) break;
+      take(c.body); s.comments.downPage--;
+      if (Date.parse(c.body[0]?.created_at ?? '') < floor) break;
+    }
+  }
+  const seen = new Set();
+  const once = items.filter((x) => !seen.has(x.id) && seen.add(x.id));
+  once.sort((a, b) => b.issue - a.issue || (a.kind === b.kind ? a.at.localeCompare(b.at) : a.kind === 'issue' ? -1 : 1));
+  return { items: once, state: s, why };
+}
+
+/** The GitHub API over fetch, without any account. */
+export function githubGet(fetchImpl = (...a) => globalThis.fetch(...a)) {
+  return async (url) => {
+    if (!API.test(url)) throw new Error(`not an issue page: ${url}`);
+    const res = await fetchImpl(url, { headers: { 'user-agent': 'research-client', accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30_000) });
+    const text = await res.text();
+    let body = null; try { body = JSON.parse(text); } catch { /* status tells */ }
+    return { status: res.status, link: res.headers.get('link'), remaining: Number(res.headers.get('x-ratelimit-remaining') ?? NaN), body };
+  };
+}

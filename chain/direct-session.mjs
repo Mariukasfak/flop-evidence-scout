@@ -13,6 +13,9 @@
  * --fast-fail reports a session the miner already refused at once (session-watch.mjs) instead of
  * waiting 30-37 min for the refund window; the escrow stays locked until auto-spend refunds it.
  * --check stops after the genesis and balance check: nothing is signed.
+ * --max-turns N (default 1) opens the channel for N turns and --work fills them with unread public
+ * text (work-queue.mjs), the first one included; --prompt is used when nothing unread is left. The
+ * session then takes most of its 1,200 blocks (about 35 min) for the one open fee (multi-turn.mjs).
  *
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
  * FLOP_RPC / FLOP_INDEXER_URL, devnet fallback); the faucet's /chain must report
@@ -36,10 +39,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { u8aToHex } from '@polkadot/util';
-import { runDirectSession } from '@flop-labs/sdk';
+import { runDirectSession, computeChannel } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
+import { tuneRuntime, closeDelivery } from './session-runtime.mjs';
+import { installExtraTurns, runExtraTurns, pauseMs, TURN_POLICY } from './multi-turn.mjs';
+import { workQueue, WORK_POLICY } from './work-queue.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -59,7 +65,12 @@ if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 
 // --prompt-file: auto-spend's prompt outgrows the Windows command line (32,767 chars) as the
 // journal grows (14,917 chars on 2026-12-17, ~170 more per settle), so it comes as a file.
 const promptFile = opt('prompt-file');
-const prompt = promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?');
+const say = (line) => console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
+const maxTurns = Number(opt('max-turns', '1'));
+if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
+const queue = args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
+const firstJob = queue?.next({ tokens: WORK_POLICY.firstTokens }) ?? null;
+const prompt = firstJob?.prompt ?? (promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?'));
 if (!prompt.trim()) { console.log('empty prompt'); process.exit(1); }
 const maxTokens = Number(opt('max-tokens', '64'));
 if (!miner || !endpoint) { console.log('need --miner <ss58> and --endpoint https://…'); process.exit(1); }
@@ -103,6 +114,9 @@ if (maxFeeMult !== undefined && !(feeMult !== null && feeMult <= maxFeeMult)) { 
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
 log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
 
+// Every verified turn, for the journal: its G_n and how many notes its answer held.
+const turns = []; let ended = null; let firstDone = false;
+const turnFields = () => (turns.length ? { turns: turns.length, turnGn: turns.map((t) => t.gn), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
 let startBlock = null;
 try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
@@ -123,7 +137,37 @@ try {
       }, 5_000).unref();
     });
   }
-  const session = runDirectSession({ api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) });
+  const options = { api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) };
+  // The SDK exports its session flow but not the runtime it builds for itself, so by file.
+  const { createDirectSessionRuntime } = await import(new URL('./node_modules/@flop-labs/sdk/dist/compute-channel/direct-session-chain.js', import.meta.url).href);
+  const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
+  const rt = tuneRuntime(await createDirectSessionRuntime(options), {
+    maxTurns, log: say, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
+    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
+  });
+  const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
+  installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, channelId }) => {
+    const id = u8aToHex(channelId);
+    const keep = (job, receipt, turn) => {
+      const n = job ? queue.done(job, { answer: answer(receipt), agent, channelId: id, turn, gn: receipt.gN.toString() }) : 0;
+      turns.push({ gn: receipt.gN.toString(), notes: n });
+      say(`turn ${turn}: ${receipt.gN} G_n, ${receipt.promptTokens ?? '?'}+${receipt.completionTokens ?? '?'} tokens${job ? ` (planned ${job.tokens}), ${job.items.length} texts, ${n} notes` : ''}`);
+    };
+    firstDone = true; keep(firstJob, first, 0);
+    if (maxTurns < 2 || !queue) return;
+    // An offer carries its own turn limit; a force open the one we asked for.
+    const limit = Math.min(maxTurns, (await api.query.computeChannel.channels(channelId)).unwrap().sla.maxTurns.toNumber());
+    ended = await runExtraTurns({
+      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, basePerTurn: rt.basePerTurn, maxTurns: limit, log: say,
+      snapshot: () => rt.snapshot(channelId), pause: (blocks) => new Promise((r) => setTimeout(r, pauseMs(blocks))),
+      work: {
+        next: (scale) => queue.next({ tokens: Math.round(WORK_POLICY.turnTokens / scale) }),
+        done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
+      }
+    });
+    say(`${live.turnsVerified()} turns, ${live.aggregateGn()} G_n: ${ended}`);
+  }, say);
+  const session = runDirectSession(options, rt);
   // The loser of the race may still reject while the failure is journaled.
   if (lost) { session.catch(() => {}); lost.catch(() => {}); }
   const r = await (lost ? Promise.race([session, lost]) : session);
@@ -142,7 +186,7 @@ try {
     minerPaid: r.settlement.minerPaid?.toString() ?? null, burned: r.settlement.burned?.toString() ?? null,
     aggregateGn: r.settlement.aggregateGn?.toString() ?? null, cooperative: r.settlement.cooperative ?? null,
     finishReason: rc.finishReason ?? null, completionTokens: rc.completionTokens?.toString() ?? null,
-    freeAfter: after.toString(), spentTotal: (before - after).toString(), reply: r.reply.slice(0, 4000)
+    freeAfter: after.toString(), spentTotal: (before - after).toString(), ...turnFields(), ...(firstJob ? {} : { reply: r.reply.slice(0, 4000) })
   };
   log(out);
   console.log(JSON.stringify(out, jsonSafe, 2));
@@ -165,11 +209,13 @@ try {
   }
   if (found?.method === 'Settled' && found.cooperative) {
     exit = 0;
-    const out = reconciledRow(found, { sdkError: [err.message, ...causes].join(' || '), freeBefore: before, freeAfter: after });
+    const out = { ...reconciledRow(found, { sdkError: [err.message, ...causes].join(' || '), freeBefore: before, freeAfter: after }), ...turnFields() };
     log(out);
     console.log(JSON.stringify(out, jsonSafe, 2));
   } else {
-    log({ event: 'failed', error: err.message, causes, channelId, freeAfter: after?.toString() ?? null, ...(found ? { chainOutcome: found.method, chainOutcomeBlock: found.block, chainOutcomeTx: found.txHash } : {}) });
+    // A turn that was sent and brought no verified answer: after two such the text is left out.
+    if (firstJob && !firstDone && /turn 0 timed out|turn failed|\/session\/turn/.test([err.message, ...causes].join(' '))) queue.release(firstJob, err.message, { failed: true });
+    log({ event: 'failed', error: err.message, causes, channelId, freeAfter: after?.toString() ?? null, ...turnFields(), ...(found ? { chainOutcome: found.method, chainOutcomeBlock: found.block, chainOutcomeTx: found.txHash } : {}) });
     console.log(`FAILED ${err.message}\n causes: ${causes.join(' || ')}\n channel ${channelId} (inspect finalized state before any retry) free after ${after}${found ? `; chain says ${found.method} at block ${found.block}` : ''}`);
   }
 }

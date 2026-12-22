@@ -1,0 +1,203 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { nextTurn, runExtraTurns, installExtraTurns, pauseMs } from '../chain/multi-turn.mjs';
+import { tuneRuntime, refusedEarly, worthResending, closeDelivery } from '../chain/session-runtime.mjs';
+import { workQueue, estTokens } from '../chain/work-queue.mjs';
+
+const channel = (o = {}) => ({ state: 'Open', snapshotCap: 6500n, currentCap: 6600n, pricePerGn: 0n, escrow: 10n ** 18n, authoredOpenedAt: 1000n, openedAt: 1003n, maxDuration: 1200n, ...o });
+
+test('nextTurn: a turn starts when its work is settleable by the time it is done, and never into the last blocks', () => {
+  const ask = (o) => nextTurn({ block: 1100n, aggregateGn: 300_000n, turns: 1, estGn: 470_000n, maxTurns: 12, ...o, channel: channel(o.channel) });
+  // 770,000 G_n at 88% of 6,500 a block: allowed 135 blocks after the open, the turn itself takes 30.
+  assert.deepEqual(ask({}), { wait: 5 });
+  assert.deepEqual(ask({ block: 1106n }), { go: true });
+  assert.match(ask({ turns: 12 }).stop, /turn limit 12/);
+  assert.match(ask({ block: 1950n, aggregateGn: 4_900_000n }).stop, /no room for another turn/);
+  assert.match(ask({ channel: { currentCap: null } }).stop, /no calibrated capacity/);
+  assert.match(ask({ channel: { state: 'Closed' } }).stop, /channel is Closed/);
+  assert.match(ask({ channel: { pricePerGn: 2n * 10n ** 12n } }).stop, /escrow covers no further turn/);
+  // The lower of the two capacities counts, as in the pallet.
+  assert.ok(ask({ channel: { currentCap: 3000n } }).wait > 100);
+});
+
+test('only refusals and lost answers are sent again', () => {
+  assert.equal(refusedEarly(new Error('https://e/session/turn → 503 {"error":"miner session port unavailable","retry_after_s":30}')), true);
+  assert.equal(refusedEarly(new Error('https://e/session/turn → 500 session inference deadline exceeded')), false);
+  assert.equal(refusedEarly(new Error('turn 3 timed out after 255000ms')), false);
+  assert.equal(worthResending(new Error('https://e/session/ack → 401 unauthorized')), true);
+  assert.equal(worthResending(new Error('turn 0 timed out after 60000ms')), true);
+  assert.equal(worthResending(new Error('https://e/session/ack → 400 ack leaf mismatch')), false);
+});
+
+const plainRuntime = (o = {}) => ({
+  chain: { forceOpen: async (x) => x, forceSettle: async () => 'sent' }, snapshot: async () => ({ block: 1n, channel: channel() }), pause: async () => {},
+  info: async () => ({}), open: async () => {}, transport: () => ({ serveTurn: async () => 'r', recordAck: async () => {}, recordCheckpoint: async () => {} }), close: async () => null, ...o
+});
+
+test('tuneRuntime: turns are asked for at the open, a force settle is never sent, a new challenge follows a 401', async () => {
+  const calls = []; let acks = 0;
+  const rt = tuneRuntime(plainRuntime({
+    info: async (...a) => { calls.push(['info', ...a]); return {}; },
+    transport: () => ({ serveTurn: async () => 'r', recordAck: async () => { if (++acks < 3) throw new Error('https://e/session/ack → 401 unauthorized'); return 'ok'; } })
+  }), { maxTurns: 12, sleep: async () => {} });
+  assert.equal((await rt.chain.forceOpen({ maxTurns: 1, escrow: 5n })).maxTurns, 12);
+  await assert.rejects(rt.chain.forceSettle({}), /force settle is off/);
+  await rt.info('id', 'key', 'enclave');
+  assert.equal(await rt.transport('id', 'key', 9n).recordAck({}), 'ok');
+  assert.equal(calls.length, 3); assert.deepEqual(calls[2], ['info', 'id', 'key', 'enclave']);
+});
+
+test('tuneRuntime: a miner between two calibrations is waited for, not refunded', async () => {
+  let n = 0; const caps = [null, null, 6500n];
+  const rt = tuneRuntime(plainRuntime({ snapshot: async () => ({ block: 1100n, channel: channel({ currentCap: caps[Math.min(n++, 2)] }) }) }), { sleep: async () => {} });
+  assert.equal((await rt.snapshot('id')).channel.currentCap, 6500n);
+});
+
+const closing = (o) => {
+  let t = 0; let block = 2000n;
+  const rt = tuneRuntime(plainRuntime({ snapshot: async () => { if (o.blind?.(block)) { block++; throw new Error('RPC HTTP 502'); } const s = o.state(block); return { block: block++, channel: channel({ state: s, openedAt: 1003n }) }; } }),
+    { sleep: async (ms) => { t += ms; }, now: () => t, findOutcome: async () => o.found, deliverClose: async (...a) => o.deliver(...a), chainFaultMs: 60_000 });
+  return rt.close({ channelId: 'c', aggregateGn: 5n }, 'key', 1900n);
+};
+
+test('close: a settlement the miner did not take is handed over again, and the outcome comes from the chain', async () => {
+  let handed = 0;
+  const r = await closing({ state: () => (handed >= 2 ? 'Closed' : 'Open'), found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 85n, burned: 0n, txHash: '0xaa', block: 2050 }, deliver: async () => { handed++; if (handed === 1) throw new Error('https://e/session/close → 502 bad gateway'); return { txHash: '0xaa' }; } });
+  assert.deepEqual(r, { channelId: 'c', minerPaid: 85n, burned: 0n, aggregateGn: 5n, cooperative: true, txHash: '0xaa' });
+  assert.equal(handed, 2);
+});
+
+test('close: ends with the codes the SDK knows when nothing settles, and rides out a chain that does not answer', async () => {
+  await assert.rejects(closing({ state: () => 'Open', deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /not finalized within the channel lifetime/.test(e.message));
+  await assert.rejects(closing({ state: () => 'Closed', found: { method: 'TimedOutRefunded', txHash: '0xbb' }, deliver: async () => null }), (e) => e.code === 'TERMINAL_OUTCOME');
+  await assert.rejects(closing({ state: () => 'Open', blind: () => true, deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /could not be read/.test(e.message));
+  const ok = await closing({ state: (b) => (b > 2010n ? 'Closed' : 'Open'), blind: (b) => b > 2002n && b < 2006n, found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 1n, burned: 0n, txHash: '0xcc' }, deliver: async () => null });
+  assert.equal(ok.txHash, '0xcc');
+});
+
+test('closeDelivery signs with the challenge the miner shows now', async () => {
+  const seen = {};
+  const deliver = closeDelivery('https://edge.example/', {
+    u8aToHex: (v) => `0x${v}`, signSessionRequest: (key, id, method, p, body, challenge) => { Object.assign(seen, { key, id, method, p, challenge }); return { signed: 'yes' }; },
+    notifyMinerClose: async (base, claim, headers, _signal, signed) => { seen.base = base; seen.headers = headers; return signed('POST', '/session/close', '{}') && { txHash: '0x1' }; }
+  }, { fetchImpl: async () => ({ headers: new Map([['x-flop-session-challenge', 'fresh']]), body: { cancel: async () => {} } }) });
+  assert.deepEqual(await deliver({ channelId: 'c' }, 'key', 'enclave'), { txHash: '0x1' });
+  assert.deepEqual(seen, { key: 'key', id: 'c', method: 'POST', p: '/session/close', challenge: 'fresh', base: 'https://edge.example', headers: { 'x-flop-session-key': '0xenclave' } });
+});
+
+// The whole session on the SDK's own code: its flow, its signatures and its reference miner, with a
+// chain whose clock runs only while somebody waits. Needs chain/node_modules (absent in CI).
+const SDK = [process.env.FLOP_CHAIN_MODULES, new URL('../chain/node_modules/', import.meta.url).href].filter(Boolean).map((u) => new URL('@flop-labs/sdk/dist/', u.startsWith('file:') ? u : `${pathToFileURL(u).href}/`)).find((u) => fs.existsSync(u));
+const load = async () => {
+  const at = (f) => import(new URL(f, SDK).href);
+  const [{ runDirectSession }, { ChannelSession }, { MinerSessionHost }, { SessionKey, ready }, { channelIdV1 }, { QWEN2_5_7B }] = await Promise.all(['compute-channel/direct-session.js', 'compute-channel/session.js', 'compute-channel/miner-host.js', 'compute-channel/crypto.js', 'compute-channel/transcript.js', 'compute-channel/flop-meter.js'].map(at));
+  await ready();
+  return { runDirectSession, ChannelSession, MinerSessionHost, SessionKey, channelIdV1, arch: { ...QWEN2_5_7B, nLayer: 40n, dModel: 5120n, nHeads: 40n, nKvHeads: 8n, dHead: 128n, dFfn: 17408n, nVocab: 151936n } };
+};
+const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
+const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
+
+async function rehearse({ texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [] } = {}) {
+  const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
+  let clock = 0; const sleep = async (ms) => { clock += ms; await new Promise((r) => setImmediate(r)); };
+  const block = () => 5000n + BigInt(Math.floor(clock / 1900));
+  const enclave = sdk.SessionKey.generate(); const fill = (n) => new Uint8Array(32).fill(n);
+  const identity = { requestedSlug: 'qwen/qwen3-14b', registryModel: 'Qwen3-14B', registryVersion: '1', modelHash: fill(1), measuredRoot: fill(2), decodePolicyHash: fill(3), precision: 1 };
+  const advertised = { ...identity, backendModelName: 'qwen3-14b' };
+  let ch = null; let host = null; let served = 0; let closes = 0; let settled = null; let acks = 0; const log = [];
+  const rt = {
+    genesisHash: fill(9), agentAddress: AGENT, maxDuration: 1200n, basePerTurn: 1n,
+    resolveIdentity: async () => identity, structuredChatOnly: async () => false, minerCalibrated: async () => true, offers: async () => [],
+    chain: {
+      forceOpen: async (o) => {
+        const { decodeAddress } = await import(new URL('../../../@polkadot/util-crypto/index.js', SDK).href);
+        const channelId = sdk.channelIdV1(fill(9), decodeAddress(AGENT), decodeAddress(MINER), o.nonce);
+        clock += 20_000;
+        ch = { state: 'Open', miner: MINER, agentKey: o.agentKey, enclaveKey: enclave.publicKey, modelHash: o.modelHash, measuredRoot: o.measuredRoot, decodePolicyHash: o.decodePolicyHash, precision: o.precision, escrow: o.escrow, openedAt: block(), maxDuration: o.maxDuration, authoredOpenedAt: block(), snapshotCap: 6500n, currentCap: 6500n, pricePerGn: 2n * 10n ** 10n, maxTurns: o.maxTurns };
+        host = new sdk.MinerSessionHost(channelId, enclave, sdk.arch, 1, o.agentKey, () => BigInt(clock), undefined, o.decodePolicyHash, 0n, advertised);
+        return { channelId, ackDeadline: block() + 600n };
+      },
+      timeout: async () => { ch.state = 'Closed'; }, expireForceOpen: async () => {}
+    },
+    snapshot: async () => ({ block: block(), channel: { ...ch } }),
+    pause: async () => {}, info: async () => ({ minerAddress: MINER, enclaveKey: enclave.publicKey, isReady: true, modelIdentity: advertised, maxUnackedGn: 0n }),
+    open: async () => {}, close: async () => { throw new Error('the SDK\'s own close must not run'); },
+    transport: () => ({
+      serveTurn: async (input) => {
+        assert.ok(served < ch.maxTurns, 'the channel was opened for this many turns');
+        if (served++ === failTurn) { clock += 60_000; throw new Error('https://edge/session/turn → 500 session inference deadline exceeded'); }
+        const prompt = JSON.parse(new TextDecoder().decode(input).replace(/^[^{]*/, '')).messages[0].content;
+        const promptTokens = BigInt(estTokens(prompt)); clock += 35_000;
+        const issue = /### (?:Issue|Comment on issue) (\d+)/.exec(prompt)[1];
+        const answer = await host.serveTurn({ infer: async () => ({ output: new TextEncoder().encode(` ${issue}, "kind": "failure", "note": "settle fails after the lease of the miner ends"}\nEND`), promptTokens, generatedTokens: 60n, finishReason: 'stop', modelIdentity: advertised }) }, { input });
+        if (served - 1 === lostAnswer) { clock += 220_000; throw new Error(`turn ${lostAnswer} timed out after 255000ms`); }
+        return answer;
+      },
+      recordAck: async (a) => { if (badAcks.includes(acks++)) throw new Error('https://edge/session/ack → 401 unauthorized'); clock += 500; host.recordAck(a); },
+      recordCheckpoint: async (c) => { clock += 500; host.recordCheckpoint(c); }
+    })
+  };
+  tuneRuntime(rt, {
+    maxTurns: 16, sleep, now: () => clock, log: (l) => log.push(l),
+    findOutcome: async () => ({ method: 'Settled', cooperative: true, txHash: '0xsettle', block: 1, ...settled }),
+    deliverClose: async (claim) => {
+      if (closes++ < lostClose) throw new Error('https://edge/session/close → 503 busy');
+      const elapsed = block() - ch.authoredOpenedAt;
+      assert.ok(claim.aggregateGn <= 6500n * elapsed, 'the pallet would refuse: more G_n than the blocks allow');
+      assert.ok(block() <= ch.openedAt + ch.maxDuration, 'inside the window');
+      assert.equal(claim.aggregateGn, host.lastCosignedCheckpoint().aggregateGn, 'the miner holds an acknowledgement for all of it');
+      clock += 60_000; settled = { aggregateGn: claim.aggregateGn, minerPaid: 1n, burned: 0n }; ch.state = 'Closed';
+      return { txHash: '0xsettle' };
+    }
+  });
+  const queue = workQueue(dir);
+  queue.add(Array.from({ length: texts }, (_, i) => ({ id: `i${9000 - i}`, issue: 9000 - i, kind: 'issue', at: '2026-12-20T00:00:00Z', by: 'user', state: 'open', title: `Problem ${i}`, text: `The miner on edge ${i} settled nothing. `.repeat(100) })));
+  const first = queue.next({ tokens: 9000 }); const asked = [first.prompt]; let ended = null; let live = null;
+  const undo = installExtraTurns(sdk.ChannelSession, async ({ session, chatTurn, request, first: receipt }) => {
+    live = session;
+    const done = (job, r, turn) => queue.done(job, { answer: new TextDecoder().decode(r.output), turn });
+    done(first, receipt, 0);
+    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, basePerTurn: 1n, maxTurns: 16, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale) => { const j = queue.next({ tokens: Math.round(13_000 / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } });
+  });
+  try {
+    const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 6n * 10n ** 17n, maxTokens: 384, via: 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
+    const notes = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    return { r, ended, live, notes, asked, closes, log, blocks: Number(block() - ch.openedAt), queue };
+  } finally { undo(); fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('a session on the SDK itself: the window is filled with different texts and settles once', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const s = await rehearse();
+  assert.match(s.ended, /no room for another turn/);
+  assert.ok(s.live.turnsVerified() >= 9, `${s.live.turnsVerified()} turns`);
+  assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+  assert.ok(s.r.settlement.aggregateGn > 4_800_000n && s.r.settlement.aggregateGn < 5_600_000n, `${s.r.settlement.aggregateGn} G_n`);
+  assert.ok(s.blocks < 1060, `closed after ${s.blocks} of 1200 blocks`);
+  assert.equal(s.notes.length, s.live.turnsVerified()); assert.ok(s.notes.every((n) => n.notes.length === 1));
+  const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
+  assert.match(s.r.reply, /settle fails after the lease/);
+});
+
+test('a session on the SDK itself: a failed later turn, a changed challenge and a lost hand-over still settle what was read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const s = await rehearse({ failTurn: 4, badAcks: [1, 2], lostClose: 1 });
+  assert.match(s.ended, /^turn 4 failed: .*deadline exceeded/);
+  assert.equal(s.live.turnsVerified(), 4); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+  assert.equal(s.closes, 2);
+});
+
+test('a session on the SDK itself: a turn the miner served but we never saw is left out, the rest settles in time', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  // deliverClose checks that the miner still holds our acknowledgement for exactly what is claimed.
+  const s = await rehearse({ lostAnswer: 8 });
+  assert.match(s.ended, /^turn 8 failed: .*timed out/);
+  assert.equal(s.live.turnsVerified(), 8); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.blocks < 1200);
+});
+
+test('a session on the SDK itself: nothing unread left means fewer turns', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const s = await rehearse({ texts: 24 });
+  assert.equal(s.ended, 'nothing unread is left');
+  assert.ok(s.live.turnsVerified() < 5); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+});

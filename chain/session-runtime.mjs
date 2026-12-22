@@ -1,0 +1,129 @@
+/**
+ * What our paid sessions need on top of the SDK's own runtime (runDirectSession's second argument):
+ * more than one turn per channel, and a session that outlives a passing fault.
+ *
+ * What each part answers, from the journal of 2026-12-19..22 (88 settled, 47 failed):
+ * - forceOpen: the SDK opens for one turn; the channel gets maxTurns (multi-turn.mjs uses them).
+ * - forceSettle: never sent. tensormesh channels need TOPLOC evidence, so it failed five times and
+ *   burned ~1.3 FLOP more than waiting for the refund; elsewhere it locks the escrow for 12 days
+ *   without a voucher (2026-12-14, 28.4 FLOP).
+ * - info, open, ack, checkpoint: a 401 (the miner's challenge changed), a 5xx or a timeout ended the
+ *   session at once. The same signed facts can be sent again, so they are.
+ * - close: the SDK hands the settlement to the miner once and then only watches. Six sessions sat out
+ *   their window that way (12.85 and 4.96 FLOP among them). Here it is handed over again. The outcome
+ *   is read from the Settled event: the SDK reads the outer utility.forceBatch call and always lost
+ *   it ("isSome"), and with it the answer we had paid for.
+ * - snapshot: a miner between two calibrations has no capacity for a moment; the SDK then refunded
+ *   verified work. A null capacity is asked again for a while.
+ */
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const text = (err) => String(err?.message ?? err);
+
+/** The miner refused before doing anything: the same request may go again. */
+export const refusedEarly = (err) => /→ (401|429|503)\b/.test(text(err));
+/** Worth sending again when the content is a signed fact the miner may already hold. */
+export const worthResending = (err) => !/→ (400|404|409|413|422)\b/.test(text(err));
+
+export function tuneRuntime(rt, {
+  maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
+  pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000,
+  redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000
+} = {}) {
+  const forceOpen = rt.chain.forceOpen.bind(rt.chain);
+  rt.chain.forceOpen = (open) => forceOpen({ ...open, maxTurns });
+  rt.chain.forceSettle = async () => { throw new Error('force settle is off (it needs evidence only the miner has, or locks the escrow for 12 days); the escrow comes back after the window'); };
+  rt.pause = () => sleep(pauseMs);
+
+  let peer = null; // what info() was called with: the way to a fresh challenge
+  const again = async (what, fn, { ok, tries = resends }) => {
+    for (let i = 1; ; i++) {
+      try { return await fn(); } catch (err) {
+        if (i >= tries || !ok(err)) throw err;
+        log(`${what}: ${text(err).slice(0, 140)}; try ${i + 1} of ${tries}`);
+        await sleep(resendMs * Math.min(i, 4));
+        if (/→ 401\b/.test(text(err)) && peer) await info(...peer).catch(() => { /* the next try tells */ });
+      }
+    }
+  };
+  const info = rt.info.bind(rt);
+  rt.info = (...a) => { peer = a; return again('session info', () => info(...a), { ok: worthResending, tries: 5 }); };
+  const open = rt.open.bind(rt);
+  rt.open = (...a) => again('session open', () => open(...a), { ok: worthResending, tries: 5 });
+
+  const transport = rt.transport.bind(rt);
+  rt.transport = (...a) => {
+    const t = transport(...a);
+    const serveTurn = t.serveTurn.bind(t); const recordAck = t.recordAck?.bind(t); const recordCheckpoint = t.recordCheckpoint?.bind(t);
+    t.serveTurn = (input) => again('turn', () => serveTurn(input), { ok: refusedEarly, tries: 4 });
+    // An unacknowledged turn that we count and the miner does not makes the whole channel unsettleable.
+    if (recordAck) t.recordAck = (ack) => again('ack', () => recordAck(ack), { ok: worthResending });
+    if (recordCheckpoint) t.recordCheckpoint = (c) => again('checkpoint', () => recordCheckpoint(c), { ok: worthResending });
+    return t;
+  };
+
+  const snapshot = rt.snapshot.bind(rt);
+  rt.snapshot = async (id) => {
+    for (const began = now(); ;) {
+      const s = await snapshot(id);
+      const c = s.channel;
+      if (c?.state !== 'Open' || (c.snapshotCap !== null && c.currentCap !== null)) return s;
+      if (now() - began > capWaitMs || s.block + 60n > c.openedAt + c.maxDuration) return s;
+      await sleep(6000);
+    }
+  };
+
+  if (deliverClose && findOutcome) {
+    rt.close = async (claim, key, fromBlock) => {
+      const faults = []; let busy = false; let due = 0; let deliveries = 0; let blindSince = null;
+      const lost = (message, code) => Object.assign(new Error(message, { cause: faults.length ? new Error(faults.slice(-3).join(' | ')) : undefined }), { code });
+      for (;;) {
+        let seen;
+        try { seen = await rt.snapshot(claim.channelId); blindSince = null; } catch (err) {
+          // The settle goes on without us: only a chain nobody can read for long ends the watch.
+          blindSince ??= now();
+          if (now() - blindSince > chainFaultMs) { faults.push(text(err)); throw lost('the chain could not be read while the settlement was awaited', 'RECONCILIATION_UNKNOWN'); }
+          await sleep(6000); continue;
+        }
+        const { block, channel } = seen;
+        if (!channel) throw lost('the channel left finalized state', 'RECONCILIATION_UNKNOWN');
+        if (channel.state !== 'Open') {
+          const found = await findOutcome(claim.channelId, fromBlock);
+          if (!found) throw lost(`the channel is ${channel.state} and its terminal event was not found`, 'RECONCILIATION_UNKNOWN');
+          if (found.method !== 'Settled' || !found.cooperative) throw lost(`channel terminal outcome: ${found.method} (transaction ${found.txHash})`, 'TERMINAL_OUTCOME');
+          if (found.aggregateGn !== claim.aggregateGn) log(`settled for ${found.aggregateGn} G_n, we had verified ${claim.aggregateGn}`);
+          log(`settled at block ${found.block} after ${deliveries} hand-over${deliveries === 1 ? '' : 's'}`);
+          return { channelId: claim.channelId, minerPaid: found.minerPaid, burned: found.burned, aggregateGn: found.aggregateGn, cooperative: true, txHash: found.txHash };
+        }
+        const end = channel.openedAt + channel.maxDuration;
+        if (block > end + graceBlocks) throw lost('cooperative settlement was not finalized within the channel lifetime and finality grace', 'RECONCILIATION_UNKNOWN');
+        if (!busy && now() >= due && block <= end) {
+          busy = true; deliveries++;
+          // Not awaited: the miner may answer only after its settle is final, or never.
+          deliverClose(claim, key, peer?.[2]).then(
+            (r) => { due = now() + (r === null ? redeliverErrorMs : redeliverMs); if (r === null) faults.push('miner has no cooperative chain submitter'); },
+            (err) => { const m = text(err); faults.push(m); const slow = /accepted retirement|timeout|timed out|aborted/i.test(m); due = now() + (slow ? redeliverMs : redeliverErrorMs); log(`settlement handed over (${deliveries}): ${m.slice(0, 160)}`); }
+          ).finally(() => { busy = false; });
+        }
+        await rt.pause();
+      }
+    };
+  }
+  return rt;
+}
+
+/**
+ * Hand a cooperative settlement to the miner with a fresh challenge. sdk: { notifyMinerClose,
+ * signSessionRequest, u8aToHex }. key is the channel's session key, enclaveKey the miner's.
+ */
+export function closeDelivery(endpoint, sdk, { fetchImpl = (...a) => globalThis.fetch(...a), timeoutMs = 60_000 } = {}) {
+  const base = String(endpoint).replace(/\/$/, '');
+  return async (claim, key, enclaveKey) => {
+    const headers = { 'x-flop-session-key': sdk.u8aToHex(enclaveKey) };
+    const probe = await fetchImpl(`${base}/session/info`, { headers, redirect: 'error', signal: AbortSignal.timeout(10_000) });
+    const challenge = probe.headers.get('x-flop-session-challenge');
+    await probe.body?.cancel();
+    if (!challenge) throw new Error('miner did not advertise a session authentication challenge');
+    const signed = (method, path, body) => sdk.signSessionRequest(key, claim.channelId, method, path, body, challenge);
+    return sdk.notifyMinerClose(base, claim, headers, AbortSignal.timeout(timeoutMs), signed);
+  };
+}
