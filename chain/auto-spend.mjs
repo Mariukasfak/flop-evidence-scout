@@ -322,6 +322,8 @@ try {
       for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
+          // Every listed minimum is above what we have: no use watching (2026-12-23, Scout, 5 minutes a run).
+          if (listed?.data.length && !listed.data.some((x) => Number(x?.minEscrowFlop) * 1000 <= Number(reach))) { why.push(`no listed miner takes ${Number(reach) / 1000} FLOP`); return null; }
           const m = lastResortPick(body, reach, { proven: provenMiners(j), avoid, soft, t });
           const c = m ? checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, reach, soft) : { ok: false };
           if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli, load: offerLoad(m.miner, c) };
