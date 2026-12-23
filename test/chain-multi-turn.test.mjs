@@ -143,10 +143,10 @@ const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
 const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
 
 // offer: { maxTurns, maxDuration } opens on the miner's signed offer with these terms, else by force with ours.
-async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
+async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, endsAt = null, slower = 1, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
   const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
   let clock = 0; const sleep = async (ms) => { clock += ms; await new Promise((r) => setImmediate(r)); };
-  const block = () => 5000n + BigInt(Math.floor(clock / 1900));
+  const block = () => 5000n + BigInt(Math.floor(clock / 1900 / slower));
   const enclave = sdk.SessionKey.generate(); const fill = (n) => new Uint8Array(32).fill(n);
   const identity = { requestedSlug: 'qwen/qwen3-14b', registryModel: 'Qwen3-14B', registryVersion: '1', modelHash: fill(1), measuredRoot: fill(2), decodePolicyHash: fill(3), precision: 1 };
   const advertised = { ...identity, backendModelName: 'qwen3-14b' };
@@ -206,12 +206,12 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
     live = session;
     const done = (job, r, turn) => queue.done(job, { answer: new TextDecoder().decode(r.output), turn });
     done(first, receipt, 0);
-    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, basePerTurn: 1n, maxTurns: turns, window: limit, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } });
+    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, basePerTurn: 1n, maxTurns: turns, window: limit, endsAt, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } });
   }, () => {}, () => clock);
   try {
     const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 10n ** 19n, maxTokens: 384, via: offer ? 'offer' : 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
     const notes = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    return { r, ended, live, notes, asked, closes, log, ch, blocks: Number(block() - ch.openedAt), queue };
+    return { r, ended, live, notes, asked, closes, log, ch, clock, blocks: Number(block() - ch.openedAt), queue };
   } finally { undo(); fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -242,6 +242,15 @@ test('a session on the SDK itself: opened on the miner\'s offer it has the offer
   assert.equal(s.ch.maxTurns, 20); assert.equal(s.ch.maxDuration, 2400n); assert.ok(load.window < 1900);
   assert.ok(s.live.turnsVerified() >= 15, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
   assert.ok(s.r.settlement.aggregateGn > 14_000_000n); assert.ok(s.blocks <= load.window - 120, `closed after ${s.blocks} blocks, planned ${load.window}`);
+});
+
+test('a session on the SDK itself: blocks that come slower than planned end it by the clock, settled before the caller ends us (2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const load = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { blockSeconds: 1.9 });
+  const run = (o) => rehearse({ offer: { maxTurns: 20, maxDuration: 2400n }, texts: 1400, limit: load.window, cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000, slower: 1.4, ...o });
+  const limit = 65 * 60_000; const without = await run({}); const s = await run({ endsAt: limit });
+  assert.ok(without.clock > limit, `the case is real: ${Math.round(without.clock / 60_000)} min without the clock`);
+  assert.match(s.ended, /the clock leaves no room/); assert.ok(s.clock < limit - 4 * 60_000, `done after ${Math.round(s.clock / 60_000)} min`);
+  assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.r.settlement.aggregateGn > 0.7 * Number(without.r.settlement.aggregateGn));
 });
 
 test('a session on the SDK itself: a failed later turn, a changed challenge and a lost hand-over still settle what was read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {

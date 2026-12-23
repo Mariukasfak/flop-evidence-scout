@@ -25,6 +25,10 @@ export const TURN_POLICY = Object.freeze({
   closeBlocks: 240n,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
+  // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
+  // 14 of 193 cases the next hour's blocks came over 1.19 times slower than the 300 we planned with,
+  // and a session planned in blocks alone would have been ended before its settle.
+  settleMs: 7 * 60_000,
   // Share of the capacity we plan with: a recalibration may lower it before the settle.
   capPct: 88n,
   maxTurns: 40,
@@ -113,9 +117,10 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
  * work: { next(scale, most) -> job | null, done(job, receipt, turn, seconds), release(job, why, failed) }, job =
  * { prompt, tokens }; scale is how many real tokens an estimated one turned out to be, most the
  * real tokens this miner reads in turnSeconds, going by the turn before.
+ * endsAt: when the caller ends us, on now()'s clock; the last turn leaves settleMs before it.
  * Ends at the first turn that fails: what is verified gets settled.
  */
-export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, work, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
+export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
   let base = policy.gnPerToken; let scale = 1; let most = Infinity;
   const learn = (receipt, tokens, seconds) => {
     const real = Number(receipt.promptTokens ?? 0n);
@@ -135,7 +140,8 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     let seen; let v;
     for (;;) {
       seen = await snapshot();
-      v = nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window }, policy);
+      v = endsAt !== null && now() + policy.settleMs > endsAt ? { stop: 'the clock leaves no room for another turn and the settle' }
+        : nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window }, policy);
       if (!v.wait) break;
       await pause(v.wait);
     }

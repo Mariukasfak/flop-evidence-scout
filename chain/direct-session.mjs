@@ -17,7 +17,8 @@
  * text (work-queue.mjs), the first one included; --prompt is used when nothing unread is left. The
  * session then takes most of its window for the one open fee (multi-turn.mjs). --first-tokens and
  * --turn-tokens (1,000-38,000) say how much text the first and each later turn carries, --window N
- * after how many blocks we mean to be done when an offer keeps the channel open for longer.
+ * after how many blocks we mean to be done when an offer keeps the channel open for longer, and
+ * --time-limit N after how many seconds the caller ends this process, settled or not.
  *
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
  * FLOP_RPC / FLOP_INDEXER_URL, devnet fallback); the faucet's /chain must report
@@ -76,6 +77,9 @@ const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
 const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);
 const window = opt('window') === undefined ? null : Number(opt('window'));
 if (window !== null && !(Number.isSafeInteger(window) && window >= 300)) { console.log('--window must be 300 blocks or more'); process.exit(1); }
+const timeLimit = opt('time-limit') === undefined ? null : Number(opt('time-limit'));
+if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must be 600 seconds or more'); process.exit(1); }
+const endsAt = timeLimit === null ? null : Date.now() + (timeLimit - process.uptime()) * 1000;
 const queue = args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
 const firstJob = queue?.next({ tokens: firstTokens }) ?? null;
 const prompt = firstJob?.prompt ?? (promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?'));
@@ -171,7 +175,7 @@ try {
     // An offer carries its own turn limit; a force open the one we asked for.
     const limit = Math.min(maxTurns, (await api.query.computeChannel.channels(channelId)).unwrap().sla.maxTurns.toNumber());
     ended = await runExtraTurns({
-      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, firstSeconds: seconds, basePerTurn: rt.basePerTurn, maxTurns: limit, window, log: say,
+      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, firstSeconds: seconds, basePerTurn: rt.basePerTurn, maxTurns: limit, window, endsAt, log: say,
       snapshot: () => rt.snapshot(channelId), pause: (blocks) => new Promise((r) => setTimeout(r, pauseMs(blocks))),
       work: {
         next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
