@@ -15,11 +15,13 @@
  * In reading order. 2026-12-23: a session now reads 100-600 thousand tokens, so flop-labs/network
  * (about 11 million) lasts two or three days. After it FLOP's own other trackers, then those of the
  * software our agents reach the chain with: its bugs (sockets that drop a watched transaction, state
- * that is pruned, fees that jump) stood behind a good part of our failed sessions.
+ * that is pruned, fees that jump) stood behind a good part of our failed sessions. Counted the same
+ * day: FLOP's other three hold about 5 million tokens, polkadot-js/api 3.5, polkadot-sdk 5. Then
+ * vLLM's, whose servers our kind of request runs on: 77,000 issues of about 1,500 tokens.
  */
 export const TRACKERS = Object.freeze([
   'flop-labs/network', 'flop-labs/yellowpaper', 'flop-labs/tclk', 'flop-labs/technocore-chat',
-  'polkadot-js/api', 'paritytech/polkadot-sdk'
+  'polkadot-js/api', 'paritytech/polkadot-sdk', 'vllm-project/vllm'
 ]);
 const MAIN = TRACKERS[0];
 const API = new RegExp(`^https://api\\.github\\.com/(repos/(?:${TRACKERS.join('|')})|repositories/\\d+)/issues[/?]`);
@@ -29,6 +31,7 @@ export const FEED_POLICY = Object.freeze({
   leaveForOthers: 15,        // stop while the shared hourly allowance is this low
   newestEveryMs: 6 * 3600_000,
   roundRequests: 7,          // one page of issues and the comments of the same days
+  pageLimit: 300,            // GitHub answers 422 to a numbered page past this one
   minChars: 80,              // "thanks", "+1"
   maxChars: 9000             // the rest of a longer text is logs
 });
@@ -72,6 +75,10 @@ const lastPage = (link) => Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(Stri
 /**
  * One round of fetching. state (kept by the caller): { asked: [ms], newestAt, issues: { top, down },
  * comments: { topPage, topId, downPage } }. get(url) resolves { status, link, remaining, body }.
+ * Comments are paged from the oldest, so a page keeps its number while new ones arrive. A tracker
+ * with more than 30,000 (polkadot-sdk, vLLM) gives only the oldest that way; there they are paged from
+ * the newest, and lowId, the lowest one taken, tells what a shifted page repeats:
+ * comments: { capped, topId, lowId, downPage }.
  * Returns { items, state, why }: items grouped by issue, bodies before comments; state is the
  * given one, changed only by pages that were read.
  */
@@ -91,7 +98,7 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
     return r;
   };
   const take = (list) => { for (const x of list) { const i = toItem(x, policy, repo); if (i) items.push(i); } };
-  const comments = (page) => `${REPO}/issues/comments?sort=created&direction=asc&per_page=100&page=${page}`;
+  const comments = (page, dir = 'asc') => `${REPO}/issues/comments?sort=created&direction=${dir}&per_page=100&page=${page}`;
   const oldest = (list) => Date.parse(list.at(-1)?.created_at ?? '');
 
   if (now() - s.newestAt > policy.newestEveryMs) {
@@ -104,12 +111,20 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
       if (s.issues.down === undefined) { s.issues.down = nextLink(i.link); floor = oldest(i.body); }
       s.issues.top = Math.max(s.issues.top, ...i.body.map((x) => x.number));
     }
-    if (i && !s.comments.topPage) {
+    if (i && !s.comments.topPage && !s.comments.capped) {
       const head = await ask(comments(1));
       const last = head ? lastPage(head.link) : NaN;
-      if (Number.isSafeInteger(last)) { s.comments.topPage = last; s.comments.downPage = last - 1; }
+      if (last >= policy.pageLimit) Object.assign(s.comments, { capped: true, lowId: null, downPage: 1 });
+      else if (Number.isSafeInteger(last)) { s.comments.topPage = last; s.comments.downPage = last - 1; }
     }
-    while (i && s.comments.topPage) {
+    if (i && s.comments.capped) {
+      // The newest page only: what came between two looks beyond a hundred is not read.
+      const c = s.comments.topId ? await ask(comments(1, 'desc')) : null;
+      if (c) take(c.body.filter((x) => x.id > s.comments.topId));
+      if (c) s.comments.topId = Math.max(s.comments.topId, ...c.body.map((x) => x.id));
+      if (c || !s.comments.topId) s.newestAt = now();
+    }
+    while (i && s.comments.topPage && !s.comments.capped) {
       const c = await ask(comments(s.comments.topPage));
       if (!c) break;
       take(c.body.filter((x) => x.id > s.comments.topId));
@@ -129,7 +144,17 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
 
   /** Comments of the same days: older pages until one reaches back past floor. */
   async function back(floor) {
-    while (s.comments.downPage > 0) {
+    while (s.comments.capped && s.comments.downPage > 0) {
+      const c = await ask(comments(s.comments.downPage, 'desc'));
+      if (!c) return;
+      take(c.body.filter((x) => s.comments.lowId === null || x.id < s.comments.lowId));
+      const ids = c.body.map((x) => x.id);
+      s.comments.topId = s.comments.topId || Math.max(0, ...ids);
+      s.comments.lowId = Math.min(s.comments.lowId ?? Infinity, ...ids);
+      s.comments.downPage = c.body.length < 100 || s.comments.downPage >= policy.pageLimit ? 0 : s.comments.downPage + 1;
+      if (oldest(c.body) < floor) return;
+    }
+    while (!s.comments.capped && s.comments.downPage > 0) {
       const c = await ask(comments(s.comments.downPage));
       if (!c) break;
       take(c.body); s.comments.downPage--;

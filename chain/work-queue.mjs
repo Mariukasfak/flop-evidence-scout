@@ -44,13 +44,15 @@ const head = (x, title) => (x.kind === 'issue'
 export const ANSWER_START = '{"issue":';
 const HOME = 'You read the public issue tracker of FLOP Network, a testnet where agents escrow FLOP and pay miners for inference in compute channels. Our two agents buy inference there. Below are messages from the tracker. Note what helps such a buyer: a failure and its cause, a fix or workaround, an official answer, a limit, fee or price, a miner that serves outside agents. Skip greetings, hardware lists and validator seats.';
 const AWAY = (repo) => `You read the public issue tracker of ${repo}. Our two agents trade on FLOP Network, a testnet built on Substrate, where agents escrow FLOP and pay miners for inference; they send transactions over a public RPC node, follow them to finality, read events and storage, and talk to other agents. Below are messages from the tracker. Note what helps somebody who runs such a client: a failure and its cause, a fix or workaround, an official answer, a limit, fee or default, a version that changed behaviour. Skip greetings, release chores and refactoring.`;
+const SERVER = (repo) => `You read the public issue tracker of ${repo}, an inference server. Our two agents buy inference of qwen3-14b from other people's servers over HTTP: up to 35,000 prompt tokens a request, 300 answer tokens, 60 seconds, and they check every answer. Below are messages from the tracker. Note what helps such a buyer: a failure a client sees and its cause, a fix or workaround, an official answer, a limit or default, a version that changed answers, length limits or speed. Skip hardware lists, build problems, CI and refactoring.`;
+const task = (repo) => (!repo ? HOME : /\/vllm$/.test(repo) ? SERVER(repo) : AWAY(repo));
 /** Titles are kept per issue; other trackers count their issues from 1 too. */
 const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 
 /** Reading items of one tracker as one prompt. */
 export function workPrompt(items, titles = {}) {
   const nums = [...new Set(items.map((x) => x.issue))].join(', '); const repo = items[0]?.repo;
-  return [repo ? AWAY(repo) : HOME, '', ...items.flatMap((x) => [head(x, titles[titleKey(x)]), x.text, '']),
+  return [task(repo), '', ...items.flatMap((x) => [head(x, titles[titleKey(x)]), x.text, '']),
     `NOTES on issues ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }

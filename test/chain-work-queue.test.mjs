@@ -80,6 +80,29 @@ test('feedAll: the next tracker is read once the one before is, the allowance is
   assert.match(spent.why, /hourly limit.*flop-labs\/network/);
 });
 
+test('feedRound: a tracker with more comments than GitHub pages is read from the newest on, each once', async () => {
+  // As polkadot-sdk on 2026-12-23: page 301 answers 422, and paging from the oldest never comes to an end.
+  const t = tracker(); let now = Date.parse(at(300)); let state; const got = []; const refused = [];
+  const get = async (url) => {
+    const u = new URL(url); if (!u.pathname.endsWith('/comments')) return t.get(url);
+    const page = Number(u.searchParams.get('page')); t.asked.push(url);
+    if (page > 3) { refused.push(url); return { status: 422, remaining: 50, body: { message: 'pagination is limited' } }; }
+    const all = u.searchParams.get('direction') === 'desc' ? [...t.comments].reverse() : t.comments;
+    return { status: 200, remaining: 55, link: `<${u.origin}${u.pathname}?per_page=100&page=3>; rel="last"`, body: all.slice((page - 1) * 100, page * 100) };
+  };
+  const policy = { ...FEED_POLICY, pageLimit: 3, hourlyLimit: 999 };
+  const round = async () => { const r = await feedRound(state, get, { now: () => now, policy }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); return r; };
+  const one = await round(); assert.equal(one.why, 'round done'); assert.equal(one.items[0].issue, 250); assert.equal(one.items[1].issue, 250, 'with the comments of the same days');
+  // Twelve new ones shift the pages by twelve: those are not read twice.
+  for (let i = 0; i < 12; i++) t.comments.push({ id: 5000 + i, issue_url: '/issues/9', body: body(`late ${i}`), created_at: at(301), user: {} });
+  let r; for (let i = 0; i < 12; i++) { r = await round(); if (r.why === 'everything read') break; }
+  assert.equal(r.why, 'everything read'); assert.equal(refused.length, 0, 'no page is asked for that GitHub refuses');
+  assert.equal(got.filter((x) => x.kind === 'issue').length, 250); const ids = got.filter((x) => x.kind === 'comment').map((x) => x.id);
+  assert.equal(new Set(ids).size, ids.length); assert.ok(ids.length >= 288 && ids.length <= 300, `${ids.length} of the newest 300`);
+  now += policy.newestEveryMs + 1;
+  assert.equal((await round()).items.length, 12, 'the new ones at the next look'); assert.equal((await round()).why, 'everything read');
+});
+
 test('a job holds texts of one tracker, titles and notes name it', () => {
   const dir = fresh(); const q = workQueue(dir, { now: () => 'now' }); const away = items(4, 60).map((x) => ({ ...x, repo: 'polkadot-js/api', title: `Socket ${x.issue}` }));
   q.add([...items(3, 60), ...away, { ...away[0], id: 'c1', kind: 'comment', issue: 60, text: 'The provider lost the subscription after a reconnect. '.repeat(3) }]);
@@ -87,6 +110,7 @@ test('a job holds texts of one tracker, titles and notes name it', () => {
   const b = q.next({ tokens: 9000 }); assert.equal(b.repo, 'polkadot-js/api'); assert.equal(b.items.length, 5);
   assert.match(b.prompt, /^You read the public issue tracker of polkadot-js\/api\./); assert.match(b.prompt, /### Comment on issue 60 "Socket 60"/); assert.match(b.prompt, /"limit" or "change"/);
   q.done(b, { answer: '60, "kind": "fix", "note": "subscribe again after the provider reconnects"}\nEND' });
+  assert.match(workPrompt([{ ...away[0], repo: 'vllm-project/vllm' }]), /^You read the public issue tracker of vllm-project\/vllm, an inference server\./);
   const rows = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(rows[0].repo, undefined); assert.equal(rows[1].repo, 'polkadot-js/api'); assert.equal(rows[1].notes.length, 1);
   fs.rmSync(dir, { recursive: true });
