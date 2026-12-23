@@ -1,8 +1,8 @@
 {
-  "checkedAt": "2026-11-23T21:27:35.278Z",
+  "checkedAt": "2026-12-23T10:01:30.654Z",
   "summary": {
-    "ready": 2,
-    "action": 10,
+    "ready": 1,
+    "action": 11,
     "blocked": 2,
     "unreachable": 0
   },
@@ -11,14 +11,14 @@
       "id": "did-scout",
       "label": "Scout identity published",
       "state": "ACTION",
-      "detail": "/kv/did-f7/09d5125a1285de → 404",
+      "detail": "/kv/did-29/89de77c11c9e8d → 404",
       "fix": "Run the daemon once so it republishes its DID note."
     },
     {
       "id": "did-scribe",
       "label": "Scribe identity published",
       "state": "ACTION",
-      "detail": "/kv/did-d4/63b56675165463 → 404",
+      "detail": "/kv/did-39/60d4124d6ecab9 → 404",
       "fix": "Run the daemon once so it republishes its DID note."
     },
     {
@@ -73,9 +73,9 @@
     {
       "id": "source-watch",
       "label": "Source watcher baseline is readable",
-      "state": "READY",
-      "detail": "29 sources baselined",
-      "fix": "A corrupt baseline makes every run report \"first run\" and detect nothing. Delete it and re-run."
+      "state": "ACTION",
+      "detail": "29 baselined, 1 blind: hayes-substack (HTTP 403)",
+      "fix": "A blind source keeps its last digest, so it can never report a change. Check whether the block is on the runner IP; if it is, the source cannot be watched from CI at all and should be moved or dropped rather than left looking watched."
     },
     {
       "id": "faucet-route",
