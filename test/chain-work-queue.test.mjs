@@ -147,5 +147,10 @@ test('refill asks for more only while little is waiting', async () => {
   assert.equal(r.added, 200); assert.deepEqual(q.feedState(), { rounds: 2 });
   assert.ok(r.waiting > 90_000 && r.waiting < 200_000, `${r.waiting} tokens for 200 texts`);
   const more = await refill(q, round, null, { tokens: 1000 }); assert.equal(rounds, 2); assert.equal(more.why, 'enough waiting');
+  // feedAll names the tracker behind its reason: still a round, not the end (2026-12-23).
+  const named = async () => ({ ...await round(), why: 'round done, flop-labs/network' });
+  assert.equal((await refill(q, named, null, { rounds: 3, tokens: 9_000_000 })).added, 300);
+  const stop = async () => ({ ...await round(), why: 'hourly limit of 25 requests, flop-labs/network' });
+  assert.equal((await refill(q, stop, null, { rounds: 3, tokens: 9_000_000 })).added, 100);
   fs.rmSync(dir, { recursive: true });
 });

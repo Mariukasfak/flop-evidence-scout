@@ -148,13 +148,13 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
   return api;
 }
 
-/** Fetch more reading until tokens of it wait. feedRound and get come from issue-feed.mjs. */
+/** Fetch more reading until tokens of it wait. feedRound (or feedAll) and get come from issue-feed.mjs. */
 export async function refill(queue, feedRound, get, { tokens = WORK_POLICY.waitingTokens, rounds = 3 } = {}) {
   let added = 0; let why = 'enough waiting';
   for (let i = 0; i < rounds && queue.waiting() < tokens; i++) {
     const r = await feedRound(queue.feedState(), get);
     added += queue.add(r.items); queue.saveFeed(r.state); why = r.why;
-    if (r.why !== 'round done') break;
+    if (!r.why.startsWith('round done')) break; // feedAll names the tracker behind it
   }
   return { added, waiting: queue.waiting(), why };
 }

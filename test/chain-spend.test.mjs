@@ -328,7 +328,6 @@ test('sessionEscrow: a grant goes out in 0.6 FLOP sessions (G_n vouchers, 2026-1
   while (left >= SPEND_POLICY.minEscrowMilli) { const p = sessionEscrow(left); parts.push(p); left -= p; }
   assert.deepEqual(parts, [...Array(14).fill(600n), 1200n]);
   assert.ok(SPEND_POLICY.sessionMilli >= SPEND_POLICY.minEscrowMilli, 'a session still pays the 0.425 refill minimum (85% of 0.6)');
-  assert.ok(SPEND_POLICY.pickTries >= 2 && SPEND_POLICY.pickTries <= 6, 'the picker is asked again, a few times only, when it names an avoided miner');
   assert.ok(SPEND_POLICY.maxSessionsPerRun >= 5);
 });
 
@@ -412,6 +411,9 @@ test('checkOfferPick: tensormesh edge with a signed mailbox offer within escrow 
   const ok = checkOfferPick(pick, offers, 9897n);
   assert.equal(ok.ok, true, ok.why);
   assert.equal(ok.minMilli, 500n);
+  assert.deepEqual([ok.maxTurns, ok.maxDurationBlocks], [1024, 1200], 'what the channel gets with it');
+  const two = checkOfferPick(pick, { data: [{ offer }, { offer: { ...offer, minEscrow: '300000000000000001', maxTurns: 8, maxDuration: undefined } }] }, 9897n);
+  assert.deepEqual([two.minMilli, two.maxTurns, two.maxDurationBlocks], [301n, 8, null], 'the terms belong to the smallest one');
   assert.match(checkOfferPick({ error: 'no miner here acknowledges a force open of 9.9 FLOP right now; the lowest is 30 FLOP', min_escrow_flop: 30 }, offers, 9897n).why, /no tensormesh edge/);
   assert.match(checkOfferPick({ ...pick, endpoint: 'https://evil.example' }, offers, 9897n).why, /not a tensormesh edge/);
   assert.match(checkOfferPick({ ...pick, free_slots: 0 }, offers, 9897n).why, /free slots/);
@@ -977,6 +979,46 @@ test('bestLanes: the miner where a FLOP settles the most G_n, among those with r
   // The picker names gc miners now, on tensormesh's own domain only.
   assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-29.tensormesh.app', min_escrow_flop: 10, free_slots: 3 }, 12000n).ok, true);
   for (const bad of ['https://gc-29.tensormesh.app.evil.example', 'https://gc-29.f.tensormesh.app', 'https://x.tensormesh.app', 'http://gc-29.tensormesh.app']) assert.equal(ENDPOINT.test(bad), false, bad);
+});
+
+test('feePlan via offer: an open on a signed offer costs a third more than a force open (12-20..22: 1.160-1.167 beside the escrow at 100x)', () => {
+  const force = feePlan(100); const offer = feePlan(100, SPEND_POLICY, { via: 'offer' });
+  assert.equal(force.openMilli, 930n); assert.equal(offer.openMilli, 1230n);
+  assert.ok(Number(offer.openMilli) >= 1167 * 1.03, 'what the dearest one cost, and some room');
+  assert.equal(offer.reserveMilli, 60n + 101n * 28n);
+  assert.equal(offer.planMult, force.planMult);
+  // Scribe, 2026-12-23 06:43 UTC: 13.156 free still pays a 10 FLOP session on an offer.
+  assert.equal(escrowMilli(13_156n * MILLI, SPEND_POLICY, offer.reserveMilli), 10_268n);
+  assert.equal(feePlan(100, SPEND_POLICY, { overdue: true, via: 'offer' }).reserveMilli, 30n + 1212n);
+});
+
+test('laneByOffer: the offer decides, one miner is asked at a time, and no more than needed (2026-12-23)', async () => {
+  const { laneByOffer, laneName, bestLanes } = await import('../chain/spend-lib.mjs');
+  const row = (n, miner, o) => ({ name: `edge-${n}`, miner, endpoint: `https://edge-${n}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, capacity_fits: true, capacity_free_slots: 9, maxDurationBlocks: 2400, minEscrowFlop: '10', maxTurns: 20, cap_gflops: 484442, in_progress: 14, ...o });
+  const E58 = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX'; const E16 = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR'; const E14 = '5DG8WsMWN2Hgd631rzM2T8PVqVWe64GdU3QR1H8MfeGE4354';
+  const body = { data: [row(16, E16, { session_gflops: 15138 }), row(58, E58, { session_gflops: 31702, cap_gflops: 2028936 }), row(14, E14, { session_gflops: 14000 })] };
+  const about = { blockSeconds: 1.72, openMilli: 1230n }; const lanes = bestLanes(body, 12000n, new Set(), about);
+  assert.deepEqual(lanes.map(laneName), ['edge-58', 'edge-16', 'edge-14']);
+  const asked = []; const terms = { [E16]: { ok: true, minMilli: 10000n, maxTurns: 20, maxDurationBlocks: 2400 }, [E14]: { ok: true, minMilli: 10000n, maxTurns: 20, maxDurationBlocks: 2400 }, [E58]: { ok: false, why: 'no signed offer' } };
+  const offer = async (m) => { asked.push(laneName(m)); return terms[m.miner]; };
+  // The first lists 51 free places and signs nothing; the second signs what it lists, so the third is not asked.
+  const a = await laneByOffer(lanes, offer, about);
+  assert.equal(laneName(a.best), 'edge-16'); assert.deepEqual(asked, ['edge-58', 'edge-16']); assert.match(a.why, /edge-58: no signed offer/);
+  assert.equal(a.best.minMilli, 10000n); assert.deepEqual(a.best.load, lanes[1].load);
+  // The second signs eight turns for 8 FLOP where it lists twenty for 10: the third is better.
+  terms[E16] = { ok: true, minMilli: 8000n, maxTurns: 4, maxDurationBlocks: 2400 }; asked.length = 0;
+  const b = await laneByOffer(lanes, offer, about);
+  assert.equal(laneName(b.best), 'edge-14'); assert.equal(asked.length, 3);
+  // Nobody better: the poor offer itself, at its own size.
+  terms[E14] = { ok: false, why: 'no signed offer' };
+  const c = await laneByOffer(lanes, offer, about);
+  assert.equal(laneName(c.best), 'edge-16'); assert.equal(c.best.floor, 8); assert.equal(c.best.load.turns, 4); assert.ok(c.best.load.gn < lanes[1].load.gn / 2);
+  // An offer with a short window carries less; one that does not say keeps the list's figures.
+  terms[E58] = { ok: true, minMilli: 10000n, maxTurns: null, maxDurationBlocks: 1200 };
+  const d = await laneByOffer(lanes.slice(0, 1), offer, about); assert.equal(d.best.load.window, 1200); assert.equal(d.best.load.turns, 20);
+  asked.length = 0; terms[E58] = terms[E16] = { ok: false, why: 'x' };
+  assert.equal((await laneByOffer(lanes, offer, { ...about, most: 2 })).best, null); assert.equal(asked.length, 2);
+  assert.deepEqual(await laneByOffer([], offer, about), { best: null, why: '' });
 });
 
 test('refundHold: the fee that brings a large escrow back is not spent on another session (2026-12-22)', async () => {

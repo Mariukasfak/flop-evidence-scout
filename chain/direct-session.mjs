@@ -144,6 +144,12 @@ try {
       }, 5_000).unref();
     });
   }
+  // An open the miner has no room for fails on chain and costs its fee all the same, 1.1 FLOP at
+  // 100x (2026-12-19 edge-17, 12-20 edge-38: MinerCapacityFullyReserved): so the chain is asked first.
+  if (via === 'offer') {
+    const room = await computeChannel.readMinerCapacity(api, miner).catch(() => null);
+    if (room && !room.fits) throw new Error(`the miner has no room on chain (${room.reason}: ${room.reserved} of ${room.cap} G_n/s reserved, a session takes ${room.rate}). No channel was submitted`);
+  }
   const options = { api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) };
   // The SDK exports its session flow but not the runtime it builds for itself, so by file.
   const { createDirectSessionRuntime } = await import(new URL('./node_modules/@flop-labs/sdk/dist/compute-channel/direct-session-chain.js', import.meta.url).href);

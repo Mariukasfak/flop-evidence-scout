@@ -3,9 +3,10 @@
  *
  * Opening a channel costs the same (0.79 FLOP at 100x) whether it carries one turn or ten, and the
  * airdrop counts the G_n of the whole settled channel. runDirectSession buys one turn; nearly every
- * other buyer buys several (2026-12-22, 40 blocks: 172 of 184 force opens asked for 2-1024 turns).
- * On the miners we use, sessions of 4 and 8 turns settled 6.1-7.1M G_n for 0.9-1.2 FLOP while ours
- * settled 0.7M for 1.9.
+ * other buyer on the miners we use buys several (2026-12-23: of their last 726 settled channels 17
+ * were opened for one turn; median 1.1M G_n at 9-20 turns, up to 58M above that). Ours settled 0.7M.
+ * They open on the miner's signed offer, which names the turns: a force open with many was
+ * acknowledged by none of them.
  *
  * What bounds a session is the pallet's allowance: a settle passes only when G_n <= capacity x
  * blocks since the open, inside the channel's window. So turns are paced to the allowance. Each one

@@ -60,7 +60,6 @@ export const SPEND_POLICY = Object.freeze({
   // hours left before the next claim bound the number of sessions too.
   sessionLaneMs: 65 * 60_000,
   refillEveryMs: 24 * 3600_000,
-  pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
   // 2026-12-20: at 100x fees a stuck channel stays Open for days (its refund costs more than 25% of
   // the escrow), so two 1.86 FLOP channels (edge-58 lost the session, edge-10 never settled) stopped
@@ -84,12 +83,6 @@ export const SPEND_POLICY = Object.freeze({
   // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
   // and the pause another 45-50, so Scribe made 9 settles in 16 h with 62 FLOP idle.
   failPauseMs: 10 * 60_000,
-  // Before the picker names an unknown edge, look this often for a proven one to accept again
-  // (acceptingNow flips within a minute). 2026-12-16..19: proven edges settled 20 of 28, first-time
-  // edges 11 of 28, and a failure costs ~2.1 FLOP and half an hour.
-  // 2026-12-23: 1 (was 8). bestLanes looks at the same list first and does the waiting.
-  provenTries: 1,
-  provenPollMs: 30_000,
   // bestLanes: a miner we have not settled with yet counts at this share of its value, and a lane
   // worth less than laneShare of the best one on the list (busy ones included) is taken only after
   // laneTries looks: escrow is what we lack, not minutes.
@@ -97,6 +90,12 @@ export const SPEND_POLICY = Object.freeze({
   laneShare: 0.6,
   laneTries: 15,
   lanePollMs: 12_000,
+  // How many of them are asked for an offer in one look, and in the last one.
+  laneOffers: 4,
+  lastLaneOffers: 10,
+  // Unread text kept waiting for the turns: two sessions of the largest kind. GitHub gives us about
+  // 700,000 tokens an hour (issue-feed.mjs hourlyLimit), so every run adds to it, spending or not.
+  readingTokens: 1_200_000,
   // Nobody usable: keep looking at the operator's list, where edges accept for a few seconds.
   listTries: 30,
   listPollMs: 8_000,
@@ -124,6 +123,7 @@ export const SPEND_POLICY = Object.freeze({
   // grant (0.42 FLOP an hour).
   buyerFeeBaseMilli: 30n,
   buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
+  buyerOfferFeePerMult: 12,   // milli-FLOP per 1x, openChannelWithOffer (measured 11.1-11.7: 1.16 beside the escrow at 100x)
   buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
   maxChainMultiplier: 145,
   // auto-spend waits inside a run for the multiplier to dip to enterMultiplier or lower; a third
@@ -230,12 +230,14 @@ export function agentOrder(agents, claimState, journal, now = Date.now(), policy
 
 /**
  * Our own fees at this chain fee multiplier (transactionPayment.nextFeeMultiplier, 1 = normal):
- * may we sign, and how much must stay free beside the escrow.
+ * may we sign, and how much must stay free beside the escrow. via: how the channel is opened; an
+ * open on a miner's signed offer costs a third more than a force open.
  */
-export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, late = false } = {}) {
+export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, late = false, via = 'force' } = {}) {
   const m = Number(chainMult);
   if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
-  const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * policy.buyerOpenFeePerMult));
+  const perOpen = via === 'offer' ? policy.buyerOfferFeePerMult : policy.buyerOpenFeePerMult;
+  const open = policy.buyerFeeBaseMilli + BigInt(Math.ceil(m * perOpen));
   const ceiling = overdue ? (late ? policy.lateMaxMultiplier : policy.urgentMaxMultiplier) : policy.maxChainMultiplier;
   if (m > ceiling) return { ok: false, why: `chain fees ${m.toFixed(1)}x normal, above the ${ceiling}x ceiling (our open alone would burn about ${open} milli)` };
   // Room for the climb between this look and the signature a few blocks later (+3% a block):
@@ -248,8 +250,8 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
   // more (journal 12-14: Scribe 0.752 at 88.7x and 0.788 at 92.8x, picker 0.6 at 84x; the model
   // here gives 0.83 / 0.87 / 0.79) and direct-session signs nothing above planMult.
   const need = overdue
-    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * policy.buyerOpenFeePerMult))
-    :2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (policy.buyerOpenFeePerMult + policy.buyerRefundFeePerMult)));
+    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * perOpen))
+    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (perOpen + policy.buyerRefundFeePerMult)));
   return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue ? ' (overdue grant: open fee reserved, refund not)' : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
 
@@ -747,7 +749,8 @@ export function checkPick(pick, escrow, avoid = new Set(), policy = SPEND_POLICY
  * 0.5 FLOP, maxTurns 1024, maxDuration 1200 on 2026-12-09) and its homepage says the CLI's
  * offer route works. pick: the picker's answer for a 30 FLOP session (only to learn an edge
  * with free slots); offers: mailbox /api/session-offers?miner= for that miner. The user approved
- * the extra lanes on 2026-12-09. Returns the smallest escrow its offer accepts (milli).
+ * the extra lanes on 2026-12-09. Returns the smallest escrow its offer accepts (milli) and what the
+ * channel gets with it: maxTurns, maxDurationBlocks (null when the offer does not say).
  */
 export function checkOfferPick(pick, offers, escrow, avoid = new Set()) {
   if (!pick || typeof pick !== 'object' || pick.miner === undefined) return { ok: false, why: 'no tensormesh edge to ask for an offer' };
@@ -758,10 +761,10 @@ export function checkOfferPick(pick, offers, escrow, avoid = new Set()) {
   if (avoid.has(pick.miner)) return { ok: false, why: `miner ${pick.miner.slice(0, 8)}… failed us in the last 24 h` };
   const list = (Array.isArray(offers?.data) ? offers.data : []).filter((d) => d?.offer?.miner === pick.miner);
   if (list.some((d) => d?.onChainFacts?.blacklisted === true)) return { ok: false, why: 'miner blacklisted on chain' };
-  const mins = list.map((d) => { try { return BigInt(d.offer.minEscrow); } catch { return null; } }).filter((v) => v !== null && v <= BigInt(escrow) * MILLI);
-  if (!mins.length) return { ok: false, why: `no signed mailbox offer from ${pick.miner.slice(0, 8)}… within ${escrow} milli` };
-  const low = mins.reduce((x, y) => (y < x ? y : x));
-  return { ok: true, why: 'tensormesh edge, signed mailbox offer within escrow', minMilli: (low + MILLI - 1n) / MILLI };
+  const terms = list.map(({ offer: o }) => { try { return { min: BigInt(o.minEscrow), maxTurns: Number(o.maxTurns) || null, maxDurationBlocks: Number(o.maxDuration) || null }; } catch { return null; } }).filter((o) => o !== null && o.min <= BigInt(escrow) * MILLI);
+  if (!terms.length) return { ok: false, why: `no signed mailbox offer from ${pick.miner.slice(0, 8)}… within ${escrow} milli` };
+  const { min, ...rest } = terms.reduce((x, y) => (y.min < x.min ? y : x));
+  return { ok: true, why: 'tensormesh edge, signed mailbox offer within escrow', minMilli: (min + MILLI - 1n) / MILLI, ...rest };
 }
 
 /**
@@ -789,19 +792,45 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * edge-14 17M and a gc miner 5M; the picker, which spreads load, named a gc miner every time.
  * Two free places at least: the last one is often gone before our open is acknowledged.
  * known: miners that settled for us; busy: also those without room now, to see what we could wait
- * for; blockSeconds and seconds go to sessionLoad.
+ * for; blockSeconds and seconds go to sessionLoad. What the list says is a promise: laneByOffer asks.
  */
 export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, known = new Set(), busy = false, ...time } = {}, policy = SPEND_POLICY) {
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? { ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: 2 } : m));
   const rows = new Map(list.map((m) => [m?.miner, m]));
-  const overhead = Number(BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000;
   return listCandidates({ data: list }, escrow, avoid, Infinity)
     .filter((c) => c.model === 'qwen/qwen3-14b')
     .map((c) => ({ ...c, row: rows.get(c.miner) }))
     .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
-    .map(({ row, ...c }) => { const load = sessionLoad(row, time); return { ...c, load, value: load.gn / (c.floor + overhead) * (known.has(c.miner) ? 1 : policy.unknownShare) }; })
+    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c.miner, load, c.floor, { openMilli, known }, policy) }; })
     .sort((x, y) => y.value - x.value);
 }
+/** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. */
+const laneValue = (miner, load, floor, { openMilli, known }, policy) => load.gn / (floor + Number(BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000) * (known.has(miner) ? 1 : policy.unknownShare);
+
+/**
+ * The lane to open, by the offer its miner signs when asked: the channel gets the offer's terms, and
+ * they differ from the list's. 2026-12-23 07:03 UTC: edge-14 listed 12 FLOP for 20 turns and signed
+ * 8 for 8; edge-58 listed 51 free places and signed nothing. lanes: bestLanes' answer, best first;
+ * offer(lane) resolves to checkOfferPick's answer. "Request a fresh offer only when ready to open
+ * one", the operator asks: so one miner at a time, only while the next lane may still be better than
+ * what is signed already, and at most `most` of them.
+ * Returns { best: the lane with the offer's minMilli, floor, load and value, or null; why }.
+ */
+export async function laneByOffer(lanes, offer, { openMilli = 930n, known = new Set(), most = SPEND_POLICY.laneOffers, ...time } = {}, policy = SPEND_POLICY) {
+  let best = null; const why = [];
+  for (const lane of lanes.slice(0, most)) {
+    if (best && best.value >= lane.value) break;
+    const o = await offer(lane);
+    if (!o.ok) { why.push(`${laneName(lane)}: ${o.why}`); continue; }
+    const floor = Number(o.minMilli) / 1000;
+    const load = sessionLoad({ ...lane.row, ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.maxDurationBlocks ? { maxDurationBlocks: o.maxDurationBlocks } : {}) }, time);
+    const value = laneValue(lane.miner, load, floor, { openMilli, known }, policy);
+    if (!best || value > best.value) best = { ...lane, floor, minMilli: o.minMilli, load, value };
+  }
+  return { best, why: why.join('; ') };
+}
+/** edge-16, gc-29: how the operator's own list calls it. */
+export const laneName = (lane) => /\/\/([a-z]+-\d+)/.exec(String(lane?.endpoint))?.[1] ?? String(lane?.miner).slice(0, 8);
 
 /**
  * Miners that settled for us (either agent) in the last windowMs at least as often as they failed,

@@ -11,19 +11,24 @@
  *
  * For each agent (Scribe, then Scout): when its free balance leaves at least 0.6 FLOP above
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
- * failures a day, a pause after a failure), ask the tensormesh picker
- * (flop.tensormesh.app/api/pick, operator invites outside buyers in flop-labs/network#1884)
- * for its freest miner, check the answer (tensormesh edge, allowed model, min escrow, not a
- * miner that failed us in 24 h), and run one direct-session.mjs --scored session with
- * escrow = free - reserve, --max-tokens SPEND_POLICY.maxTokens (384), lifetime 1200 s. The reserve follows the chain
- * fee multiplier (spend-lib feePlan: our own open and refund fees scale with it since runtime
- * 1014047), and above its ceiling nothing is signed. direct-session.mjs logs the
- * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
+ * failures a day, a pause after a failure), take the miner on tensormesh's list
+ * (flop.tensormesh.app/api/miners, operator invites outside buyers in flop-labs/network#1884)
+ * where a FLOP settles the most work (spend-lib bestLanes; not one that failed us in 24 h), ask it
+ * for a signed offer (laneByOffer) and run one direct-session.mjs --scored session on that offer, with
+ * its smallest escrow. The reserve follows the chain fee multiplier (spend-lib feePlan: our own
+ * open and refund fees scale with it since runtime 1014047), and above its ceiling nothing is
+ * signed. direct-session.mjs logs the result to data/local/flop-direct-sessions.jsonl, which is
+ * also the gate's memory.
  *
  * Since 2026-12-22 a session carries as many turns as its miner allows (multi-turn.mjs) that
  * read public issue trackers, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
  * takes up to an hour. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
  * starts that could not end inside it.
+ *
+ * Why offers, 2026-12-23: tensormesh's miners acknowledge no force open with a 4 FLOP minimum (0 of 13
+ * overnight) and none of those with many turns we could find (0 of 4), and an unanswered one costs
+ * 1.57 FLOP and 17 minutes. On offers 118 agents had 124 channels opened in 101 blocks, each at once
+ * and with the offer's own turns. The open costs 1.11 FLOP at 100x, a force open 0.79.
  *
  * Testnet only: refuses unless the network file is testnet with the pinned genesis.
  * Never prints keys. --check reads balances and the picker and signs nothing.
@@ -37,7 +42,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedAll, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, bestLanes, provenMiners, provenCandidates, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -180,9 +185,18 @@ try {
   // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
   // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
   const work = workQueue(path.join(DATA, 'data/local/work'), { log: console.log });
+  // Reading for the turns: a tracker that does not answer only means older texts or fewer turns.
+  const readMore = async (tokens = 0) => {
+    try {
+      const w = await refill(work, feedAll, githubGet(), { tokens: Math.max(tokens, SPEND_POLICY.readingTokens), rounds: 4 });
+      if (tokens || w.added) console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`);
+    } catch (err) { console.log(`reading: ${err.message}`); }
+  };
+  if (!check) await readMore();
   const queue = agentOrder(agents, claimState(), journal());
   const ran = {};
   const again = {};
+  const noOpen = new Set(); // miners whose session of this run ended before anything was submitted
   while (queue.length) {
     const a = queue.shift();
     if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${SESSION_KILL_MS / 60_000}; the next run goes on`); break; }
@@ -204,57 +218,45 @@ try {
       if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
       mult = calm.mult;
     }
-    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true });
+    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true, via: 'offer' });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const hold = refundHold(due4refund[a] ?? [], mult);
     if (hold > 0n) { plan.reserveMilli += hold; plan.why += `, ${Number(hold) / 1000} kept for a refund due soon`; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
-    const avoid = avoidMiners(j, Date.now(), SPEND_POLICY);
+    const avoid = new Set([...avoidMiners(j, Date.now(), SPEND_POLICY), ...noOpen]);
     const why = [];
     const grown = growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan });
     // Miners are asked only for sessions up to the ceiling: one that wants more is passed over.
     const ceiling = sessionCeiling(grown, { overdue: due.overdue });
     const reach = escrow < ceiling ? escrow : ceiling;
-    const ask = async (models) => {
-      for (const model of models) {
-        try {
-          // The picker names one edge by load; one we avoid (failed us in 24 h) is asked again a
-          // few seconds later (2026-12-17: whole runs skipped while it kept naming edge-11).
-          let r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(reach) / 1000}`, 20_000);
-          for (let t = 1; t < SPEND_POLICY.pickTries && r.status === 200 && avoid.has(r.body?.miner); t++) {
-            await new Promise((ok) => setTimeout(ok, 5_000));
-            r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${Number(reach) / 1000}`, 20_000);
-          }
-          const c = checkPick(r.body, reach, avoid);
-          // The picker's own minimum sizes the session: a force open below it is never
-          // acknowledged (2026-12-11/12: four 2 FLOP opens against a 4.4 FLOP minimum timed out).
-          if (r.status === 200 && c.ok) return { ...r.body, via: 'force', operator: true, minMilli: BigInt(Math.ceil(Number(r.body.min_escrow_flop) * 1000)), maxTokens: r.body.max_tokens };
-          why.push(`${model}: ${r.status} ${c.why}`);
-        } catch (err) { why.push(`${model}: ${err.message}`); }
-      }
-      return null;
-    };
-    // First the listed miner where a FLOP settles the most G_n (spend-lib bestLanes), as a force
-    // open at its minimum. While only poor lanes are free the list is asked again for a few minutes.
+    // tensormesh's miners are opened on their signed offers only (see the top of this file).
+    const signedOffer = async (m) => checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, reach, avoid);
     let listed = null;
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
+    const about = () => ({ openMilli: plan.openMilli, known, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
+    /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
+    const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
+    // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
+    // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
       let last = '';
       for (let t = 1; ; t++) {
+        const final = check || t >= SPEND_POLICY.laneTries;
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
-          const about = { openMilli: plan.openMilli, known, blockSeconds: now.blockSeconds, seconds: windowSeconds() };
-          const [m] = bestLanes(body, reach, avoid, about); const [top] = bestLanes(body, reach, avoid, { ...about, busy: true });
-          const name = (x) => `${/\/\/([a-z]+-\d+)/.exec(x.endpoint)?.[1]} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
-          if (m && (check || t >= SPEND_POLICY.laneTries || m.value >= top.value * SPEND_POLICY.laneShare)) {
-            console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${m.miner === top.miner ? '' : ` (busy: ${name(top)})`}`);
-            return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)), maxTokens: 300, load: m.load };
+          const lanes = bestLanes(body, reach, avoid, about()); const [top] = bestLanes(body, reach, avoid, { ...about(), busy: true });
+          const good = (m) => final || m.value >= top.value * SPEND_POLICY.laneShare;
+          const name = (x) => `${laneName(x)} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
+          const { best: m, why: refused } = await laneByOffer(lanes.filter(good), signedOffer, { ...about(), most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
+          if (m && good(m)) {
+            console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${m.miner === top.miner ? '' : ` (first on the list: ${name(top)})`}${refused ? `; ${refused}` : ''}`);
+            return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
           }
-          last = m ? `only ${name(m)} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`;
+          last = [m ?? lanes[0] ? `only ${name(m ?? lanes[0])} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`, refused].filter(Boolean).join('; ');
           if (!top) break;
         } catch (err) { last = err.message; }
-        if (check || t >= SPEND_POLICY.laneTries) break;
+        if (final) break;
         await new Promise((ok) => setTimeout(ok, SPEND_POLICY.lanePollMs));
       }
       why.push(`tensormesh list: ${last}`);
@@ -292,9 +294,8 @@ try {
           const askFlop = Number.isFinite(minF) && minF > 0 && minF <= SPEND_POLICY.offerPickMaxFlop ? minF : SPEND_POLICY.offerPickFlop;
           const r = await getJson(`${PICK}?model=${encodeURIComponent(model)}&flop=${askFlop}`, 20_000);
           if (r.status !== 200 || !r.body?.miner) { why.push(`${model} offer lane: ${r.status} ${String(r.body?.error ?? 'no edge').slice(0, 120)}`); continue; }
-          const offers = (await getJson(`${TM_OFFERS}?miner=${r.body.miner}`, 20_000)).body;
-          const c = checkOfferPick(r.body, offers, reach, avoid);
-          if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli, maxTokens: r.body.max_tokens };
+          const c = await signedOffer(r.body);
+          if (c.ok) return { miner: r.body.miner, endpoint: r.body.endpoint, model: r.body.model, via: 'offer', operator: true, minMilli: c.minMilli, maxTokens: r.body.max_tokens, load: offerLoad(r.body.miner, c) };
           why.push(`${model} offer lane: ${c.why}`);
         } catch (err) { why.push(`${model} offer lane: ${err.message}`); }
       }
@@ -306,50 +307,34 @@ try {
         const cands = listCandidates((await getJson(MINERS, 20_000)).body, reach, avoid);
         if (!cands.length) { why.push('tensormesh miner list: no ready edge we do not avoid within escrow'); return null; }
         for (const m of cands) {
-          const offers = (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body;
-          const c = checkOfferPick(m, offers, reach, avoid);
-          if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli };
-          why.push(`tensormesh list ${m.endpoint.replace(/^https:\/\//, '').split('.')[0]}: ${c.why}`);
+          const c = await signedOffer(m);
+          if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli, load: offerLoad(m.miner, c) };
+          why.push(`tensormesh list ${laneName(m)}: ${c.why}`);
         }
       } catch (err) { why.push(`tensormesh miner list: ${err.message}`); }
       return null;
     };
-    // Edges with a settle record for us first (spend-lib provenMiners), as force opens at their
-    // listed floor; the picker's load choice kept naming edges that never settled for us.
-    const proven = provenMiners(j, Date.now());
-    const askProven = async () => {
-      if (!proven.length) return null;
-      let last = `proven miners (${proven.length}): none ready within escrow or all avoided`;
-      for (let t = 1; ; t++) {
-        try {
-          const [m] = provenCandidates((await getJson(MINERS, 20_000)).body, reach, proven, avoid);
-          if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
-        } catch (err) { last = `proven miners: ${err.message}`; }
-        if (check || t >= SPEND_POLICY.provenTries || proven.every((m) => avoid.has(m))) break;
-        await new Promise((ok) => setTimeout(ok, SPEND_POLICY.provenPollMs));
-      }
-      why.push(last);
-      return null;
-    };
-    // Last: watch the list for an edge that accepts right now, a second chance included.
+    // Last: watch the list for an edge that signs right now, a second chance included.
     const askLast = async () => {
       if (check) return null;
       const soft = lastResortAvoid(j, Date.now(), SPEND_POLICY);
+      for (const m of noOpen) soft.add(m);
       for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
         try {
-          const body = (await getJson(MINERS, 20_000)).body;
+          const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
           const m = lastResortPick(body, reach, { proven: provenMiners(j), avoid, soft, t });
-          if (m) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)) };
+          const c = m ? checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, reach, soft) : { ok: false };
+          if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli, load: offerLoad(m.miner, c) };
         } catch { /* next look */ }
         if (t < SPEND_POLICY.listTries) await new Promise((ok) => setTimeout(ok, SPEND_POLICY.listPollMs));
       }
-      why.push(`no edge accepted in ${SPEND_POLICY.listTries} looks`);
+      why.push(`no edge signed an offer in ${SPEND_POLICY.listTries} looks`);
       return null;
     };
-    const pick = (await askBest()) ?? (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
+    const pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
-    // How many turns of how much text: by the miner's row on the list, cautious without one.
-    const load = pick.load ?? sessionLoad((listed?.data ?? []).find((m) => m?.miner === pick.miner) ?? null, { blockSeconds: now.blockSeconds, seconds: windowSeconds() });
+    // How many turns of how much text: by the miner's offer, cautious without one.
+    const load = pick.load ?? sessionLoad(null, about());
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const whole = sessionEscrow(escrow, pick.minMilli ?? 0n, grown, plan.openMilli);
     const part = whole < reach ? whole : reach;
@@ -360,8 +345,7 @@ try {
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
-    // Reading for the turns: a tracker that does not answer only means the older texts or fewer turns.
-    try { const w = await refill(work, feedAll, githubGet(), { tokens: load.tokens + 2 * load.turnTokens }); console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
+    await readMore(load.tokens + 2 * load.turnTokens);
     if (windowSeconds() < SHORTEST_SESSION_S) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); break; }
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];
@@ -391,8 +375,8 @@ try {
     // One agent at a time: after anything but a settle the other agent waits for the next run,
     // so a path that just broke costs one open fee, not two.
     if (r.status !== 0) {
-      // Nothing was submitted: the miner is on the avoid list now, so the next pick is another one.
-      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; queue.unshift(a); continue; }
+      // Nothing was submitted, nothing was paid: another miner is asked at once.
+      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; noOpen.add(pick.miner); queue.unshift(a); continue; }
       exit = 2; break;
     }
     ran[a] = (ran[a] ?? 0) + 1;
