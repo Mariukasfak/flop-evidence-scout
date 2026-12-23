@@ -862,6 +862,30 @@ test('spendGate: a failure count rests 2 h while little escrow is stuck, never p
   assert.equal(spendGate(fails(8), 'scribe', at(8, 121), SPEND_POLICY, flop(200)).ok, false, 'hard stop');
 });
 
+test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one whole (2026-12-23)', async () => {
+  const { growthPolicy, sessionCeiling, sizeSession } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-23T11:10:00Z'); const claimState = { scribe: { lastFundedAt: '2026-12-23T11:00:00Z' }, scout: { lastFundedAt: '2026-12-23T11:00:00Z' } };
+  const plan = feePlan(100, SPEND_POLICY, { via: 'offer' });
+  // As auto-spend asks: what one session may take (reach) and all that is there (up to farMilli).
+  const day = (agent, balance, minMilli) => {
+    const journal = []; const parts = []; let free = balance;
+    for (;;) {
+      const f = free * MILLI; const escrow = escrowMilli(f, SPEND_POLICY, plan.reserveMilli); if (escrow === null || escrow < minMilli) return { parts, left: free };
+      const grown = growthPolicy({ claimState, journal, agent, free: f, plan, now }); const ceiling = sessionCeiling(grown);
+      const part = sizeSession({ escrow: escrowMilli(f, { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli), reach: escrow < ceiling ? escrow : ceiling, minMilli, grown, openMilli: plan.openMilli });
+      parts.push(Number(part)); free -= part + plan.openMilli;
+      journal.push({ agent, event: 'settled', at: '2026-12-23T11:05:00Z', maxFlop: String(part * MILLI), minerPaid: String(part * MILLI) });
+    }
+  };
+  const scribe = day('scribe', 102_793n, 6000n);
+  assert.deepEqual(scribe.parts, Array(13).fill(6000), 'thirteen sessions (it was ten)');
+  assert.ok(day('scribe', 102_793n, 8000n).parts.every((x) => x === 8000));
+  // Scout's 15.1 FLOP carry one session: all of it goes, and the next refill is 24 instead of 12.
+  assert.deepEqual(day('scout', 15_106n, 6000n).parts, [12000]);
+  // From 17 FLOP on two sessions fit.
+  const two = day('scout', 20_000n, 6000n).parts; assert.equal(two.length, 2); assert.ok(two[0] + two[1] > 14_500, `${two}`);
+});
+
 test('lanePatience: a session waits for a usual lane while the hours leave room (2026-12-23)', async () => {
   const { usualLane, lanePatience } = await import('../chain/spend-lib.mjs'); const M = 1e6; const h = 3600_000;
   const now = Date.parse('2026-12-23T11:10:00Z'); const at = (n) => new Date(now - n * h).toISOString().slice(0, 13);

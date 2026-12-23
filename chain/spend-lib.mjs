@@ -310,7 +310,9 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
   // and carry its own open fee at the same ratio.
   let rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
   if (byFee > rest) rest = byFee;
-  if (e > target + rest) return target;
+  // This session's own open fee leaves the balance as well (2026-12-23: of 12.2 FLOP a 6 FLOP session
+  // left 5, and the cheapest miner asked for 6).
+  if (e > target + rest + BigInt(openMilli)) return target;
   if (policy.needMilli === undefined || e <= target) return e;
   const useful = policy.needMilli < e ? policy.needMilli : e;
   return useful > target ? useful : target;
@@ -411,7 +413,9 @@ export function sessionCeiling(plan, { overdue = false } = {}, policy = SPEND_PO
 
 /**
  * What goes into the session (milli): sessionEscrow's share, at most reach, and the minimum itself of
- * a miner that asks more than reach (farMilli).
+ * a miner that asks more than reach (farMilli). escrow: all that is there for sessions. 2026-12-23:
+ * it came capped at 12 FLOP, so no second session of 6 seemed to fit after the first, and each of
+ * the first four of a 100 FLOP grant would have taken 12.
  */
 export function sizeSession({ escrow, reach, minMilli = 0n, grown, openMilli }) {
   if (BigInt(minMilli) > reach) return BigInt(minMilli);
