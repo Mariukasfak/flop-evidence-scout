@@ -380,7 +380,7 @@ test('spendGate: fee refusals do not count, refunded failures get more room (202
   ];
   assert.equal(spendGate(invalid, 'scribe', now).ok, true);
   assert.equal(avoidMiners(invalid, now).has('M6'), false);
-  assert.equal(avoidMiners([...refunded(30, B)].map((e) => ({ ...e, miner: 'M7' })), now).has('M7'), true);
+  assert.equal(avoidMiners([...refunded(30, B)].map((e) => ({ ...e, miner: 'M7', error: 'turn 0 timed out' })), now).has('M7'), true);
   // no freeAfter (unknown outcome) counts as kept
   const unknown = [...kept(600, B)]; unknown[1] = { ...unknown[1], freeAfter: null };
   assert.equal(spendGate([...unknown, ...kept(200, B)], 'scout', now).ok, false);
@@ -1019,6 +1019,26 @@ test('laneByOffer: the offer decides, one miner is asked at a time, and no more 
   asked.length = 0; terms[E58] = terms[E16] = { ok: false, why: 'x' };
   assert.equal((await laneByOffer(lanes, offer, { ...about, most: 2 })).best, null); assert.equal(asked.length, 2);
   assert.deepEqual(await laneByOffer([], offer, about), { best: null, why: '' });
+});
+
+test('a failure of our own keeps no miner out: a lost open, a dropped socket, a force open nobody acknowledged (2026-12-21..23)', async () => {
+  const { notTheMiner } = await import('../chain/spend-lib.mjs');
+  const now = Date.parse('2026-12-23T07:00:00Z');
+  const fail = (miner, error, causes = []) => ({ at: '2026-12-22T12:00:00Z', agent: 'scribe', event: 'failed', miner, maxFlop: '2270000000000000000', channelId: `0x${miner}`, error, causes, freeAfter: '1' });
+  const ours = [
+    fail('E11', 'open submission outcome unknown; retain the original intent and reconcile before retrying', ['Transaction outcome unconfirmed (Timeout, 0x626b)']),
+    fail('E45', 'offer open outcome unknown; reconcile this channel at finality before retrying'),
+    fail('E56', 'miner acknowledgement timed out', ['miner acknowledgement timed out']),
+    fail('E03', 'WebSocket is not connected\nFailed WS Request: {}', ['WebSocket is not connected']),
+    fail('E15', 'direct session failed; on-chain recovery failed', ['disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure', 'computeChannel.RequiredToplocEvidenceMissing'])];
+  const theirs = [
+    fail('E01', 'direct session failed; on-chain recovery failed', ['turn 0 timed out after 255012ms', 'disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure']),
+    fail('E58', 'cooperative settlement outcome unknown; inspect finalized history before recovery', ['cooperative settlement was not finalized within the channel lifetime and finality grace']),
+    fail('E16', 'direct session failed; on-chain recovery failed', ['https://edge-16.f.tensormesh.app/session/ack → 503 {"error":"miner session port unavailable"}'])];
+  assert.deepEqual(ours.map(notTheMiner), ours.map(() => true)); assert.deepEqual(theirs.map(notTheMiner), theirs.map(() => false));
+  assert.deepEqual([...avoidMiners([...ours, ...theirs], now)], ['E01', 'E58', 'E16']);
+  assert.deepEqual([...minerRecords([...ours, ...theirs], now).keys()], ['E01', 'E58', 'E16'], 'nor does it spoil a record');
+  assert.equal(spendGate([...ours], 'scribe', now).ok, false, 'the money is gone all the same: the daily stop still counts them');
 });
 
 test('refundHold: the fee that brings a large escrow back is not spent on another session (2026-12-22)', async () => {

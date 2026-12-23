@@ -662,7 +662,16 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = D
 }
 
 /**
- * Miners that failed any of our sessions in the last 24 h (no ack, turn timeout, any error), or
+ * A failure that says nothing about the miner a session on its signed offer would meet: the outcome
+ * of our own open was lost on the way, the RPC node's socket dropped, or a force open was not
+ * acknowledged (an offer needs no acknowledgement). 2026-12-21..23: 14 of 32 failures were of this
+ * kind and kept six miners out for a day each, edge-11 among them, one of the two best lanes then.
+ */
+export const notTheMiner = (e) => /open (?:submission )?outcome unknown|miner acknowledgement timed out|WebSocket is not connected/.test(String(e?.error))
+  || /^disconnected from wss?:/.test(String(e?.causes?.[0]));
+
+/**
+ * Miners that failed any of our sessions in the last 24 h (turn timeout, any error of theirs), or
  * left one to a forced settlement (no cooperative settle: escrow locked ~12.6 days).
  */
 export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
@@ -673,7 +682,7 @@ export function avoidMiners(journal, now = Date.now(), policy = SPEND_POLICY) {
   // (~2.1 FLOP of fees, 1.8 escrow) looked paid: edge-11 and edge-40 failed, were not avoided and
   // failed again.
   const paid = paidChannels(journal);
-  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !costNothing(journal, e) && !paid.has(channelKey(e)) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
+  for (const e of journal) if (e.event === 'failed' && e.miner && !isFeeGate(e.error) && !notTheMiner(e) && !costNothing(journal, e) && !paid.has(channelKey(e)) && now - Date.parse(e.at) < policy.avoidMinerMs) out.add(e.miner);
   // One failure does not bench an edge with a strong record: edge-16 settled 13 of 16, and six of
   // those settles came within a day of one of its failures.
   for (const m of minerRecords(journal, now).values()) if (m.settled > 0 && m.settled >= 2 * m.failed && !m.failingNow) out.delete(m.miner);
@@ -699,8 +708,8 @@ const paidChannels = (journal) => new Set(journal.filter((e) => isPaidSettle(e) 
 
 /**
  * Per miner, our sessions (either agent) in the last windowMs: { miner, settled, failed, last (ms
- * of the last settle), failingNow (its two latest both failed) }. Fee refusals do not count, and a
- * failure whose channel was later found settled counts once, as the settle.
+ * of the last settle), failingNow (its two latest both failed) }. Fee refusals and failures of our own
+ * (notTheMiner) do not count, and a failure whose channel was later found settled counts once, as the settle.
  */
 export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000) {
   const paid = paidChannels(journal);
@@ -709,7 +718,7 @@ export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000
     const t = Date.parse(e?.failedAt ?? e?.at);
     if (!e?.miner || !(now - t < windowMs)) continue;
     if (isPaidSettle(e)) results.push({ miner: e.miner, t, ok: true });
-    else if (e.event === 'failed' && !isFeeGate(e.error) && !paid.has(channelKey(e))) results.push({ miner: e.miner, t, ok: false });
+    else if (e.event === 'failed' && !isFeeGate(e.error) && !notTheMiner(e) && !paid.has(channelKey(e))) results.push({ miner: e.miner, t, ok: false });
   }
   const out = new Map();
   for (const r of results.sort((x, y) => x.t - y.t)) {
