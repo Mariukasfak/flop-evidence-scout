@@ -204,9 +204,10 @@ try {
   const causes = [];
   for (let c = err.cause; c && causes.length < 4; c = c.cause) causes.push(c.errors ? c.errors.map((x) => x.message).join(' | ') : c.message);
   // SDK 0.16.0 on the upgraded runtime loses every cooperative settle outcome (settle-find.mjs):
-  // the finalized Settled event says what happened, so the journal records that.
+  // the finalized Settled event says what happened, so the journal records that. A miner may also
+  // settle on its own after the last acknowledged turn, before we hand the settlement over.
   let found = null;
-  if (channelId && startBlock !== null && /cooperative settlement outcome unknown/.test(err.message)) {
+  if (channelId && startBlock !== null && /cooperative settlement outcome unknown|cannot settle without a finalized Open channel|channel terminal outcome/.test(err.message)) {
     try {
       found = await findTerminal(api, channelId, startBlock).catch((e) => {
         if (!isPruned(e)) throw e;
