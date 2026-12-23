@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trimText, toItem, nextLink, feedRound, githubGet, FEED_POLICY } from '../chain/issue-feed.mjs';
+import { trimText, toItem, nextLink, feedRound, feedAll, githubGet, FEED_POLICY, TRACKERS } from '../chain/issue-feed.mjs';
 import { workQueue, estTokens, workPrompt, readNotes, refill, ANSWER_START } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
@@ -64,6 +64,32 @@ test('feedRound: a page GitHub does not give is asked for again later, nothing i
   const t = tracker(); let state; const now = () => Date.parse(at(300)); const got = []; let n = 0;
   for (let i = 0; i < 12; i++) { const r = await feedRound(state, async (u) => (++n % 3 === 0 ? { status: 502, body: null } : t.get(u)), { now, policy: { ...FEED_POLICY, hourlyLimit: 999 } }); state = r.state; got.push(...r.items); }
   assert.equal(new Set(got.map((x) => x.id)).size, 600); assert.equal(got.length, 600);
+});
+
+test('feedAll: the next tracker is read once the one before is, the allowance is shared, yesterday\'s state still counts', async () => {
+  const t = tracker(); let now = Date.parse(at(300)); const got = [];
+  // As feedRound alone left it on 2026-12-22, half read.
+  const first = await feedRound(undefined, t.get, { now: () => now }); let state = first.state; got.push(...first.items);
+  const policy = { ...FEED_POLICY, hourlyLimit: 999 }; let r;
+  for (let i = 0; i < 60; i++) { r = await feedAll(state, t.get, { now: () => now, policy }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); if (r.why === 'everything read') break; }
+  assert.equal(r.why, 'everything read'); assert.equal(got.length, 600 * TRACKERS.length);
+  assert.deepEqual([...new Set(got.map((x) => x.repo ?? 'main'))], ['main', ...TRACKERS.slice(1)], 'in order');
+  assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length, 'every message once');
+  assert.ok(t.asked.every((u) => TRACKERS.some((x) => u.includes(`/repos/${x}/issues`)) || /repositories\/1\/issues/.test(u)));
+  const spent = await feedAll({ ...state, asked: Array(FEED_POLICY.hourlyLimit).fill(now), trackers: {} }, t.get, { now: () => now });
+  assert.match(spent.why, /hourly limit.*flop-labs\/network/);
+});
+
+test('a job holds texts of one tracker, titles and notes name it', () => {
+  const dir = fresh(); const q = workQueue(dir, { now: () => 'now' }); const away = items(4, 60).map((x) => ({ ...x, repo: 'polkadot-js/api', title: `Socket ${x.issue}` }));
+  q.add([...items(3, 60), ...away, { ...away[0], id: 'c1', kind: 'comment', issue: 60, text: 'The provider lost the subscription after a reconnect. '.repeat(3) }]);
+  const a = q.next({ tokens: 9000 }); assert.equal(a.items.length, 3); assert.equal(a.repo, undefined); assert.match(a.prompt, /^You read the public issue tracker of FLOP Network/); q.done(a, { answer: 'none' });
+  const b = q.next({ tokens: 9000 }); assert.equal(b.repo, 'polkadot-js/api'); assert.equal(b.items.length, 5);
+  assert.match(b.prompt, /^You read the public issue tracker of polkadot-js\/api\./); assert.match(b.prompt, /### Comment on issue 60 "Socket 60"/); assert.match(b.prompt, /"limit" or "change"/);
+  q.done(b, { answer: '60, "kind": "fix", "note": "subscribe again after the provider reconnects"}\nEND' });
+  const rows = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(rows[0].repo, undefined); assert.equal(rows[1].repo, 'polkadot-js/api'); assert.equal(rows[1].notes.length, 1);
+  fs.rmSync(dir, { recursive: true });
 });
 
 test('estTokens stays near the Qwen tokenizer (counts from qwen2.5:3b on the mini PC, 2026-12-22)', () => {

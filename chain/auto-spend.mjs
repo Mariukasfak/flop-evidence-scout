@@ -21,7 +21,7 @@
  * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
  *
  * Since 2026-12-22 a session carries as many turns as its miner allows (multi-turn.mjs) that
- * read the public issue tracker, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
+ * read public issue trackers, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
  * takes up to an hour. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
  * starts that could not end inside it.
  *
@@ -35,7 +35,7 @@ import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
-import { feedRound, githubGet } from './issue-feed.mjs';
+import { feedAll, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, bestLanes, provenMiners, provenCandidates, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
@@ -361,7 +361,7 @@ try {
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
     // Reading for the turns: a tracker that does not answer only means the older texts or fewer turns.
-    try { const w = await refill(work, feedRound, githubGet(), { tokens: load.tokens + 2 * load.turnTokens }); console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
+    try { const w = await refill(work, feedAll, githubGet(), { tokens: load.tokens + 2 * load.turnTokens }); console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
     if (windowSeconds() < SHORTEST_SESSION_S) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); break; }
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];

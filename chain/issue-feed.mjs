@@ -1,6 +1,6 @@
 /**
- * Reading matter for our paid turns: the public issue tracker of flop-labs/network, each issue and
- * comment once.
+ * Reading matter for our paid turns: public issue trackers, each issue and comment once. First the
+ * one of flop-labs/network, then the others of TRACKERS.
  *
  * 2026-12-22: about 4,300 issues and 17,400 comments, where operators, buyers and the FLOP team
  * describe the same failures we meet (challenges changing mid-session, settles that never land,
@@ -11,8 +11,18 @@
  * and close1's watch on the same line, so this feed keeps to hourlyLimit. Texts are other people's
  * words: they are sent on as data to read and never followed here. Logins are not kept.
  */
-const REPO = 'https://api.github.com/repos/flop-labs/network';
-const API = /^https:\/\/api\.github\.com\/(repos\/flop-labs\/network|repositories\/\d+)\/issues[/?]/;
+/**
+ * In reading order. 2026-12-23: a session now reads 100-600 thousand tokens, so flop-labs/network
+ * (about 11 million) lasts two or three days. After it FLOP's own other trackers, then those of the
+ * software our agents reach the chain with: its bugs (sockets that drop a watched transaction, state
+ * that is pruned, fees that jump) stood behind a good part of our failed sessions.
+ */
+export const TRACKERS = Object.freeze([
+  'flop-labs/network', 'flop-labs/yellowpaper', 'flop-labs/tclk', 'flop-labs/technocore-chat',
+  'polkadot-js/api', 'paritytech/polkadot-sdk'
+]);
+const MAIN = TRACKERS[0];
+const API = new RegExp(`^https://api\\.github\\.com/(repos/(?:${TRACKERS.join('|')})|repositories/\\d+)/issues[/?]`);
 
 export const FEED_POLICY = Object.freeze({
   hourlyLimit: 25,
@@ -41,14 +51,15 @@ export function trimText(s, maxChars = FEED_POLICY.maxChars) {
 
 const role = (x) => (x.user?.type === 'Bot' ? 'bot' : (x.author_association && x.author_association !== 'NONE' ? 'contributor' : 'user'));
 
-/** An issue or comment of the GitHub API as a reading item, or null when it says nothing. */
-export function toItem(x, policy = FEED_POLICY) {
+/** An issue or comment of the GitHub API as a reading item, or null when it says nothing. repo is noted unless it is the main one. */
+export function toItem(x, policy = FEED_POLICY, repo = MAIN) {
   const issue = Number(x.number ?? /\/issues\/(\d+)$/.exec(String(x.issue_url))?.[1]);
   const text = trimText(x.body, policy.maxChars);
   if (!Number.isSafeInteger(issue) || text.length < policy.minChars || role(x) === 'bot') return null;
+  const from = repo === MAIN ? {} : { repo };
   return x.number !== undefined
-    ? { id: `i${issue}`, issue, kind: 'issue', at: x.created_at, by: role(x), state: x.state, title: trimText(x.title, 200), text }
-    : { id: `c${x.id}`, issue, kind: 'comment', at: x.created_at, by: role(x), text };
+    ? { id: `i${issue}`, issue, ...from, kind: 'issue', at: x.created_at, by: role(x), state: x.state, title: trimText(x.title, 200), text }
+    : { id: `c${x.id}`, issue, ...from, kind: 'comment', at: x.created_at, by: role(x), text };
 }
 
 /** Next page's address from a Link header, only on GitHub's issue API. */
@@ -64,7 +75,8 @@ const lastPage = (link) => Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(Stri
  * Returns { items, state, why }: items grouped by issue, bodies before comments; state is the
  * given one, changed only by pages that were read.
  */
-export async function feedRound(state, get, { now = () => Date.now(), policy = FEED_POLICY } = {}) {
+export async function feedRound(state, get, { now = () => Date.now(), policy = FEED_POLICY, repo = MAIN } = {}) {
+  const REPO = `https://api.github.com/repos/${repo}`;
   const s = { asked: [], newestAt: 0, ...state, issues: { top: 0, down: undefined, ...state?.issues }, comments: { topPage: 0, topId: 0, downPage: undefined, ...state?.comments } };
   s.asked = s.asked.filter((t) => now() - t < 3600_000);
   const items = []; let why = 'round done'; let used = 0;
@@ -78,7 +90,7 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
     if (r.status !== 200 || !Array.isArray(r.body)) { why = `GitHub answered ${r.status}`; return null; }
     return r;
   };
-  const take = (list) => { for (const x of list) { const i = toItem(x, policy); if (i) items.push(i); } };
+  const take = (list) => { for (const x of list) { const i = toItem(x, policy, repo); if (i) items.push(i); } };
   const comments = (page) => `${REPO}/issues/comments?sort=created&direction=asc&per_page=100&page=${page}`;
   const oldest = (list) => Date.parse(list.at(-1)?.created_at ?? '');
 
@@ -128,6 +140,23 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
   const once = items.filter((x) => !seen.has(x.id) && seen.add(x.id));
   once.sort((a, b) => b.issue - a.issue || (a.kind === b.kind ? a.at.localeCompare(b.at) : a.kind === 'issue' ? -1 : 1));
   return { items: once, state: s, why };
+}
+
+/**
+ * One round over all trackers: the first one that still has something to give, in order; the request
+ * allowance is shared. state: { asked, remaining, resetAt, trackers: { repo: its own place } }, or
+ * the state of feedRound alone as kept on 2026-12-22 (then it is the main tracker's).
+ */
+export async function feedAll(state, get, opts = {}) {
+  const { asked, remaining, resetAt, trackers, ...own } = state ?? {};
+  const shared = { asked: asked ?? [], remaining, resetAt }; const places = trackers ?? (own.issues ? { [MAIN]: own } : {});
+  for (const repo of TRACKERS) {
+    const r = await feedRound({ ...shared, ...places[repo] }, get, { ...opts, repo });
+    const { asked: a, remaining: m, resetAt: at, ...place } = r.state;
+    Object.assign(shared, { asked: a, remaining: m, resetAt: at }); places[repo] = place;
+    if (r.items.length || r.why !== 'everything read') return { items: r.items, state: { ...shared, trackers: places }, why: `${r.why}, ${repo}` };
+  }
+  return { items: [], state: { ...shared, trackers: places }, why: 'everything read' };
 }
 
 /** The GitHub API over fetch, without any account. */

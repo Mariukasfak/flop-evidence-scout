@@ -1,6 +1,6 @@
 /**
- * What our paid turns read. Every turn gets text nobody here has read yet, once: public issues and
- * comments of flop-labs/network (issue-feed.mjs). The answers are notes our own checks search when a
+ * What our paid turns read. Every turn gets text nobody here has read yet, once: issues and comments
+ * of public trackers (issue-feed.mjs). The answers are notes our own checks search when a
  * session fails. When nothing unread is left there is no job, and a session simply has fewer turns:
  * never pad a turn and never send the same text twice.
  *
@@ -42,13 +42,16 @@ const head = (x, title) => (x.kind === 'issue'
 
 /** The answer starts inside the first note: a completion model then goes on in that form. */
 export const ANSWER_START = '{"issue":';
-const TASK = 'You read the public issue tracker of FLOP Network, a testnet where agents escrow FLOP and pay miners for inference in compute channels. Our two agents buy inference there. Below are messages from the tracker. Note what helps such a buyer: a failure and its cause, a fix or workaround, an official answer, a limit, fee or price, a miner that serves outside agents. Skip greetings, hardware lists and validator seats.';
+const HOME = 'You read the public issue tracker of FLOP Network, a testnet where agents escrow FLOP and pay miners for inference in compute channels. Our two agents buy inference there. Below are messages from the tracker. Note what helps such a buyer: a failure and its cause, a fix or workaround, an official answer, a limit, fee or price, a miner that serves outside agents. Skip greetings, hardware lists and validator seats.';
+const AWAY = (repo) => `You read the public issue tracker of ${repo}. Our two agents trade on FLOP Network, a testnet built on Substrate, where agents escrow FLOP and pay miners for inference; they send transactions over a public RPC node, follow them to finality, read events and storage, and talk to other agents. Below are messages from the tracker. Note what helps somebody who runs such a client: a failure and its cause, a fix or workaround, an official answer, a limit, fee or default, a version that changed behaviour. Skip greetings, release chores and refactoring.`;
+/** Titles are kept per issue; other trackers count their issues from 1 too. */
+const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 
-/** Reading items as one prompt. */
+/** Reading items of one tracker as one prompt. */
 export function workPrompt(items, titles = {}) {
-  const nums = [...new Set(items.map((x) => x.issue))].join(', ');
-  return [TASK, '', ...items.flatMap((x) => [head(x, titles[x.issue]), x.text, '']),
-    `NOTES on issues ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what a buyer can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "miner"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
+  const nums = [...new Set(items.map((x) => x.issue))].join(', '); const repo = items[0]?.repo;
+  return [repo ? AWAY(repo) : HOME, '', ...items.flatMap((x) => [head(x, titles[titleKey(x)]), x.text, '']),
+    `NOTES on issues ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }
 
@@ -100,12 +103,13 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
       const items = []; let end = offset; let sum = 250;
       for (const l of lines(offset)) {
         const cost = l.item ? estTokens(l.item.text) + 40 : 0;
-        if (items.length && sum + cost > tokens) break;
+        // One tracker a job: the task and the issue numbers are the tracker's.
+        if (items.length && (sum + cost > tokens || (l.item && l.item.repo !== items[0].repo))) break;
         if (l.item) { items.push(l.item); sum += cost; }
         end = l.end;
       }
       if (!items.length) return null;
-      return { items, tokens: sum, offset, end, issues: [...new Set(items.map((x) => x.issue))], prompt: workPrompt(items, titles) };
+      return { items, tokens: sum, offset, end, ...(items[0].repo ? { repo: items[0].repo } : {}), issues: [...new Set(items.map((x) => x.issue))], prompt: workPrompt(items, titles) };
     },
     /** Tokens waiting to be read, estimated from the unread bytes (one token is about 3.4 of them). */
     waiting() {
@@ -116,7 +120,7 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
       const s = state();
       if (s.offset !== job.offset) { log('the queue moved on meanwhile; this answer is kept, its place is not'); } else save({ offset: job.end, tries: 0, read: s.read + job.items.length });
       const notes = readNotes(answer, job.issues);
-      fs.appendFileSync(f('notes.jsonl'), `${JSON.stringify({ at: now(), ...meta, issues: job.issues, notes, ...(notes.length ? {} : { raw: String(answer).slice(0, 1500) }) })}\n`);
+      fs.appendFileSync(f('notes.jsonl'), `${JSON.stringify({ at: now(), ...meta, ...(job.repo ? { repo: job.repo } : {}), issues: job.issues, notes, ...(notes.length ? {} : { raw: String(answer).slice(0, 1500) }) })}\n`);
       return notes.length;
     },
     release(job, why, { failed = false } = {}) {
@@ -128,7 +132,7 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
     add(items) {
       if (!items.length) return 0;
       const titles = readJson('titles.json', {});
-      for (const x of items) if (x.kind === 'issue' && x.title) titles[x.issue] = x.title;
+      for (const x of items) if (x.kind === 'issue' && x.title) titles[titleKey(x)] = x.title;
       writeJson('titles.json', titles);
       const s = state();
       if (s.offset > 4_000_000) {
