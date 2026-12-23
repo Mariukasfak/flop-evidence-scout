@@ -367,9 +367,16 @@ export function costNothing(rows, fail) {
  * searched for a settle on every run, up to 6 min each, while 78 FLOP waited.
  */
 export function neverOpened(rows, fail) {
-  return fail?.event === 'failed' && /open (?:submission )?outcome unknown/.test(String(fail.error))
+  return neverServed(fail)
     && (fail.causes ?? []).some((c) => /\b1010\b|Invalid Transaction/.test(String(c))) && costNothing(rows, fail);
 }
+
+/**
+ * Did this session end before a single turn was asked for (the outcome of its open stayed unknown)?
+ * A settle needs our signature under the turns, so there is none to search for, whatever became of
+ * the channel. 2026-12-23 09:00 UTC: that search took six minutes of every run after 0x31f23f0b….
+ */
+export const neverServed = (fail) => fail?.event === 'failed' && !fail.turns && /open (?:submission )?outcome unknown/.test(String(fail.error));
 
 /**
  * Did the agent's latest session, started at or after since, end before anything was submitted

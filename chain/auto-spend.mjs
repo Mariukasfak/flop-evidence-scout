@@ -42,7 +42,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedAll, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -166,10 +166,11 @@ try {
       // block 1,528,445, 21 min after the SDK gave up, 356,470 G_n). settle-reconcile journals a
       // cooperative Settled from the chain (reads only), so the gate sees the settle, not a failure.
       const rows = journal();
-      if (!check && st === 'closed' && neverOpened(rows, rows.find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id))) {
+      const lost = rows.find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id);
+      if (!check && st === 'closed' && neverServed(lost)) {
         const s = refundState(); s[id] = { ...s[id], reconcile: 'done' };
         fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
-        console.log(`${a}: ${id.slice(0, 10)} was never opened (the pool refused the transaction); nothing to reconcile`);
+        console.log(`${a}: ${id.slice(0, 10)} ${neverOpened(rows, lost) ? 'was never opened (the pool refused the transaction)' : 'ended before its first turn'}; nothing to reconcile`);
       } else if (!check && st === 'closed') {
         const rc = spawnSync(process.execPath, ['settle-reconcile.mjs', '--agent', a, '--channel', id, '--write'], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 6 * 60_000 });
         const line = `${rc.stdout ?? ''}`.split(/\r?\n/).find((l) => /^journaled|not a cooperative|already journaled/.test(l));

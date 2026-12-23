@@ -863,7 +863,7 @@ test('spendGate: a failure count rests 2 h while little escrow is stuck, never p
 });
 
 test('neverOpened: an open the pool refused is not searched for a settle (2026-12-22, 0xd9d0…)', async () => {
-  const { neverOpened, fastFail } = await import('../chain/spend-lib.mjs');
+  const { neverOpened, neverServed, fastFail } = await import('../chain/spend-lib.mjs');
   const start = { agent: 'scribe', event: 'start', freeBefore: '77919159991429735626' };
   const fail = { agent: 'scribe', event: 'failed', channelId: '0xd9', freeAfter: '77919159991429735626', error: 'open submission outcome unknown; retain the original intent and reconcile before retrying (channel 0xd9)', causes: ['Transaction outcome unconfirmed (SubmissionError, 0xed)', '1010: Invalid Transaction: Transaction is outdated'] };
   assert.equal(neverOpened([start, fail], fail), true);
@@ -872,6 +872,9 @@ test('neverOpened: an open the pool refused is not searched for a settle (2026-1
   const timeout = { ...fail, causes: ['Transaction outcome unconfirmed (Timeout, 0xab)'] };
   assert.equal(neverOpened([start, timeout], timeout), false, 'a timeout may still land');
   assert.equal(neverOpened([], undefined), false);
+  // 2026-12-23, 0x31f2…: whether it landed or not, no turn was asked for, so no settle can exist.
+  assert.equal(neverServed(timeout), true); assert.equal(neverServed(paid), true); assert.equal(neverServed(undefined), false);
+  assert.equal(neverServed({ ...timeout, turns: 3 }), false); assert.equal(neverServed({ ...timeout, error: 'cooperative settlement outcome unknown' }), false);
   assert.equal(fastFail(2680n, 73956770490183992085n), true);
   // 2026-12-23: every session, a window lasts an hour now and the refund looks bring the escrow back.
   assert.equal(fastFail(2618n, 5203849584879029135n), true);
