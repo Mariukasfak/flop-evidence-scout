@@ -94,6 +94,11 @@ export const SPEND_POLICY = Object.freeze({
   laneShare: 0.6,
   laneTries: 15,
   lanePollMs: 12_000,
+  // Patience (usualLane, lanePatience): what a lane usually brings before enough hours are known, in
+  // G_n per FLOP; how many hours make the usual; the longest wait for one session.
+  laneUsual: 3_000_000,
+  laneHours: 6,
+  lanePatienceMs: 60 * 60_000,
   // How many of them are asked for an offer in one look, and in the last one.
   laneOffers: 4,
   lastLaneOffers: 10,
@@ -858,6 +863,36 @@ export async function laneByOffer(lanes, offer, { openMilli = 930n, known = new 
     if (!best || value > best.value) best = { ...lane, floor, minMilli: o.minMilli, load, value };
   }
   return { best, why: why.join('; ') };
+}
+/**
+ * What a patient buyer usually finds, in G_n per FLOP: the middle of the hourly bests of the last day.
+ * looks: { 'YYYY-MM-DDTHH': the best free lane seen in that hour }.
+ */
+export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
+  const from = new Date(now - DAY_MS).toISOString().slice(0, 13);
+  const best = Object.entries(looks ?? {}).filter(([h, v]) => h > from && Number(v) > 0).map(([, v]) => Number(v));
+  while (best.length < policy.laneHours) best.push(policy.laneUsual);
+  return best.sort((x, y) => x - y)[best.length >> 1];
+}
+
+/**
+ * What a lane must bring (G_n per FLOP) to be opened now. tensormesh prices by load, minute by
+ * minute: 2026-12-23 09:33 UTC the best free lane settled 29.6M G_n for 12 FLOP (2.0M per FLOP with our
+ * fees), three minutes later 31M for 6 (3.6M), and at 09:07 a session nearly went to one of 8.6M for 8.
+ * FLOP is what we lack, so a session waits for a lane near the usual, as long as the hours until the
+ * next claim leave room for all sessions the balances pay for: that room, shared among them, is the
+ * budget. The goal starts at 0.9 of the usual and falls by 0.3 with every budget that passed.
+ * free: planck of the agents whose balance is known; since: when this wait began.
+ */
+export function lanePatience({ claimState, agent, free, plan, usual, since = null, now = Date.now() }, policy = SPEND_POLICY) {
+  const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
+  if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0 };
+  const cost = 8000n + plan.openMilli;
+  const sessions = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return n + (left > 0n ? Number(left / cost) : 0); }, 0) || 1;
+  const room = funded + policy.refillEveryMs - now - sessions * policy.sessionLaneMs;
+  const budgetMs = Math.max(0, Math.min(policy.lanePatienceMs, room / sessions));
+  const waited = since === null ? 0 : Math.max(0, now - since);
+  return { goal: budgetMs < 60_000 ? 0 : usual * Math.max(0, 0.9 - 0.3 * waited / budgetMs), budgetMs };
 }
 /** edge-16, gc-29: how the operator's own list calls it. */
 export const laneName = (lane) => /\/\/([a-z]+-\d+)/.exec(String(lane?.endpoint))?.[1] ?? String(lane?.miner).slice(0, 8);

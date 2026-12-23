@@ -862,6 +862,24 @@ test('spendGate: a failure count rests 2 h while little escrow is stuck, never p
   assert.equal(spendGate(fails(8), 'scribe', at(8, 121), SPEND_POLICY, flop(200)).ok, false, 'hard stop');
 });
 
+test('lanePatience: a session waits for a usual lane while the hours leave room (2026-12-23)', async () => {
+  const { usualLane, lanePatience } = await import('../chain/spend-lib.mjs'); const M = 1e6; const h = 3600_000;
+  const now = Date.parse('2026-12-23T11:10:00Z'); const at = (n) => new Date(now - n * h).toISOString().slice(0, 13);
+  assert.equal(usualLane({}, now), SPEND_POLICY.laneUsual, 'nothing known yet');
+  assert.equal(usualLane({ [at(1)]: 3.6 * M, [at(2)]: 3.5 * M, [at(3)]: 2 * M, [at(4)]: 3.5 * M, [at(5)]: 3.6 * M, [at(6)]: 2.1 * M, [at(7)]: 3.4 * M, [at(30)]: 99 * M }, now), 3.5 * M);
+  const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const claimState = { scribe: { lastFundedAt: '2026-12-23T11:00:00Z' }, scout: { lastFundedAt: '2026-12-23T11:00:00Z' } };
+  const ask = (o) => lanePatience({ claimState, agent: 'scribe', free: { scribe: 102_700n * MILLI, scout: 15_100n * MILLI }, plan, usual: 3.5 * M, now, ...o });
+  // A full grant and Scout's small one: 10 + 1 sessions of 65 min in 23.8 h leave an hour each.
+  const p = ask({}); assert.equal(p.budgetMs, SPEND_POLICY.lanePatienceMs); assert.ok(Math.abs(p.goal - 0.9 * 3.5 * M) < 1);
+  assert.ok(Math.abs(ask({ since: now - h }).goal - 0.6 * 3.5 * M) < 1); assert.equal(ask({ since: now - 3 * h }).goal, 0, 'then whatever is best');
+  // Two full grants do not fit into a day with waits; neither does a session just before the claim.
+  assert.equal(ask({ free: { scribe: 102_700n * MILLI, scout: 102_700n * MILLI } }).budgetMs < 10 * 60_000, true);
+  assert.equal(ask({ now: now + 22.8 * h, free: { scribe: 12_700n * MILLI, scout: 0n } }).goal, 0);
+  assert.equal(ask({ claimState: {} }).goal, 0, 'an unknown grant time: no wait');
+  // What is left of a grant still asks for one session.
+  assert.ok(ask({ free: { scribe: 11_990n * MILLI } }).budgetMs > 0);
+});
+
 test('neverOpened: an open the pool refused is not searched for a settle (2026-12-22, 0xd9d0…)', async () => {
   const { neverOpened, neverServed, fastFail } = await import('../chain/spend-lib.mjs');
   const start = { agent: 'scribe', event: 'start', freeBefore: '77919159991429735626' };
