@@ -42,7 +42,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedAll, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -231,8 +231,10 @@ try {
     // Miners are asked only for sessions up to the ceiling: one that wants more is passed over.
     const ceiling = sessionCeiling(grown, { overdue: due.overdue });
     const reach = escrow < ceiling ? escrow : ceiling;
+    // The best lanes are weighed by G_n per FLOP, so they may ask more (SPEND_POLICY.farMilli).
+    const all = escrowMilli(free[a], { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli); const far = all > reach ? all : reach;
     // tensormesh's miners are opened on their signed offers only (see the top of this file).
-    const signedOffer = async (m) => checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, reach, avoid);
+    const signedOffer = async (m, most = reach) => checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, most, avoid);
     let listed = null;
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     const about = () => ({ openMilli: plan.openMilli, known, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
@@ -246,10 +248,10 @@ try {
         const final = check || t >= SPEND_POLICY.laneTries;
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
-          const lanes = bestLanes(body, reach, avoid, about()); const [top] = bestLanes(body, reach, avoid, { ...about(), busy: true });
+          const lanes = bestLanes(body, far, avoid, about()); const [top] = bestLanes(body, far, avoid, { ...about(), busy: true });
           const good = (m) => final || m.value >= top.value * SPEND_POLICY.laneShare;
           const name = (x) => `${laneName(x)} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
-          const { best: m, why: refused } = await laneByOffer(lanes.filter(good), signedOffer, { ...about(), most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
+          const { best: m, why: refused } = await laneByOffer(lanes.filter(good), (l) => signedOffer(l, far), { ...about(), most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
           if (m && good(m)) {
             console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${m.miner === top.miner ? '' : ` (first on the list: ${name(top)})`}${refused ? `; ${refused}` : ''}`);
             return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
@@ -339,8 +341,7 @@ try {
     // How many turns of how much text: by the miner's offer, cautious without one.
     const load = pick.load ?? sessionLoad(null, about());
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
-    const whole = sessionEscrow(escrow, pick.minMilli ?? 0n, grown, plan.openMilli);
-    const part = whole < reach ? whole : reach;
+    const part = sizeSession({ escrow, reach, minMilli: pick.minMilli ?? 0n, grown, openMilli: plan.openMilli });
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
     console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;

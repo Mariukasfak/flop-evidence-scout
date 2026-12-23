@@ -993,11 +993,17 @@ test('feePlan via offer: an open on a signed offer costs a third more than a for
 });
 
 test('laneByOffer: the offer decides, one miner is asked at a time, and no more than needed (2026-12-23)', async () => {
-  const { laneByOffer, laneName, bestLanes } = await import('../chain/spend-lib.mjs');
+  const { laneByOffer, laneName, bestLanes, sizeSession, sessionEscrow } = await import('../chain/spend-lib.mjs');
   const row = (n, miner, o) => ({ name: `edge-${n}`, miner, endpoint: `https://edge-${n}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, capacity_fits: true, capacity_free_slots: 9, maxDurationBlocks: 2400, minEscrowFlop: '10', maxTurns: 20, cap_gflops: 484442, in_progress: 14, ...o });
   const E58 = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX'; const E16 = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR'; const E14 = '5DG8WsMWN2Hgd631rzM2T8PVqVWe64GdU3QR1H8MfeGE4354';
   const body = { data: [row(16, E16, { session_gflops: 15138 }), row(58, E58, { session_gflops: 31702, cap_gflops: 2028936 }), row(14, E14, { session_gflops: 14000 })] };
   const about = { blockSeconds: 1.72, openMilli: 1230n }; const lanes = bestLanes(body, 12000n, new Set(), about);
+  // 2026-12-23: 104 of 137 miners ask 10 FLOP, six 25. When all ask more than our ceiling the best of
+  // them is still found, and gets its minimum; otherwise the size is what it was.
+  const dear = { data: body.data.map((m) => ({ ...m, minEscrowFlop: '25' })) };
+  assert.equal(bestLanes(dear, 12000n, new Set(), about).length, 0); assert.ok(bestLanes(dear, SPEND_POLICY.farMilli, new Set(), about).length > 0);
+  const grown = { ...SPEND_POLICY, needMilli: 40_000n }; const size = (o) => sizeSession({ escrow: 12_000n, reach: 12_000n, grown, openMilli: 1230n, ...o });
+  assert.equal(size({ minMilli: 25_000n }), 25_000n); assert.equal(size({ minMilli: 10_000n }), sessionEscrow(12_000n, 10_000n, grown, 1230n)); assert.equal(size({ escrow: 100_000n, minMilli: 10_000n }), 10_000n);
   assert.deepEqual(lanes.map(laneName), ['edge-58', 'edge-16', 'edge-14']);
   const asked = []; const terms = { [E16]: { ok: true, minMilli: 10000n, maxTurns: 20, maxDurationBlocks: 2400 }, [E14]: { ok: true, minMilli: 10000n, maxTurns: 20, maxDurationBlocks: 2400 }, [E58]: { ok: false, why: 'no signed offer' } };
   const offer = async (m) => { asked.push(laneName(m)); return terms[m.miner]; };

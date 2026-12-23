@@ -54,6 +54,10 @@ export const SPEND_POLICY = Object.freeze({
   // now carries many turns and bestLanes weighs what it settles against what it costs; what is sent
   // beyond the miner's minimum is bounded by what the refill still needs (sessionEscrow).
   ceilingMilli: 12000n,
+  // The best lanes may ask up to this. bestLanes counts G_n per FLOP, so a dearer miner is taken only
+  // when it settles that much more, or when nobody is left under the ceiling: the minimums rose from 1
+  // to 10 FLOP in one night (2026-12-22/23), and what is not spent costs the next grant (100 becomes 10).
+  farMilli: 30_000n,
   maxSessionsPerRun: 8,
   // 2026-12-22: a session carries many turns and stays open for most of its 1,200 blocks
   // (multi-turn.mjs), for one open fee and about an hour of the one lane both agents share, so the
@@ -391,6 +395,16 @@ export function sessionCeiling(plan, { overdue = false } = {}, policy = SPEND_PO
   const twice = 2n * plan.sessionMilli;
   const top = twice > policy.ceilingMilli ? twice : policy.ceilingMilli;
   return top < policy.capMilli ? top : policy.capMilli;
+}
+
+/**
+ * What goes into the session (milli): sessionEscrow's share, at most reach, and the minimum itself of
+ * a miner that asks more than reach (farMilli).
+ */
+export function sizeSession({ escrow, reach, minMilli = 0n, grown, openMilli }) {
+  if (BigInt(minMilli) > reach) return BigInt(minMilli);
+  const whole = sessionEscrow(escrow, minMilli, grown, openMilli);
+  return whole < reach ? whole : reach;
 }
 
 /**

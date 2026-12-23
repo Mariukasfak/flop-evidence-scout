@@ -91,11 +91,12 @@ const maxFeeMult = opt('max-fee-mult') === undefined ? undefined : Number(opt('m
 if (maxFeeMult !== undefined && !(maxFeeMult > 0)) { console.log('--max-fee-mult must be a positive number'); process.exit(1); }
 // Scored phase (vouchers live since testnet block 448,896, @flop_labs 2026-11-30): an agent's
 // voucher equals the escrow it spends in a settled session, so --scored lifts the 0.1 FLOP
-// rehearsal cap to 9.5 FLOP and keeps FEE_RESERVE free for open and settle fees.
+// rehearsal cap and keeps FEE_RESERVE free for open and settle fees.
 const scored = args.includes('--scored');
-// 12 FLOP: a refill grant is 10 FLOP (faucet /limits refillFlop), plus leftovers.
-const capMilli = scored ? 12000n : 100n;
-if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 12000)'}`); process.exit(1); }
+// 30 FLOP (was 12, a grant of 10 plus leftovers): the largest miner's minimum auto-spend goes to
+// (spend-lib SPEND_POLICY.farMilli).
+const capMilli = scored ? 30_000n : 100n;
+if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 30000)'}`); process.exit(1); }
 const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
 
