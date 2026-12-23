@@ -142,7 +142,8 @@ const load = async () => {
 const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
 const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
 
-async function rehearse({ texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
+// offer: { maxTurns, maxDuration } opens on the miner's signed offer with these terms, else by force with ours.
+async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
   const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
   let clock = 0; const sleep = async (ms) => { clock += ms; await new Promise((r) => setImmediate(r)); };
   const block = () => 5000n + BigInt(Math.floor(clock / 1900));
@@ -152,9 +153,12 @@ async function rehearse({ texts = 400, failTurn = null, lostAnswer = null, lostC
   let ch = null; let host = null; let served = 0; let closes = 0; let settled = null; let acks = 0; const log = [];
   const rt = {
     genesisHash: fill(9), agentAddress: AGENT, maxDuration: window, basePerTurn: 1n,
-    resolveIdentity: async () => identity, structuredChatOnly: async () => false, minerCalibrated: async () => true, offers: async () => [],
+    resolveIdentity: async () => identity, structuredChatOnly: async () => false, minerCalibrated: async () => { assert.equal(offer, null); return true; },
+    offers: async () => (offer ? [{ minerSignature: fill(5), offer: { miner: MINER, modelHash: identity.modelHash, precision: 1, enclaveKey: enclave.publicKey, minEscrow: 10n ** 19n, reattestEvery: 1, capacityHint: 1, expiry: block() + 100n, nonce: 77n, feeProfile: 1, ...offer } }] : []),
     chain: {
-      forceOpen: async (o) => {
+      openChannelWithOffer: (o) => rt.chain.opened({ ...o, ...o.offer, enclaveKey: undefined }),
+      forceOpen: (o) => rt.chain.opened(o),
+      opened: async (o) => {
         const { decodeAddress } = await import(new URL('../../../@polkadot/util-crypto/index.js', SDK).href);
         const channelId = sdk.channelIdV1(fill(9), decodeAddress(AGENT), decodeAddress(MINER), o.nonce);
         clock += 20_000;
@@ -202,12 +206,12 @@ async function rehearse({ texts = 400, failTurn = null, lostAnswer = null, lostC
     live = session;
     const done = (job, r, turn) => queue.done(job, { answer: new TextDecoder().decode(r.output), turn });
     done(first, receipt, 0);
-    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, basePerTurn: 1n, maxTurns: turns, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } });
+    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, basePerTurn: 1n, maxTurns: turns, window: limit, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } });
   }, () => {}, () => clock);
   try {
-    const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 10n ** 19n, maxTokens: 384, via: 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
+    const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 10n ** 19n, maxTokens: 384, via: offer ? 'offer' : 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
     const notes = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    return { r, ended, live, notes, asked, closes, log, blocks: Number(block() - ch.openedAt), queue };
+    return { r, ended, live, notes, asked, closes, log, ch, blocks: Number(block() - ch.openedAt), queue };
   } finally { undo(); fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -230,6 +234,14 @@ test('a session on the SDK itself: a strong miner with 20 turns gets long ones a
   assert.ok(s.r.settlement.aggregateGn > 14_000_000n, `${s.r.settlement.aggregateGn} G_n`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
   assert.ok(s.blocks <= load.window - 120, `closed after ${s.blocks} of ${load.window} blocks`);
   const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
+});
+
+test('a session on the SDK itself: opened on the miner\'s offer it has the offer\'s turns and window, and is done in ours (2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const load = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { blockSeconds: 1.9 });
+  const s = await rehearse({ offer: { maxTurns: 20, maxDuration: 2400n }, texts: 1400, limit: load.window, cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000 });
+  assert.equal(s.ch.maxTurns, 20); assert.equal(s.ch.maxDuration, 2400n); assert.ok(load.window < 1900);
+  assert.ok(s.live.turnsVerified() >= 15, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+  assert.ok(s.r.settlement.aggregateGn > 14_000_000n); assert.ok(s.blocks <= load.window - 120, `closed after ${s.blocks} blocks, planned ${load.window}`);
 });
 
 test('a session on the SDK itself: a failed later turn, a changed challenge and a lost hand-over still settle what was read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
