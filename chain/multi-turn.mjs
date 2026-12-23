@@ -74,7 +74,11 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
  * maxTurns, maxDurationBlocks, session_gflops = G_n a block for one session, cap_gflops = G_n a
  * second of the whole miner, in_progress), or null when it is not listed. seconds: how long the
  * channel may stay open.
- * Returns { turns, window (blocks), firstTokens, turnTokens, gn (what should settle), tokens (reading it takes) }.
+ * The miner's speed is shared with about half of the sessions beside ours, the others wait for their
+ * allowance: edge-03 with 16-23 of them read 12,700-15,100 G_n a second of ours, a tenth of its
+ * capacity (2026-12-22). turnTokens is what that lets us expect; a session that finds the miner
+ * faster goes up to growTokens (runExtraTurns measures every turn).
+ * Returns { turns, window (blocks), firstTokens, turnTokens, growTokens, gn (what should settle), tokens (reading it takes) }.
  */
 export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
@@ -84,13 +88,13 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const usable = Math.max(0, window - Number(policy.closeBlocks + policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
-  const most = cap === null ? policy.turnTokens : Math.min(policy.mostTokens, tokensFor(cap / ((num(m.in_progress) ?? 0) + 1) * policy.turnSeconds, policy));
-  const want = Math.max(policy.turnTokens, allowed === Infinity ? 0 : tokensFor(allowed / turns, policy));
-  const turnTokens = Math.max(policy.leastTokens, Math.min(most, want));
+  const most = cap === null ? policy.turnTokens : tokensFor(cap / ((num(m.in_progress) ?? 0) / 2 + 1) * policy.turnSeconds, policy);
+  const growTokens = Math.min(policy.mostTokens, Math.max(policy.turnTokens, allowed === Infinity ? 0 : tokensFor(allowed / turns, policy)));
+  const turnTokens = Math.max(policy.leastTokens, Math.min(most, growTokens));
   const firstTokens = Math.min(turnTokens, policy.mostFirstTokens, Math.max(policy.firstTokens, Math.round(turnTokens * policy.firstShare)));
   const first = promptGn(firstTokens, policy); const each = promptGn(turnTokens, policy);
   const gn = Math.round(Math.min(allowed, first + (turns - 1) * each));
-  return { turns, window, firstTokens, turnTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
+  return { turns, window, firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
 /**

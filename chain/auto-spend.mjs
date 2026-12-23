@@ -348,7 +348,7 @@ try {
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
-    await readMore(load.tokens + 2 * load.turnTokens);
+    await readMore(load.tokens + 2 * load.growTokens);
     if (windowSeconds() < SHORTEST_SESSION_S) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); break; }
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];
@@ -357,7 +357,7 @@ try {
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(load.turns),
-      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.turnTokens), '--window', String(load.window), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
+      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: limitMs, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).

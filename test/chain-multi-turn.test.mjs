@@ -42,12 +42,17 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
   assert.ok(e11.gn > 20e6 && e11.gn <= 14886 * Number(TURN_POLICY.capPct) / 100 * (hour - 270) + 1, JSON.stringify(e11));
   // A miner that reads slowly for us gets short turns: 60 s is all a turn has.
   const busy = sessionLoad({ maxTurns: 1024, maxDurationBlocks: 2400, session_gflops: 5032, cap_gflops: 150_960, in_progress: 23 }, at);
-  assert.ok(promptGn(busy.turnTokens) / (150_960 / 24) <= 41, JSON.stringify(busy)); assert.equal(busy.turns, TURN_POLICY.maxTurns);
+  assert.ok(promptGn(busy.turnTokens) / (150_960 / 12.5) <= 41, JSON.stringify(busy)); assert.equal(busy.turns, TURN_POLICY.maxTurns);
+  // edge-16 with 25 sessions beside ours: the list alone would have cut every turn to 23,000 tokens
+  // (17.9M G_n). A busier miner still starts with less, and may grow to what the allowance holds.
+  const e16 = { maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 15138, cap_gflops: 484442, in_progress: 25 };
+  const full = sessionLoad(e16, at); assert.ok(full.gn > 25e6, JSON.stringify(full)); assert.equal(full.growTokens, full.turnTokens);
+  const crowd = sessionLoad({ ...e16, in_progress: 60 }, at); assert.ok(crowd.turnTokens < 20_000 && crowd.growTokens === full.growTokens, JSON.stringify(crowd));
   // Four turns: the most a turn may read. A window of 3,600 blocks is not used up.
   const gc = sessionLoad({ maxTurns: 4, maxDurationBlocks: 3600, session_gflops: 24477, cap_gflops: 146_862, in_progress: 1 }, at);
   assert.equal(gc.turns, 4); assert.equal(gc.turnTokens, TURN_POLICY.mostTokens); assert.equal(gc.window, hour); assert.ok(gc.tokens <= 3 * TURN_POLICY.mostTokens + TURN_POLICY.mostFirstTokens);
   // Not on the list, or the pace unknown: careful numbers. Little time left: fewer blocks.
-  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, firstTokens: 9000, turnTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), tokens: 48_000 });
+  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), tokens: 48_000 });
   assert.equal(sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { ...at, seconds: 2400 }).window, 1433);
   assert.equal(sessionLoad({ maxTurns: '0', maxDurationBlocks: 'x', session_gflops: null, cap_gflops: -5 }, at).turns, 4);
 });
