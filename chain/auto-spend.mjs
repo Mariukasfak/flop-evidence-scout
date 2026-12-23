@@ -379,8 +379,9 @@ try {
     // One agent at a time: after anything but a settle the other agent waits for the next run,
     // so a path that just broke costs one open fee, not two.
     if (r.status !== 0) {
-      // Nothing was submitted, nothing was paid: another miner is asked at once.
-      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; noOpen.add(pick.miner); queue.unshift(a); continue; }
+      // Nothing was submitted, nothing was paid: another miner is asked at once (the same one again when
+      // the crowded chain, not the miner, was the reason).
+      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; if (!/was not included/.test(`${r.stdout ?? ''}`)) noOpen.add(pick.miner); queue.unshift(a); continue; }
       exit = 2; break;
     }
     ran[a] = (ran[a] ?? 0) + 1;

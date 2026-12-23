@@ -46,7 +46,7 @@ import { runDirectSession, computeChannel } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
-import { tuneRuntime, closeDelivery } from './session-runtime.mjs';
+import { tuneRuntime, closeDelivery, quickSigner } from './session-runtime.mjs';
 import { installExtraTurns, runExtraTurns, pauseMs, TURN_POLICY } from './multi-turn.mjs';
 import { workQueue } from './work-queue.mjs';
 import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
@@ -130,7 +130,7 @@ log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, fr
 const turns = []; let ended = null; let firstDone = false;
 const turnFields = () => (turns.length ? { turns: turns.length, turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
-let startBlock = null;
+let startBlock = null; let quick = null;
 try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
 let exit = 0;
 try {
@@ -163,6 +163,7 @@ try {
     maxTurns, log: say, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
   });
+  quick = quickSigner(api, signer, { log: say }); rt.chain.chain.prepareSigned = quick;
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
   installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);
@@ -208,7 +209,10 @@ try {
   };
   log(out);
   console.log(JSON.stringify(out, jsonSafe, 2));
-} catch (err) {
+} catch (thrown) {
+  // An open that was not included in its short life never will be: no channel, no fee.
+  const late = quick?.dead && /open (?:submission )?outcome unknown/.test(thrown.message);
+  const err = late ? new Error(`the opening was not included before block ${quick.dead.death} and no longer can be. No channel was submitted`) : thrown;
   exit = 2;
   const after = await free().catch(() => null);
   const channelId = err.channelId ? (typeof err.channelId === 'string' ? err.channelId : u8aToHex(err.channelId)) : null;

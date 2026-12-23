@@ -111,6 +111,61 @@ export function tuneRuntime(rt, {
   return rt;
 }
 
+const FLOP = 10n ** 18n;
+/** What our transaction offers the block author (raw FLOP): at most `ahead` of the waiting ones offer more, about three blocks of them. */
+export function marketTip(waiting, { ahead = 600, least = (3n * FLOP) / 100n, most = (3n * FLOP) / 20n } = {}) {
+  const tip = waiting.map(BigInt).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))[ahead] ?? 0n;
+  return tip < least ? least : tip > most ? most : tip;
+}
+
+/**
+ * Signs our chain calls so that each lands soon or never: a tip and a short life. The SDK gives
+ * neither. 2026-12-23 08:50 UTC: 1,600 transactions waited, our open without a tip was included 79
+ * blocks after it was signed and 34 after the offer in it had expired: 1.17 FLOP of fee for nothing.
+ * In those minutes opens with 0.02 FLOP of tip or more were in after 6 blocks (nine of ten within 18),
+ * those without after 25 (54). An offer lives 50 blocks, the call now 32, so it cannot outlive the
+ * offer, and one that was not included costs nothing.
+ *
+ * The result is the SDK submitter's prepareSigned hook; .dead is set when a call was not included in
+ * its life: the finalized chain is past it and the account's nonce is unused.
+ */
+export function quickSigner(api, signer, { era = 32, tips = {}, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
+  const prepare = async (tx) => {
+    prepare.dead = null;
+    const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.filter((x) => x.isSigned).map((x) => x.tip.toBigInt()), () => []);
+    const tip = marketTip(waiting, tips);
+    await tx.signAsync(signer, { era, tip });
+    const best = (await api.rpc.chain.getHeader()).number.toNumber();
+    const death = tx.era.asMortalEra.death(best); const nonce = tx.nonce.toNumber();
+    log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP (${waiting.length} transactions waiting), good until block ${death}`);
+    const send = tx.send.bind(tx);
+    tx.send = async (report) => {
+      let over = false;
+      // @polkadot/api answers a send only with the first status, which over HTTPS is the final one.
+      const sent = send((r) => { if (r.status?.isFinalized) over = true; report(r); });
+      sent.catch(() => { over = true; });
+      (async () => {
+        while (!over) {
+          await sleep(everyMs);
+          try {
+            const head = await api.rpc.chain.getFinalizedHead();
+            if (over || (await api.rpc.chain.getHeader(head)).number.toNumber() < death) continue;
+            const used = (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
+            if (over || used) return; // included: the watch above brings its outcome
+            over = true; prepare.dead = { death, tip };
+            report({ status: { isInvalid: true, type: 'Invalid' }, txHash: tx.hash });
+          } catch { /* asked again */ }
+        }
+      })();
+      const stop = await sent;
+      return () => { over = true; stop?.(); };
+    };
+    return tx;
+  };
+  prepare.dead = null;
+  return prepare;
+}
+
 /**
  * Hand a cooperative settlement to the miner with a fresh challenge. sdk: { notifyMinerClose,
  * signSessionRequest, u8aToHex }. key is the channel's session key, enclaveKey the miner's.
