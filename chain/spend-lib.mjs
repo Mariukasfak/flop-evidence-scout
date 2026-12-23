@@ -99,6 +99,10 @@ export const SPEND_POLICY = Object.freeze({
   laneUsual: 3_000_000,
   laneHours: 6,
   lanePatienceMs: 60 * 60_000,
+  // worthOpening: the least the faucet gives after a paid settle, and how much of a session's cost it
+  // must bring back.
+  refillLeastMilli: 10_000n,
+  worthShare: 0.6,
   // How many of them are asked for an offer in one look, and in the last one.
   laneOffers: 4,
   lastLaneOffers: 10,
@@ -897,6 +901,26 @@ export function lanePatience({ claimState, agent, free, plan, usual, since = nul
   const budgetMs = Math.max(0, Math.min(policy.lanePatienceMs, room / sessions));
   const waited = since === null ? 0 : Math.max(0, now - since);
   return { goal: budgetMs < 60_000 ? 0 : usual * Math.max(0, 0.9 - 0.3 * waited / budgetMs), budgetMs };
+}
+/**
+ * Is a small session worth its FLOP, or do they serve better beside the next grant? What it brings: its
+ * G_n, at what a FLOP usually settles, and what it adds to the next refill. 2026-12-23 10:11 UTC: the
+ * long lanes asked for 6 FLOP, Scout had 2.2 to offer and opened a one-turn session with them: 0.63M
+ * G_n, no larger refill (4.84 FLOP settled in all, 10 is the least anyway), 3.1 FLOP gone that carry
+ * about 9M in a long session.
+ * grown: growthPolicy's answer (needMilli); escrow, openMilli in milli.
+ */
+export function worthOpening({ gn, escrow, grown, openMilli, usual }, policy = SPEND_POLICY) {
+  if (grown?.needMilli === undefined) return true;
+  const settled = policy.refillCapMilli / policy.refillMultiplier - grown.needMilli;
+  const refill = (x) => {
+    if (x <= 0n) return 0n;
+    const twice = x * policy.refillMultiplier;
+    return twice < policy.refillLeastMilli ? policy.refillLeastMilli : twice > policy.refillCapMilli ? policy.refillCapMilli : twice;
+  };
+  const gain = Number(refill(settled + BigInt(escrow)) - refill(settled)) / 1000;
+  const cost = Number(BigInt(escrow) + BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000;
+  return Number(gn) / usual + gain >= cost * policy.worthShare;
 }
 /** edge-16, gc-29: how the operator's own list calls it. */
 export const laneName = (lane) => /\/\/([a-z]+-\d+)/.exec(String(lane?.endpoint))?.[1] ?? String(lane?.miner).slice(0, 8);

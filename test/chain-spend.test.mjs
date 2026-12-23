@@ -886,6 +886,19 @@ test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one
   const two = day('scout', 20_000n, 6000n).parts; assert.equal(two.length, 2); assert.ok(two[0] + two[1] > 14_500, `${two}`);
 });
 
+test('worthOpening: a small session with a left-over balance waits for the next grant (2026-12-23, Scout)', async () => {
+  const { worthOpening, growthPolicy } = await import('../chain/spend-lib.mjs');
+  const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const claimState = { scout: { lastFundedAt: '2026-12-22T10:01:59Z' } }; const now = Date.parse('2026-12-23T10:11:00Z');
+  const grown = (settled) => growthPolicy({ claimState, journal: settled ? [{ agent: 'scout', event: 'settled', at: '2026-12-22T13:34:00Z', maxFlop: String(settled * MILLI), minerPaid: String(settled * MILLI) }] : [], agent: 'scout', free: 5106n * MILLI, plan, now });
+  const ask = (settled, escrow, gn) => worthOpening({ gn, escrow, grown: grown(settled), openMilli: plan.openMilli, usual: 3e6 });
+  assert.equal(ask(2618n, 2218n, 630_912), false, 'what it did');
+  assert.equal(ask(0n, 2218n, 630_912), true, 'without a paid settle the next claim is refused');
+  assert.equal(ask(4840n, 5000n, 630_912), true, 'this one doubles the next refill');
+  assert.equal(ask(54_380n, 5000n, 5e6), false, 'a full refill is earned: the FLOP carry a long session tomorrow');
+  assert.equal(ask(54_380n, 6000n, 20e6), true, 'a long one goes at any time');
+  assert.equal(worthOpening({ gn: 1, escrow: 5000n, grown: SPEND_POLICY, openMilli: 1230n, usual: 3e6 }), true, 'grant time unknown: as before');
+});
+
 test('lanePatience: a session waits for a usual lane while the hours leave room (2026-12-23)', async () => {
   const { usualLane, lanePatience } = await import('../chain/spend-lib.mjs'); const M = 1e6; const h = 3600_000;
   const now = Date.parse('2026-12-23T11:10:00Z'); const at = (n) => new Date(now - n * h).toISOString().slice(0, 13);
