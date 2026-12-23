@@ -75,11 +75,12 @@ try {
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
-// 65 min (was 45): a session's window is up to 58 min (multi-turn.mjs sessionSeconds), after an
-// open and an acknowledgement of a few minutes. A run already under way leaves less: the window
-// follows windowSeconds, and under SHORTEST_SESSION_S the next run goes on.
+// 65 min (was 45): a session's window is up to 62 min (multi-turn.mjs sessionSeconds) and holds the
+// settle; the open and what is journaled at the end take the rest, and by the clock the last turn
+// leaves the settle seven minutes (settleMs). A run already under way leaves less: the window follows
+// windowSeconds, and under SHORTEST_SESSION_S the next run goes on.
 const SESSION_KILL_MS = 65 * 60_000;
-const AROUND_WINDOW_MS = 7 * 60_000;
+const AROUND_WINDOW_MS = 3 * 60_000;
 const SHORTEST_SESSION_S = 30 * 60;
 const RUN_STARTED = Date.now();
 const RUN_MS = Math.max(70, Number(process.env.FLOP_RUN_MINUTES) || 78) * 60_000;

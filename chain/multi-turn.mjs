@@ -29,8 +29,10 @@ export const TURN_POLICY = Object.freeze({
   // 14 of 193 cases the next hour's blocks came over 1.19 times slower than the 300 we planned with,
   // and a session planned in blocks alone would have been ended before its settle.
   settleMs: 7 * 60_000,
-  // Share of the capacity we plan with: a recalibration may lower it before the settle.
-  capPct: 88n,
+  // Share of the capacity we plan with: a recalibration may lower it before the settle, and the
+  // blocks that pass until then make up for some of that. Was 88; at edge-11, 16 and 58 other buyers
+  // settle 92-99% of theirs (2026-12-23).
+  capPct: 95n,
   maxTurns: 40,
   unknownTurns: 4,             // a miner that is not on the list: the lowest limit seen there
   // G_n of a prompt token on qwen3-14b, until the session's own turns tell. It grows with the
@@ -38,19 +40,21 @@ export const TURN_POLICY = Object.freeze({
   gnPerToken: 31.9,
   gnSlope: 3.35e-4,
   // The window asked for: as many blocks as pass in sessionSeconds at the chain's pace, inside the
-  // miner's own limit. auto-spend's run ends after 80 minutes and one session must fit into it, so
-  // it passes fewer seconds when the run is already under way.
-  sessionSeconds: 3480,
+  // miner's own limit. auto-spend ends a session after 65 minutes, sooner when its run is already
+  // under way, and passes the seconds it leaves; settleMs above guards the end.
+  sessionSeconds: 3720,
   minWindow: 1200,
   slowBlock: 2.3,              // seconds, when the pace is not known
   // Reading per turn. The miner answers within 60 s and reads as fast as the sessions beside ours
   // let it: turnSeconds of that speed is the most we ask, first by the list, then by how long the
   // turn before took. The context is 40,960 tokens, answer included, and our own count of a text is
-  // up to a fifth off. The first turn is smaller: when it fails the whole session is lost.
+  // up to a fifth off; from the second turn on it is corrected by what the miner counted. The first
+  // turn is smaller: when it fails the whole session is lost. 2026-12-23: the best sessions for 10
+  // FLOP and 20 turns, 31.5M G_n at edge-11 and 31.3M at edge-58, read about 36,000 tokens a turn.
   turnSeconds: 40,
   turnTokens: 13_000,
   leastTokens: 6_000,
-  mostTokens: 30_000,
+  mostTokens: 35_000,
   firstTokens: 9_000,
   mostFirstTokens: 16_000,
   firstShare: 0.5
