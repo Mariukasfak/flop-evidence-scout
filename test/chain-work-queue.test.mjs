@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { trimText, toItem, nextLink, feedRound, githubGet, FEED_POLICY } from '../chain/issue-feed.mjs';
-import { workQueue, estTokens, workPrompt, readNotes, refill, ANSWER_START, WORK_POLICY } from '../chain/work-queue.mjs';
+import { workQueue, estTokens, workPrompt, readNotes, refill, ANSWER_START } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
 const body = (n) => `Message ${n}: the session never settled and the escrow stayed locked. `.repeat(3);
@@ -117,8 +117,9 @@ test('workPrompt ends inside the first note, readNotes takes only whole lines ab
 test('refill asks for more only while little is waiting', async () => {
   const dir = fresh(); const q = workQueue(dir); let rounds = 0;
   const round = async () => { rounds++; return { items: items(100, 1000 * rounds), state: { rounds }, why: 'round done' }; };
-  const r = await refill(q, round, null, { rounds: 2 });
+  const r = await refill(q, round, null, { rounds: 2, tokens: 1_000_000 });
   assert.equal(r.added, 200); assert.deepEqual(q.feedState(), { rounds: 2 });
-  await refill(q, round, null, { policy: { ...WORK_POLICY, refillBelow: 0 } }); assert.equal(rounds, 2);
+  assert.ok(r.waiting > 90_000 && r.waiting < 200_000, `${r.waiting} tokens for 200 texts`);
+  const more = await refill(q, round, null, { tokens: 1000 }); assert.equal(rounds, 2); assert.equal(more.why, 'enough waiting');
   fs.rmSync(dir, { recursive: true });
 });

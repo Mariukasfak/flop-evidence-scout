@@ -13,6 +13,11 @@
  * any turn, and one that fails costs only itself.
  *
  * Every turn carries reading nobody here has read yet (work-queue.mjs). No unread text, no turn.
+ *
+ * 2026-12-23: overnight the miners raised their smallest escrow from about 1 FLOP to 8-12 and list
+ * their own limits: turns (4 to 1,024), window (2,400 or 3,600 blocks), G_n a block for one session
+ * (4,700 to 31,700). What a session can settle now differs tenfold between them at the same price,
+ * so sessionLoad sizes each session by the miner it goes to.
  */
 export const TURN_POLICY = Object.freeze({
   // Blocks kept free before the window ends. A settle lands 13-150 blocks after it is allowed.
@@ -21,10 +26,29 @@ export const TURN_POLICY = Object.freeze({
   turnBlocks: 30n,
   // Share of the capacity we plan with: a recalibration may lower it before the settle.
   capPct: 88n,
-  maxTurns: 16,
-  // G_n of a prompt token on qwen3-14b, until the session's own turns tell (34.6 at 8,000 tokens,
-  // 36.2 at 13,000, 38.6 at 20,000).
-  gnPerToken: 37
+  maxTurns: 40,
+  unknownTurns: 4,             // a miner that is not on the list: the lowest limit seen there
+  // G_n of a prompt token on qwen3-14b, until the session's own turns tell. It grows with the
+  // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.
+  gnPerToken: 31.9,
+  gnSlope: 3.35e-4,
+  // The window asked for: as many blocks as pass in sessionSeconds at the chain's pace, inside the
+  // miner's own limit. auto-spend's run ends after 80 minutes and one session must fit into it, so
+  // it passes fewer seconds when the run is already under way.
+  sessionSeconds: 3480,
+  minWindow: 1200,
+  slowBlock: 2.3,              // seconds, when the pace is not known
+  // Reading per turn. The miner answers within 60 s and reads as fast as the sessions beside ours
+  // let it: turnSeconds of that speed is the most we ask, first by the list, then by how long the
+  // turn before took. The context is 40,960 tokens, answer included, and our own count of a text is
+  // up to a fifth off. The first turn is smaller: when it fails the whole session is lost.
+  turnSeconds: 40,
+  turnTokens: 13_000,
+  leastTokens: 6_000,
+  mostTokens: 30_000,
+  firstTokens: 9_000,
+  mostFirstTokens: 16_000,
+  firstShare: 0.5
 });
 
 const min = (a, b) => (a < b ? a : b);
@@ -32,11 +56,40 @@ const min = (a, b) => (a < b ? a : b);
 export const pauseMs = (blocks) => Math.min(20_000, Math.max(2_000, blocks * 1000));
 const ceilDiv = (a, b) => (a + b - 1n) / b;
 
+/** G_n of a turn that reads this many tokens, and the other way round (qwen3-14b). */
+export const promptGn = (tokens, p = TURN_POLICY) => Math.round(tokens * (p.gnPerToken + p.gnSlope * tokens));
+export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerToken ** 2 + 4 * p.gnSlope * gn) - p.gnPerToken) / (2 * p.gnSlope));
+
+/**
+ * What one session with this miner can carry. m: its row on the operator's list (GET /api/miners:
+ * maxTurns, maxDurationBlocks, session_gflops = G_n a block for one session, cap_gflops = G_n a
+ * second of the whole miner, in_progress), or null when it is not listed. seconds: how long the
+ * channel may stay open.
+ * Returns { turns, window (blocks), firstTokens, turnTokens, gn (what should settle), tokens (reading it takes) }.
+ */
+export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
+  const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
+  const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
+  const pace = Math.max(policy.minWindow, Math.floor(Math.min(seconds ?? Infinity, policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
+  const window = Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace);
+  const usable = Math.max(0, window - Number(policy.closeBlocks + policy.turnBlocks));
+  const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
+  const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
+  const most = cap === null ? policy.turnTokens : Math.min(policy.mostTokens, tokensFor(cap / ((num(m.in_progress) ?? 0) + 1) * policy.turnSeconds, policy));
+  const want = Math.max(policy.turnTokens, allowed === Infinity ? 0 : tokensFor(allowed / turns, policy));
+  const turnTokens = Math.max(policy.leastTokens, Math.min(most, want));
+  const firstTokens = Math.min(turnTokens, policy.mostFirstTokens, Math.max(policy.firstTokens, Math.round(turnTokens * policy.firstShare)));
+  const first = promptGn(firstTokens, policy); const each = promptGn(turnTokens, policy);
+  const gn = Math.round(Math.min(allowed, first + (turns - 1) * each));
+  return { turns, window, firstTokens, turnTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
+}
+
 /**
  * May one more turn of about estGn start? { go } | { wait: blocks } | { stop: why }.
- * channel: the runtime's snapshot; aggregateGn and turns: what is verified so far.
+ * channel: the runtime's snapshot; aggregateGn and turns: what is verified so far; window: the blocks
+ * we planned with, when the channel itself lasts longer (an offer brings its own).
  */
-export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns }, policy = TURN_POLICY) {
+export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns, window = null }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open') return { stop: `the channel is ${channel?.state ?? 'gone'}` };
   if (turns >= maxTurns) return { stop: `turn limit ${maxTurns}` };
   if (channel.snapshotCap === null || channel.currentCap === null) return { stop: 'the miner has no calibrated capacity' };
@@ -45,7 +98,7 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
   const total = aggregateGn + estGn;
   if (basePerTurn * BigInt(turns + 1) + total * (channel.pricePerGn ?? 0n) > channel.escrow) return { stop: 'the escrow covers no further turn' };
   const allowedAt = channel.authoredOpenedAt + ceilDiv(total, rate);
-  const end = channel.openedAt + channel.maxDuration;
+  const end = channel.openedAt + (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
   const doneAt = block + policy.turnBlocks > allowedAt ? block + policy.turnBlocks : allowedAt;
   if (doneAt + policy.closeBlocks > end) return { stop: 'the window leaves no room for another turn and the settle' };
   const wait = allowedAt - policy.turnBlocks - block;
@@ -54,35 +107,39 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
 
 /**
  * The turns after the first, on a session whose first turn is verified. Resolves to why it ended.
- * chatTurn: the session's own, unwrapped; snapshot(): { block, channel }; pause(blocks); first: its receipt.
- * work: { next(scale) -> job | null, done(job, receipt, turn), release(job, why, failed) }, job =
- * { prompt, tokens }; scale is how many real tokens an estimated one turned out to be.
+ * chatTurn: the session's own, unwrapped; snapshot(): { block, channel }; pause(blocks); first: its
+ * receipt, firstTokens as we had counted them, firstSeconds until it was verified.
+ * work: { next(scale, most) -> job | null, done(job, receipt, turn, seconds), release(job, why, failed) }, job =
+ * { prompt, tokens }; scale is how many real tokens an estimated one turned out to be, most the
+ * real tokens this miner reads in turnSeconds, going by the turn before.
  * Ends at the first turn that fails: what is verified gets settled.
  */
-export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, snapshot, pause, basePerTurn, maxTurns, work, log = () => {} }, policy = TURN_POLICY) {
-  let perToken = policy.gnPerToken; let scale = 1;
-  const learn = (receipt, tokens) => {
+export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, work, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
+  let base = policy.gnPerToken; let scale = 1; let most = Infinity;
+  const learn = (receipt, tokens, seconds) => {
     const real = Number(receipt.promptTokens ?? 0n);
     if (!(real > 0)) return;
-    perToken = Number(receipt.gN) / real;
+    // The price of a token at this length, less what the length itself adds: the next turn may be longer.
+    base = Math.max(1, Number(receipt.gN) / real - policy.gnSlope * real);
     if (tokens > 0) scale = Math.min(2, Math.max(0.6, real / tokens));
+    if (seconds > 0) most = Math.max(policy.leastTokens, tokensFor(Number(receipt.gN) / seconds * policy.turnSeconds, policy));
   };
-  learn(first, firstTokens);
+  learn(first, firstTokens, firstSeconds);
   for (;;) {
     const turns = session.turnsVerified();
     if (turns >= maxTurns) return `turn limit ${maxTurns}`;
-    const job = await work.next(scale);
+    const job = await work.next(scale, most);
     if (!job) return 'nothing unread is left';
-    const estGn = BigInt(Math.ceil(job.tokens * scale * perToken));
+    const estGn = BigInt(promptGn(job.tokens * scale, { ...policy, gnPerToken: base }));
     let seen; let v;
     for (;;) {
       seen = await snapshot();
-      v = nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns }, policy);
+      v = nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window }, policy);
       if (!v.wait) break;
       await pause(v.wait);
     }
     if (v.stop) { work.release(job, v.stop, false); return v.stop; }
-    let receipt;
+    let receipt; const began = now();
     try {
       const { escrow } = seen.channel; const price = seen.channel.pricePerGn ?? 0n;
       receipt = await chatTurn({ ...request, messages: [{ role: 'user', content: job.prompt }] }, (r) => {
@@ -93,25 +150,27 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       work.release(job, err.message, true);
       return `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
     }
-    learn(receipt, job.tokens);
-    try { work.done(job, receipt, turns); } catch (err) { log(`answer not stored: ${err.message}`); }
+    const seconds = (now() - began) / 1000;
+    learn(receipt, job.tokens, seconds);
+    try { work.done(job, receipt, turns, seconds); } catch (err) { log(`answer not stored: ${err.message}`); }
   }
 }
 
 /**
  * Make the SDK's next direct session carry extra turns: wraps the session object it builds.
  * ChannelSession is the SDK's class; plan() receives the live session once its first turn is
- * verified and acknowledged. Whatever plan() does, the verified turns are settled afterwards.
+ * verified and acknowledged, and how many seconds that took. Whatever plan() does, the verified turns are settled afterwards.
  * Returns a function that puts the SDK back as it was.
  */
-export function installExtraTurns(ChannelSession, plan, log = () => {}) {
+export function installExtraTurns(ChannelSession, plan, log = () => {}, now = () => Date.now()) {
   const make = ChannelSession.fromOpenChannel;
   ChannelSession.fromOpenChannel = function fromOpenChannel(cfg, params) {
     const session = make.call(this, cfg, params);
     const chatTurn = session.chatTurn.bind(session);
     session.chatTurn = async (request, ...rest) => {
+      const began = now();
       const first = await chatTurn(request, ...rest); // a first turn that fails ends the session as before
-      try { await plan({ session, chatTurn, request, first, channelId: params.channelId }); } catch (err) { log(`extra turns ended: ${err?.message ?? err}`); }
+      try { await plan({ session, chatTurn, request, first, seconds: (now() - began) / 1000, channelId: params.channelId }); } catch (err) { log(`extra turns ended: ${err?.message ?? err}`); }
       return first;
     };
     return session;

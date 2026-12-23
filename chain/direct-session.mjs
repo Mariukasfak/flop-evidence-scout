@@ -15,7 +15,9 @@
  * --check stops after the genesis and balance check: nothing is signed.
  * --max-turns N (default 1) opens the channel for N turns and --work fills them with unread public
  * text (work-queue.mjs), the first one included; --prompt is used when nothing unread is left. The
- * session then takes most of its 1,200 blocks (about 35 min) for the one open fee (multi-turn.mjs).
+ * session then takes most of its window for the one open fee (multi-turn.mjs). --first-tokens and
+ * --turn-tokens (1,000-38,000) say how much text the first and each later turn carries, --window N
+ * after how many blocks we mean to be done when an offer keeps the channel open for longer.
  *
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
  * FLOP_RPC / FLOP_INDEXER_URL, devnet fallback); the faucet's /chain must report
@@ -45,7 +47,8 @@ import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-fin
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
 import { tuneRuntime, closeDelivery } from './session-runtime.mjs';
 import { installExtraTurns, runExtraTurns, pauseMs, TURN_POLICY } from './multi-turn.mjs';
-import { workQueue, WORK_POLICY } from './work-queue.mjs';
+import { workQueue } from './work-queue.mjs';
+import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -68,8 +71,13 @@ const promptFile = opt('prompt-file');
 const say = (line) => console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
 const maxTurns = Number(opt('max-turns', '1'));
 if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
+const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 38_000) { console.log(`--${name} must be 1000..38000`); process.exit(1); } return n; };
+const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
+const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);
+const window = opt('window') === undefined ? null : Number(opt('window'));
+if (window !== null && !(Number.isSafeInteger(window) && window >= 300)) { console.log('--window must be 300 blocks or more'); process.exit(1); }
 const queue = args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
-const firstJob = queue?.next({ tokens: WORK_POLICY.firstTokens }) ?? null;
+const firstJob = queue?.next({ tokens: firstTokens }) ?? null;
 const prompt = firstJob?.prompt ?? (promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?'));
 if (!prompt.trim()) { console.log('empty prompt'); process.exit(1); }
 const maxTokens = Number(opt('max-tokens', '64'));
@@ -88,11 +96,10 @@ const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
 
 const logPath = path.join(DATA, 'data/local/flop-direct-sessions.jsonl');
-// Journal rows name the route and operator, so auto-spend can tell a proven lane from a new one.
-const TENSORMESH = /^https:\/\/edge-\d{1,3}\.f\.tensormesh\.app$/;
 // Receipts carry bigint fields (completionTokens and others). 2026-11-23 a settled,
 // paid session was reported FAILED because JSON.stringify threw on one of them.
 const jsonSafe = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
+// Rows name the route and operator, so auto-spend can tell a proven lane from a new one.
 const log = (e) => {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, ...e }, jsonSafe)}\n`);
@@ -116,7 +123,7 @@ log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, fr
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
 const turns = []; let ended = null; let firstDone = false;
-const turnFields = () => (turns.length ? { turns: turns.length, turnGn: turns.map((t) => t.gn), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
+const turnFields = () => (turns.length ? { turns: turns.length, turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
 let startBlock = null;
 try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
@@ -146,22 +153,22 @@ try {
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
   });
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
-  installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, channelId }) => {
+  installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);
-    const keep = (job, receipt, turn) => {
+    const keep = (job, receipt, turn, took) => {
       const n = job ? queue.done(job, { answer: answer(receipt), agent, channelId: id, turn, gn: receipt.gN.toString() }) : 0;
-      turns.push({ gn: receipt.gN.toString(), notes: n });
-      say(`turn ${turn}: ${receipt.gN} G_n, ${receipt.promptTokens ?? '?'}+${receipt.completionTokens ?? '?'} tokens${job ? ` (planned ${job.tokens}), ${job.items.length} texts, ${n} notes` : ''}`);
+      turns.push({ gn: receipt.gN.toString(), notes: n, seconds: Math.round(took) });
+      say(`turn ${turn}: ${receipt.gN} G_n, ${receipt.promptTokens ?? '?'}+${receipt.completionTokens ?? '?'} tokens${job ? ` (planned ${job.tokens}), ${job.items.length} texts, ${n} notes` : ''}, ${Math.round(took)} s`);
     };
-    firstDone = true; keep(firstJob, first, 0);
+    firstDone = true; keep(firstJob, first, 0, seconds);
     if (maxTurns < 2 || !queue) return;
     // An offer carries its own turn limit; a force open the one we asked for.
     const limit = Math.min(maxTurns, (await api.query.computeChannel.channels(channelId)).unwrap().sla.maxTurns.toNumber());
     ended = await runExtraTurns({
-      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, basePerTurn: rt.basePerTurn, maxTurns: limit, log: say,
+      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, firstSeconds: seconds, basePerTurn: rt.basePerTurn, maxTurns: limit, window, log: say,
       snapshot: () => rt.snapshot(channelId), pause: (blocks) => new Promise((r) => setTimeout(r, pauseMs(blocks))),
       work: {
-        next: (scale) => queue.next({ tokens: Math.round(WORK_POLICY.turnTokens / scale) }),
+        next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
         done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
       }
     });

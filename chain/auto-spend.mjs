@@ -20,9 +20,9 @@
  * 1014047), and above its ceiling nothing is signed. direct-session.mjs logs the
  * result to data/local/flop-direct-sessions.jsonl, which is also the gate's memory.
  *
- * Since 2026-12-22 a session carries up to SPEND_POLICY.sessionTurns turns (multi-turn.mjs) that
+ * Since 2026-12-22 a session carries as many turns as its miner allows (multi-turn.mjs) that
  * read the public issue tracker, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
- * takes about 38 min. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
+ * takes up to an hour. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
  * starts that could not end inside it.
  *
  * Testnet only: refuses unless the network file is testnet with the pinned genesis.
@@ -36,7 +36,8 @@ import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from '.
 import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedRound, githubGet } from './issue-feed.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, provenMiners, provenCandidates, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { sessionLoad } from './multi-turn.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkPick, checkOfferPick, listCandidates, bestLanes, provenMiners, provenCandidates, minerRecords, checkFallback, FALLBACK_MINERS, probeEscrow, sessionEscrow, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -69,12 +70,17 @@ try {
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
-// 65 min (was 45): a session uses most of its 1,200-block window, 37 min at 1.87 s a block
-// (2026-12-22) and 46 at 2.3 s, after an open and an acknowledgement of a few minutes.
+// 65 min (was 45): a session's window is up to 58 min (multi-turn.mjs sessionSeconds), after an
+// open and an acknowledgement of a few minutes. A run already under way leaves less: the window
+// follows windowSeconds, and under SHORTEST_SESSION_S the next run goes on.
 const SESSION_KILL_MS = 65 * 60_000;
+const AROUND_WINDOW_MS = 7 * 60_000;
+const SHORTEST_SESSION_S = 30 * 60;
 const RUN_STARTED = Date.now();
 const RUN_MS = Math.max(70, Number(process.env.FLOP_RUN_MINUTES) || 78) * 60_000;
 const timeForSession = () => Date.now() - RUN_STARTED + SESSION_KILL_MS <= RUN_MS;
+const sessionLimitMs = () => Math.min(SESSION_KILL_MS, RUN_MS - (Date.now() - RUN_STARTED));
+const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
 const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
@@ -93,7 +99,14 @@ try {
       const bal = (await api.query.system.account(s.address)).data.free.toBigInt();
       let mult = NaN;
       try { mult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { /* unknown: feePlan refuses */ }
-      return { bal, mult };
+      // Seconds a block took lately (1.3-2.3): how many of them fit into a session.
+      let blockSeconds = null;
+      try {
+        const head = await api.rpc.chain.getHeader(); const back = 300;
+        const [t1, t0] = await Promise.all([head.hash, await api.rpc.chain.getBlockHash(head.number.toNumber() - back)].map(async (h) => (await (await api.at(h)).query.timestamp.now()).toNumber()));
+        const s = (t1 - t0) / back / 1000; if (s > 0.5 && s < 10) blockSeconds = s;
+      } catch { /* sessionLoad plans with slow blocks */ }
+      return { bal, mult, blockSeconds };
     } finally { await api.disconnect(); }
   };
   // The multiplier saws: a minute or two of climbing, then a drop to its low (2026-12-04:
@@ -222,6 +235,31 @@ try {
       }
       return null;
     };
+    // First the listed miner where a FLOP settles the most G_n (spend-lib bestLanes), as a force
+    // open at its minimum. While only poor lanes are free the list is asked again for a few minutes.
+    let listed = null;
+    const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
+    const askBest = async () => {
+      let last = '';
+      for (let t = 1; ; t++) {
+        try {
+          const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
+          const about = { openMilli: plan.openMilli, known, blockSeconds: now.blockSeconds, seconds: windowSeconds() };
+          const [m] = bestLanes(body, reach, avoid, about); const [top] = bestLanes(body, reach, avoid, { ...about, busy: true });
+          const name = (x) => `${/\/\/([a-z]+-\d+)/.exec(x.endpoint)?.[1]} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
+          if (m && (check || t >= SPEND_POLICY.laneTries || m.value >= top.value * SPEND_POLICY.laneShare)) {
+            console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${m.miner === top.miner ? '' : ` (busy: ${name(top)})`}`);
+            return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', operator: true, minMilli: BigInt(Math.ceil(m.floor * 1000)), maxTokens: 300, load: m.load };
+          }
+          last = m ? `only ${name(m)} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`;
+          if (!top) break;
+        } catch (err) { last = err.message; }
+        if (check || t >= SPEND_POLICY.laneTries) break;
+        await new Promise((ok) => setTimeout(ok, SPEND_POLICY.lanePollMs));
+      }
+      why.push(`tensormesh list: ${last}`);
+      return null;
+    };
     // Since runtime 1014047 the miner's gate no longer moves with chain fees (spend-lib), so one
     // look at the picker is enough; direct-session.mjs reads the multiplier once more itself
     // and signs nothing above the one the reserve was sized for.
@@ -308,37 +346,41 @@ try {
       why.push(`no edge accepted in ${SPEND_POLICY.listTries} looks`);
       return null;
     };
-    const pick = (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
+    const pick = (await askBest()) ?? (await askProven()) ?? (await ask(MODELS)) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
+    // How many turns of how much text: by the miner's row on the list, cautious without one.
+    const load = pick.load ?? sessionLoad((listed?.data ?? []).find((m) => m?.miner === pick.miner) ?? null, { blockSeconds: now.blockSeconds, seconds: windowSeconds() });
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
     const whole = sessionEscrow(escrow, pick.minMilli ?? 0n, grown, plan.openMilli);
     const part = whole < reach ? whole : reach;
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}${check ? ' (check only, nothing signed)' : ''}`);
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     // The prompt goes as a file (direct-session --prompt-file): the journal rows in it outgrow
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
     // Reading for the turns: a tracker that does not answer only means the older texts or fewer turns.
-    try { const w = await refill(work, feedRound, githubGet()); console.log(`reading: ${w.added} new texts, about ${w.waiting} turns waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
+    try { const w = await refill(work, feedRound, githubGet(), { tokens: load.tokens + 2 * load.turnTokens }); console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`); } catch (err) { console.log(`reading: ${err.message}`); }
+    if (windowSeconds() < SHORTEST_SESSION_S) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); break; }
     fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
-    const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', '1200'];
-    const began = Date.now();
+    const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];
+    const began = Date.now(); const limitMs = sessionLimitMs();
     const r = spawnSync(process.execPath, [
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
-      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(SPEND_POLICY.sessionTurns), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
-    ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: SESSION_KILL_MS, maxBuffer: 16 * 1024 * 1024 });
+      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(load.turns),
+      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.turnTokens), '--window', String(load.window), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
+    ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: limitMs, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).
     try { fs.appendFileSync(path.join(HERE, 'direct-session-full.log'), `=== ${new Date().toISOString()} ${a} exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n${out.join('\n')}\n`); } catch { /* diagnosis only */ }
     if (r.status === null) {
-      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: SESSION_KILL_MS });
+      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs });
       // The killed session never printed its channel id: find its open on chain (channel-opened.mjs),
       // so refundCandidates can take the escrow back after the window.
       if (row) {
-        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(Date.now() - SESSION_KILL_MS - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 8 * 60_000 });
+        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(began - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 8 * 60_000 });
         const id = /CHANNEL (0x[0-9a-f]{64})/i.exec(f.stdout ?? '')?.[1];
         if (id) row.channelId = id.toLowerCase();
       }

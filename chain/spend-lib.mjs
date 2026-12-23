@@ -1,7 +1,7 @@
 /**
  * What the unattended spend run (auto-spend.mjs) may do, decided from the session journal
- * and the agent's free balance before any key is touched. No imports, so the repo's tests
- * reach it without the chain's node_modules.
+ * and the agent's free balance before any key is touched. It imports nothing that needs the
+ * chain's node_modules, so the repo's tests reach it without them.
  *
  * Scored phase (vouchers live from Testnet block 448,897, @flop_labs 2026-11-30): an agent's
  * voucher equals the escrow of a cooperatively settled session, and the faucet's next grant
@@ -14,6 +14,7 @@
  * computeChannel.timeout on miners edge-03 / edge-04, so answers stay short (384 tokens),
  * a miner that failed us is skipped for 24 h, and an agent stops after two failures a day.
  */
+import { sessionLoad } from './multi-turn.mjs';
 
 export const MILLI = 10n ** 15n;
 export const SPEND_POLICY = Object.freeze({
@@ -48,13 +49,16 @@ export const SPEND_POLICY = Object.freeze({
   sessionLossPct: 220n,      // a settled session's overhead in % of its open fee: the open plus half a failure (~2.2 FLOP at 100x)
   // A miner's own minimum may raise a session to twice the planned size, never less than this
   // (sessionCeiling); a dearer lane is passed over and the next one asked.
-  ceilingMilli: 5000n,
+  // 2026-12-23: 12000 (was 5000). Overnight every listed miner went to 8 FLOP or more (43 of 60 edges
+  // to 10-33), so nobody fitted under 5 and 14.7 FLOP of Scribe's stood idle from 21:21 UTC. A session
+  // now carries many turns and bestLanes weighs what it settles against what it costs; what is sent
+  // beyond the miner's minimum is bounded by what the refill still needs (sessionEscrow).
+  ceilingMilli: 12000n,
   maxSessionsPerRun: 8,
   // 2026-12-22: a session carries many turns and stays open for most of its 1,200 blocks
-  // (multi-turn.mjs): about seven times the G_n for the same open fee, and about 38 min of the one
-  // lane both agents share, so the hours left before the next claim bound the number of sessions too.
-  sessionTurns: 16,
-  sessionLaneMs: 40 * 60_000,
+  // (multi-turn.mjs), for one open fee and about an hour of the one lane both agents share, so the
+  // hours left before the next claim bound the number of sessions too.
+  sessionLaneMs: 65 * 60_000,
   refillEveryMs: 24 * 3600_000,
   pickTries: 4,              // picker asks per model while it names a miner we avoid (auto-spend)
   maxFailsPerDay: 2,
@@ -71,9 +75,11 @@ export const SPEND_POLICY = Object.freeze({
   // at 100x a failure costs ~1-2.5 FLOP, a missed refill up to 100. Hard stop at maxRestedFails.
   countRestMs: 2 * 3600_000,
   maxRestedFails: 8,
-  // direct-session --fast-fail (session-watch.mjs) leaves the escrow locked until fees allow a
-  // refund, so only while a session is at most this share of the free balance.
-  fastFailShare: 0.08,
+  // direct-session --fast-fail (session-watch.mjs) reports a lost session at once and leaves its
+  // escrow to the refund looks of the next runs, while a session is at most this share of the free
+  // balance. 2026-12-23: 1, so always (was 0.08): a window lasts an hour now, the looks refund by
+  // themselves once it ends (seen 12-22/23), and until then the other agent can use the lane.
+  fastFailShare: 1,
   // 10 min (was 45): the failed edge is avoided or trusted on its record (avoidMiners), and the daily
   // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
   // and the pause another 45-50, so Scribe made 9 settles in 16 h with 62 FLOP idle.
@@ -81,13 +87,21 @@ export const SPEND_POLICY = Object.freeze({
   // Before the picker names an unknown edge, look this often for a proven one to accept again
   // (acceptingNow flips within a minute). 2026-12-16..19: proven edges settled 20 of 28, first-time
   // edges 11 of 28, and a failure costs ~2.1 FLOP and half an hour.
-  provenTries: 8,
+  // 2026-12-23: 1 (was 8). bestLanes looks at the same list first and does the waiting.
+  provenTries: 1,
   provenPollMs: 30_000,
+  // bestLanes: a miner we have not settled with yet counts at this share of its value, and a lane
+  // worth less than laneShare of the best one on the list (busy ones included) is taken only after
+  // laneTries looks: escrow is what we lack, not minutes.
+  unknownShare: 0.8,
+  laneShare: 0.6,
+  laneTries: 15,
+  lanePollMs: 12_000,
   // Nobody usable: keep looking at the operator's list, where edges accept for a few seconds.
   listTries: 30,
   listPollMs: 8_000,
   secondChanceMs: 2 * 3600_000,
-  inflightMs: 70 * 60_000,   // a session start younger than this without an end = still running
+  inflightMs: 80 * 60_000,   // a session start younger than this without an end = still running
   avoidMinerMs: 24 * 3600_000,
   // History, runtime 1014042 (until 2026-12-04): a miner paid registerSessionEvidence at the
   // chain fee multiplier (about 2.7 FLOP per 1x), so tensormesh miners refused a 10 FLOP open
@@ -271,7 +285,9 @@ export function escrowMilli(free, policy = SPEND_POLICY, reserveMilli = policy.r
 
 /**
  * One session's share of the spendable escrow (milli): sessionMilli, or the miner's own minimum
- * when higher; the whole escrow when what would be left could not open a session of its own.
+ * when higher; the whole escrow when what would be left could not open a session of its own, but no
+ * more of it than the next refill still needs (growthPolicy needMilli): escrow buys no G_n, and what
+ * stays is there for the next session.
  */
 export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, openMilli = 0n) {
   const e = BigInt(escrow);
@@ -283,7 +299,10 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
   // and carry its own open fee at the same ratio.
   let rest = min > policy.minEscrowMilli ? min : policy.minEscrowMilli;
   if (byFee > rest) rest = byFee;
-  return e <= target + rest ? e : target;
+  if (e > target + rest) return target;
+  if (policy.needMilli === undefined || e <= target) return e;
+  const useful = policy.needMilli < e ? policy.needMilli : e;
+  return useful > target ? useful : target;
 }
 
 /**
@@ -311,7 +330,7 @@ export function growthPolicy({ claimState, journal, agent, free, plan, now = Dat
   }
   const need = policy.refillCapMilli / policy.refillMultiplier - settled;
   // A full refill is earned: escrow buys nothing more, sessions do.
-  if (need <= 0n) return { ...policy, sessionMilli: policy.minEscrowMilli, sessionFeeRatio: 0n };
+  if (need <= 0n) return { ...policy, sessionMilli: policy.minEscrowMilli, sessionFeeRatio: 0n, needMilli: 0n };
   const spendable = BigInt(free) / MILLI - plan.reserveMilli;
   const loss = plan.openMilli * policy.sessionLossPct / 100n;
   const paid = loss > 0n ? (spendable - need) / loss : 0n;
@@ -320,7 +339,7 @@ export function growthPolicy({ claimState, journal, agent, free, plan, now = Dat
   let target = sessions >= 1n ? need / sessions : policy.capMilli;
   if (settled === 0n && target > (spendable - plan.openMilli) / 2n) target = (spendable - plan.openMilli) / 2n;
   if (target > policy.capMilli) target = policy.capMilli;
-  return target > policy.sessionMilli ? { ...policy, sessionMilli: target } : policy;
+  return { ...policy, needMilli: need, ...(target > policy.sessionMilli ? { sessionMilli: target } : {}) };
 }
 
 /**
@@ -702,7 +721,9 @@ export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000
 }
 
 const SS58 = /^5[1-9A-HJ-NP-Za-km-z]{46,47}$/;
-const ENDPOINT = /^https:\/\/edge-\d{1,3}\.f\.tensormesh\.app$/;
+// tensormesh's own hosts: its edges, and since 2026-12-23 the gc-NN miners its list and picker name
+// beside them (operator "Grandcroix TensorMesh").
+export const ENDPOINT = /^https:\/\/(?:edge-\d{1,3}\.f|gc-\d{1,3})\.tensormesh\.app$/;
 const MODEL = /^qwen\/qwen3-(8b|14b)$/;
 
 /** Is a /api/pick answer one we may open a channel to, for this escrow? */
@@ -759,6 +780,27 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
     .filter((m) => Number.isFinite(m.floor) && m.floor > 0 && BigInt(Math.ceil(m.floor * 1000)) <= BigInt(escrow))
     .sort((x, y) => x.floor - y.floor)
     .slice(0, max);
+}
+
+/**
+ * The listed qwen3-14b miners that take a session now, best first: what it should settle there
+ * (multi-turn.mjs sessionLoad) per FLOP it costs, which is the miner's minimum escrow, our open
+ * and a share of the failed ones. 2026-12-23: at 10 FLOP a session edge-11 carries about 22M G_n,
+ * edge-14 17M and a gc miner 5M; the picker, which spreads load, named a gc miner every time.
+ * Two free places at least: the last one is often gone before our open is acknowledged.
+ * known: miners that settled for us; busy: also those without room now, to see what we could wait
+ * for; blockSeconds and seconds go to sessionLoad.
+ */
+export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, known = new Set(), busy = false, ...time } = {}, policy = SPEND_POLICY) {
+  const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? { ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: 2 } : m));
+  const rows = new Map(list.map((m) => [m?.miner, m]));
+  const overhead = Number(BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000;
+  return listCandidates({ data: list }, escrow, avoid, Infinity)
+    .filter((c) => c.model === 'qwen/qwen3-14b')
+    .map((c) => ({ ...c, row: rows.get(c.miner) }))
+    .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
+    .map(({ row, ...c }) => { const load = sessionLoad(row, time); return { ...c, load, value: load.gn / (c.floor + overhead) * (known.has(c.miner) ? 1 : policy.unknownShare) }; })
+    .sort((x, y) => y.value - x.value);
 }
 
 /**

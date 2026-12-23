@@ -23,8 +23,8 @@ test('spendGate: in-flight start, two failures a day and the pause after a failu
   assert.equal(spendGate([{ at: at(10), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(10), agent: 'scribe', event: 'start' }], 'scout', now).ok, true);
   // A session takes up to 65 min since 2026-12-22 (many turns), so a start is in flight that long.
-  assert.equal(spendGate([{ at: at(60), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
-  assert.equal(spendGate([{ at: at(75), agent: 'scout', event: 'start' }], 'scout', now).ok, true);
+  assert.equal(spendGate([{ at: at(70), agent: 'scout', event: 'start' }], 'scout', now).ok, false);
+  assert.equal(spendGate([{ at: at(85), agent: 'scout', event: 'start' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(5), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
   assert.equal(spendGate([{ at: at(11), agent: 'scout', event: 'failed' }], 'scout', now).ok, true);
   assert.equal(spendGate([{ at: at(300), agent: 'scout', event: 'failed' }, { at: at(100), agent: 'scout', event: 'failed' }], 'scout', now).ok, false);
@@ -810,14 +810,14 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   assert.equal(size('scout', 12.4, [{ ...settle('scout', 40), at: '2026-12-21T01:00:00Z' }]), 4442n);
   // a full refill earned: the smallest sessions, whatever the fee
   assert.equal(size('scribe', 40, [settle('scribe', 50.5)]), 600n);
-  // cheap fees: the normal small sessions reach the cap by number
+  // cheap fees: small sessions reach the cap by number, as many as the hours left hold
   const cheap = feePlan(1);
-  assert.equal(size('scribe', 90, [settle('scribe', 30)], cheap), 600n);
-  // 2026-12-22: a session holds the lane for about 40 minutes, so the hours left bound the number
-  // too. 20 h before the claim 30 sessions fit, 5 h before it only 6: 50 FLOP then need 8 each.
+  assert.equal(size('scribe', 90, [settle('scribe', 40)], cheap), 600n);
+  // 2026-12-23: a session holds the lane for about an hour. 20 h before the claim 18 of them fit,
+  // 5 h before it only 4: 50 FLOP then need the 12 FLOP cap each.
   const hours = (h) => Date.parse('2026-12-22T09:45:21Z') - h * 3600_000;
-  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(20)), 1646n);
-  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(5)), 7057n);
+  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(20)), 2744n);
+  assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(5)), 12000n);
   // never above the cap, unknown grant: the old size
   assert.equal(size('scribe', 45, [settle('scribe', 1)]), 12000n);
   assert.equal(growthPolicy({ claimState: {}, journal: [], agent: 'scout', free: F(12), plan }), SPEND_POLICY);
@@ -871,12 +871,15 @@ test('neverOpened: an open the pool refused is not searched for a settle (2026-1
   assert.equal(neverOpened([start, timeout], timeout), false, 'a timeout may still land');
   assert.equal(neverOpened([], undefined), false);
   assert.equal(fastFail(2680n, 73956770490183992085n), true);
-  assert.equal(fastFail(2618n, 5203849584879029135n), false, 'Scout keeps the SDK refund');
+  // 2026-12-23: every session, a window lasts an hour now and the refund looks bring the escrow back.
+  assert.equal(fastFail(2618n, 5203849584879029135n), true);
+  const before = { ...SPEND_POLICY, fastFailShare: 0.08 };
+  assert.equal(fastFail(2618n, 5203849584879029135n, {}, before), false, 'the share still works');
   // 2026-12-22: at 100x that refund costs 1.53 FLOP, so waiting 37 min for it is no gain; in a fee
   // dip, or for a large escrow, it is.
-  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 100 }), true);
-  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 16 }), false);
-  assert.equal(fastFail(12000n, 16_500_000_000_000_000_000n, { mult: 100 }), false);
+  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 100 }, before), true);
+  assert.equal(fastFail(2618n, 5203849584879029135n, { mult: 16 }, before), false);
+  assert.equal(fastFail(12000n, 16_500_000_000_000_000_000n, { mult: 100 }, before), false);
 });
 
 test('sessionWatch: a refused or endless session is lost at once, a verified one never', async () => {
@@ -916,27 +919,64 @@ test('nothingSubmitted: an expired offer lets the run try another miner (2026-12
   assert.equal(nothingSubmitted([], 'scribe', t), false);
 });
 
-test('sessionCeiling: a dear lane does not swallow a grant that is spent in small sessions (2026-12-22)', async () => {
-  const { sessionCeiling, growthPolicy, checkOfferPick } = await import('../chain/spend-lib.mjs');
+test('a miner with a high minimum gets that minimum, not the whole grant (2026-12-22, 12-23)', async () => {
+  const { sessionCeiling, growthPolicy, checkOfferPick, sessionEscrow } = await import('../chain/spend-lib.mjs');
   const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
   const plan = feePlan(100);
   const claimState = { scribe: { lastFundedAt: '2026-12-22T10:11:04Z' }, scout: { lastFundedAt: '2026-12-22T10:01:59Z' } };
   const paid = [{ agent: 'scribe', event: 'settled', at: '2026-12-22T18:40:31Z', maxFlop: String(F(46.38)), minerPaid: String(F(39.43)) }];
-  // Scribe at 20:04 UTC: 16.54 free, 3.62 to go; edge-45's offer asked for 8 FLOP.
+  // Scribe at 20:04 UTC: 16.54 free, 3.62 to go; edge-45's offer asked for 8 FLOP and got all 12.
   const now = Date.parse('2026-12-22T20:04:00Z');
-  const top = sessionCeiling(growthPolicy({ claimState, journal: paid, agent: 'scribe', free: F(16.537), plan, now }));
-  assert.equal(top, 5000n);
+  const grown = growthPolicy({ claimState, journal: paid, agent: 'scribe', free: F(16.537), plan, now });
+  assert.equal(grown.needMilli, 3620n);
+  const top = sessionCeiling(grown);
+  assert.equal(sessionEscrow(12000n, 8000n, grown, plan.openMilli), 8000n, 'the refill needs 3.62 more, so 8 is plenty');
+  assert.equal(sessionEscrow(12000n, 10000n, { ...grown, needMilli: 0n }, plan.openMilli), 10000n, 'a full refill: the minimum');
+  assert.equal(sessionEscrow(9000n, 10000n, grown, plan.openMilli), 9000n, 'never more than there is');
+  // Every miner asks for 8 FLOP or more since 12-23: the ceiling no longer shuts them all out.
+  assert.equal(top, SPEND_POLICY.capMilli);
   const miner = '5EjWy4fHSfN8Xs2JB8EHp7CBaWcoZP92Xoot7gbExXtbCopu';
   const pick = { miner, endpoint: 'https://edge-45.f.tensormesh.app', model: 'qwen/qwen3-14b' };
   const offers = { data: [{ offer: { miner, minEscrow: String(F(8)) } }] };
-  assert.equal(checkOfferPick(pick, offers, 12000n).ok, true);
-  assert.equal(checkOfferPick(pick, offers, top).ok, false);
-  // A small grant that must grow in few large sessions keeps its size.
-  const scout = growthPolicy({ claimState, journal: [], agent: 'scout', free: F(11.7), plan, now });
+  assert.equal(checkOfferPick(pick, offers, top).ok, true);
+  assert.equal(checkOfferPick(pick, offers, sessionCeiling(grown, {}, { ...SPEND_POLICY, ceilingMilli: 5000n })).ok, false, 'the ceiling itself still works');
+  // A small grant that must grow in few large sessions keeps its size: all of it goes while the refill needs it.
+  const scout = growthPolicy({ claimState, journal: [], agent: 'scout', free: F(15.1), plan, now });
   assert.equal(sessionCeiling(scout) >= 2n * scout.sessionMilli, true);
+  assert.equal(sessionEscrow(12000n, 10000n, scout, plan.openMilli), 12000n);
   // A full refill earned: small sessions, but a 4.4 FLOP minimum still works.
   assert.equal(sessionCeiling({ ...SPEND_POLICY }) >= 4400n, true);
   assert.equal(sessionCeiling({ ...SPEND_POLICY }, { overdue: true }), SPEND_POLICY.capMilli);
+});
+
+test('bestLanes: the miner where a FLOP settles the most G_n, among those with room (2026-12-23 list)', async () => {
+  const { bestLanes, checkPick, ENDPOINT } = await import('../chain/spend-lib.mjs');
+  const m = (name, miner, o) => ({ name, miner, endpoint: name.startsWith('gc') ? `https://${name}.tensormesh.app` : `https://${name}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, capacity_fits: true, maxDurationBlocks: 2400, ...o });
+  const E11 = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX'; const E14 = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR'; const E54 = '5DG8WsMWN2Hgd631rzM2T8PVqVWe64GdU3QR1H8MfeGE4354';
+  const G29 = '5FYm874T5A52pLB6kU33yEgr9UyFoyFrq7jbGz3UD5Pchifp'; const E10 = '5GeLCDCkEJFpsSprKtaeh8JLmoWPkSTRXRjPGG3Xj8eRRim4';
+  const body = { data: [
+    m('edge-54', E54, { minEscrowFlop: '8', maxTurns: 12, session_gflops: 4595, cap_gflops: 294080, places: 64, in_progress: 9, capacity_free_slots: 55 }),
+    m('gc-29', G29, { minEscrowFlop: '10', maxTurns: 4, maxDurationBlocks: 3600, session_gflops: 24477, cap_gflops: 146862, places: 6, in_progress: 3, capacity_free_slots: 3 }),
+    m('edge-14', E14, { minEscrowFlop: '10', maxTurns: 1024, session_gflops: 10817, cap_gflops: 129807, places: 12, in_progress: 5, capacity_free_slots: 7 }),
+    m('edge-11', E11, { minEscrowFlop: '10', maxTurns: 20, session_gflops: 14886, cap_gflops: 491265, places: 33, in_progress: 16, capacity_free_slots: 17 }),
+    m('edge-10', E10, { minEscrowFlop: '90', maxTurns: 6, session_gflops: 39397, cap_gflops: 472769, places: 12, in_progress: 6, capacity_free_slots: 6 })] };
+  const names = (l) => l.map((c) => /\/\/([a-z]+-\d+)/.exec(c.endpoint)[1]);
+  const best = bestLanes(body, 12000n, new Set(), { blockSeconds: 1.67 });
+  assert.deepEqual(names(best), ['edge-11', 'edge-14', 'edge-54', 'gc-29'], 'edge-10 asks for 90 FLOP');
+  assert.ok(best[0].load.gn > 20e6 && best[0].load.turns === 20, JSON.stringify(best[0].load));
+  // A miner that settled for us before counts in full, a new one at four fifths.
+  const met = bestLanes(body, 12000n, new Set(), { blockSeconds: 1.67, known: new Set([E11]) });
+  assert.ok(Math.abs(met[0].value * 0.8 - best[0].value) < 1);
+  // Less time left in the run: a shorter window and less work, never more.
+  assert.ok(bestLanes(body, 12000n, new Set(), { blockSeconds: 1.67, seconds: 2400 })[0].load.gn < best[0].load.gn);
+  assert.deepEqual(names(bestLanes(body, 9000n)), ['edge-54']);
+  assert.deepEqual(names(bestLanes(body, 12000n, new Set([E11]))), ['edge-14', 'edge-54', 'gc-29'], 'a miner we avoid is left out');
+  body.data[3].capacity_free_slots = 1; body.data[2].capacity_fits = false; assert.deepEqual(names(bestLanes(body, 12000n)), ['edge-54', 'gc-29'], 'no room, no session');
+  assert.deepEqual(names(bestLanes(body, 12000n, new Set(), { busy: true })).slice(0, 2), ['edge-11', 'edge-14'], 'what could be waited for');
+  assert.deepEqual(bestLanes({ error: 'busy' }, 12000n), []);
+  // The picker names gc miners now, on tensormesh's own domain only.
+  assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-29.tensormesh.app', min_escrow_flop: 10, free_slots: 3 }, 12000n).ok, true);
+  for (const bad of ['https://gc-29.tensormesh.app.evil.example', 'https://gc-29.f.tensormesh.app', 'https://x.tensormesh.app', 'http://gc-29.tensormesh.app']) assert.equal(ENDPOINT.test(bad), false, bad);
 });
 
 test('refundHold: the fee that brings a large escrow back is not spent on another session (2026-12-22)', async () => {

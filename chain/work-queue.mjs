@@ -12,13 +12,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const WORK_POLICY = Object.freeze({
-  // Tokens of reading per turn. A tensormesh turn has 60 s, reads about 15,000 G_n/s (some 400
-  // tokens/s on qwen3-14b) and then writes up to 384 tokens: 13,000 leaves room. The first turn is
-  // shorter: if it fails the whole session is lost, while a later one costs only itself.
+  // Tokens of reading per turn, unless the caller names a number (auto-spend does, by the miner:
+  // multi-turn.mjs sessionLoad).
   turnTokens: 13_000,
-  firstTokens: 9_000,
   maxTries: 2,                 // a text two miners could not read is left out
-  refillBelow: 14              // fetch more when fewer jobs than this are waiting
+  waitingTokens: 180_000       // fetch more when fewer unread tokens than this are waiting
 });
 
 /**
@@ -50,7 +48,7 @@ const TASK = 'You read the public issue tracker of FLOP Network, a testnet where
 export function workPrompt(items, titles = {}) {
   const nums = [...new Set(items.map((x) => x.issue))].join(', ');
   return [TASK, '', ...items.flatMap((x) => [head(x, titles[x.issue]), x.text, '']),
-    `NOTES on issues ${nums}. One JSON object per line, at most 12 lines, only what a buyer can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "miner"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
+    `NOTES on issues ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what a buyer can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "miner"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }
 
@@ -109,10 +107,10 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
       if (!items.length) return null;
       return { items, tokens: sum, offset, end, issues: [...new Set(items.map((x) => x.issue))], prompt: workPrompt(items, titles) };
     },
-    /** Jobs waiting, estimated from the unread bytes (one token is about 3.4 of them). */
+    /** Tokens waiting to be read, estimated from the unread bytes (one token is about 3.4 of them). */
     waiting() {
       let size = 0; try { size = fs.statSync(f('items.jsonl')).size; } catch { /* none yet */ }
-      return Math.floor(Math.max(0, size - state().offset) / 3.4 / policy.turnTokens);
+      return Math.floor(Math.max(0, size - state().offset) / 3.4);
     },
     done(job, { answer = '', ...meta } = {}) {
       const s = state();
@@ -146,10 +144,10 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
   return api;
 }
 
-/** Fetch more reading when little is left. feedRound and get come from issue-feed.mjs. */
-export async function refill(queue, feedRound, get, { policy = WORK_POLICY, rounds = 3 } = {}) {
-  const before = queue.waiting(); let added = 0; let why = `${before} jobs waiting`;
-  for (let i = 0; i < rounds && queue.waiting() < policy.refillBelow; i++) {
+/** Fetch more reading until tokens of it wait. feedRound and get come from issue-feed.mjs. */
+export async function refill(queue, feedRound, get, { tokens = WORK_POLICY.waitingTokens, rounds = 3 } = {}) {
+  let added = 0; let why = 'enough waiting';
+  for (let i = 0; i < rounds && queue.waiting() < tokens; i++) {
     const r = await feedRound(queue.feedState(), get);
     added += queue.add(r.items); queue.saveFeed(r.state); why = r.why;
     if (r.why !== 'round done') break;
