@@ -1036,7 +1036,8 @@ test('bestLanes: the miner where a FLOP settles the most G_n, among those with r
   assert.deepEqual(bestLanes({ error: 'busy' }, 12000n), []);
   // The picker names gc miners now, on tensormesh's own domain only.
   assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-29.tensormesh.app', min_escrow_flop: 10, free_slots: 3 }, 12000n).ok, true);
-  for (const bad of ['https://gc-29.tensormesh.app.evil.example', 'https://gc-29.f.tensormesh.app', 'https://x.tensormesh.app', 'http://gc-29.tensormesh.app']) assert.equal(ENDPOINT.test(bad), false, bad);
+  assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-109.g.tensormesh.app', min_escrow_flop: 6.4, free_slots: 3 }, 12000n).ok, true, 'gc-NN.g hosts, 2026-12-24');
+  for (const bad of ['https://gc-29.tensormesh.app.evil.example', 'https://gc-109.g.tensormesh.app.evil.example', 'https://edge-11.g.tensormesh.app', 'https://gc-109.gg.tensormesh.app', 'https://gc-29.f.tensormesh.app', 'https://x.tensormesh.app', 'http://gc-29.tensormesh.app']) assert.equal(ENDPOINT.test(bad), false, bad);
 });
 
 test('feePlan via offer: an open on a signed offer costs a third more than a force open (12-20..22: 1.160-1.167 beside the escrow at 100x)', () => {

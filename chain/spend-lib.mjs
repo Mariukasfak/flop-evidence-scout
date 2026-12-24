@@ -767,8 +767,9 @@ export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000
 
 const SS58 = /^5[1-9A-HJ-NP-Za-km-z]{46,47}$/;
 // tensormesh's own hosts: its edges, and since 2026-12-23 the gc-NN miners its list and picker name
-// beside them (operator "Grandcroix TensorMesh").
-export const ENDPOINT = /^https:\/\/(?:edge-\d{1,3}\.f|gc-\d{1,3})\.tensormesh\.app$/;
+// beside them (operator "Grandcroix TensorMesh"). 2026-12-24: 120 more at gc-NN.g, 49 of the 65 that took a
+// 6.4 FLOP session; while they were refused here Scribe found "no usable miner" for hours.
+export const ENDPOINT = /^https:\/\/(?:edge-\d{1,3}\.f|gc-\d{1,3}(?:\.g)?)\.tensormesh\.app$/;
 const MODEL = /^qwen\/qwen3-(8b|14b)$/;
 
 /** Is a /api/pick answer one we may open a channel to, for this escrow? */
