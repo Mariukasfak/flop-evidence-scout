@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, toQuestion, stackGet, githubGet, FEED_POLICY, QUESTION_POLICY, QUESTIONS, TRACKERS } from '../chain/issue-feed.mjs';
+import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, forumRound, toQuestion, toPost, stackGet, forumGet, githubGet, FEED_POLICY, QUESTION_POLICY, FORUM_POLICY, QUESTIONS, FORUMS, TRACKERS } from '../chain/issue-feed.mjs';
 import { workQueue, estTokens, workPrompt, readNotes, refill, ANSWER_START } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
@@ -167,7 +167,7 @@ test('questionRound: every question of every site once, newest first, answers wi
   assert.deepEqual([q.id, q.issue, q.repo, q.kind, q.state, q.title, a.id, a.issue, a.kind, a.by, none.length], ['q9', 9, 'x.com', 'issue', 'answered', 'Is <T> needed?', 'a91', 9, 'comment', 'accepted', 0]); assert.ok(q.text.endsWith('&lt;'));
   const s = site(230, 9999); let now = 1e12; let state; const got = []; let r;
   for (let i = 0; i < 99; i++) { r = await questionRound(state, s.get, { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); now += 60_000; if (!r.items.length) break; }
-  assert.equal(r.why, 'every question read'); assert.equal(got.length, 460 * QUESTIONS.length); assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length);
+  assert.equal(r.why, 'everything read, Stack Exchange'); assert.equal(got.length, 460 * QUESTIONS.length); assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length);
   assert.deepEqual([...new Set(got.map((x) => x.repo))], QUESTIONS.map((x) => x.repo)); assert.equal(got[0].issue, 230); assert.equal(got[1].id, 'a2301');
   // Each group leaves out the tags of the ones before it, so no question stands in two of them.
   assert.match(QUESTIONS[3].query, /tagged=websocket;server-sent-events&nottagged=substrate;.*;scheduled-tasks$/);
@@ -178,12 +178,37 @@ test('questionRound: every question of every site once, newest first, answers wi
   await assert.rejects(stackGet(async () => { throw new Error('asked'); })('https://evil.example/2.3/questions'), /not the Stack Exchange API/);
 });
 
+// A forum: n posts in topics of ten, numbered with gaps; from the newest on, 50 a page.
+const forum = (n) => { const asked = []; const p = (i) => ({ id: 3 * i, topic_id: 100 + Math.floor(i / 10), post_number: 1 + (i % 10), topic_title: `Topic ${Math.floor(i / 10)}`, raw: `[quote="somebody, post:3, topic:7"]\nas said\n[/quote]\nPost ${i}: the stream stops after sixty seconds. `.repeat(2), created_at: at(i), username: i % 25 === 24 ? 'RunLLM' : 'somebody', accepted_answer: i % 10 === 3, topic_accepted_answer: true });
+  return { asked, get: async (url) => { asked.push(url); const before = Number(/before=(\d+)/.exec(url)?.[1] ?? Infinity); return { status: 200, body: { latest_posts: Array.from({ length: n }, (_, i) => p(n - i)).filter((x) => x.id <= before).slice(0, 50) } }; } }; };
+
+test('forumRound: every post of a forum once, newest first, without names and bots (2026-12-24)', async () => {
+  const f = forum(230); let state; const got = []; let r; let now = 1e12;
+  for (let i = 0; i < 20; i++) { r = await forumRound('discuss.vllm.ai', state, f.get, { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); now += 60_000; if (!r.items.length) break; }
+  assert.equal(r.why, 'everything read, discuss.vllm.ai'); assert.equal(got.length, 230 - 9); assert.equal(new Set(got.map((x) => x.id)).size, got.length); assert.equal(f.asked.length, 6, 'the last page is empty');
+  assert.deepEqual([got[0].id, got[0].issue, got[0].repo, got[0].title], ['p690', 123, 'discuss.vllm.ai', 'Topic 23']); assert.equal(JSON.stringify(got).includes('somebody'), false);
+  const first = got.find((x) => x.kind === 'issue'); assert.equal(first.state, 'answered'); assert.equal(got.find((x) => x.id === 'p669').by, 'accepted');
+  assert.equal(toPost({ id: 1, topic_id: 2, raw: 'Thanks!' }, 'x'), null); assert.equal(toPost({ id: 1, raw: body(1) }, 'x'), null); assert.equal(toPost(null, 'x'), null);
+  assert.match((await forumRound('discuss.vllm.ai', { asked: Array(FORUM_POLICY.hourlyLimit).fill(5) }, f.get, { now: () => 6 })).why, /hourly limit of 60 pages, discuss.vllm.ai/);
+  const busy = await forumRound('discuss.vllm.ai', {}, async () => ({ status: 429, body: null }), { now: () => 5 }); assert.match(busy.why, /answered 429/); assert.match((await forumRound('discuss.vllm.ai', busy.state, null, { now: () => 6 })).why, /rests/);
+  const get = forumGet(async () => { throw new Error('asked'); });
+  for (const bad of ['https://discuss.vllm.ai/session/x', 'https://evil.example/posts.json', 'https://discuss.vllm.ai.evil.example/posts.json', 'https://discussXvllm.ai/posts.json', 'https://discuss.vllm.ai/posts.json?before=1&api_key=2']) await assert.rejects(get(bad), /not a page of a forum we read/, bad);
+  const p = workPrompt(got.slice(0, 4), { 'discuss.vllm.ai#122': 'Topic 22' }); assert.match(p, /^You read the public forum discuss\.vllm\.ai\./); assert.match(p, /### Post in topic 122 "Topic 22" \(/); assert.match(p, /NOTES on topics 123, 122\./);
+  assert.match(workPrompt([first]), /### Topic \d+ \(\d{4}-\d\d-\d\d, answered\): Topic \d+/);
+});
+
 test('feedMore: GitHub first, questions when its hour is used up, both places kept (2026-12-24)', async () => {
-  const t = tracker(); const s = site(150); const now = Date.parse(at(300)); const why = []; let state; const got = [];
-  for (let i = 0; i < 16; i++) { const r = await feedMore(state, t.get, { now: () => now, getQuestions: s.get }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); why.push(r.why); }
-  assert.equal(t.asked.length, FEED_POLICY.hourlyLimit); assert.ok(why.every((w) => w.startsWith('round done')), why.join(' | ')); assert.ok(s.asked.length > 3, `${why.join(' | ')}`);
+  const t = tracker(); const s = site(150); const f = forum(120); const now = Date.parse(at(300)); const why = []; let state; const got = [];
+  for (let i = 0; i < 40; i++) { const r = await feedMore(state, t.get, { now: () => now, getQuestions: s.get, getPosts: f.get }); if (!r.items.length) { why.push(r.why); break; } state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); why.push(r.why); }
+  assert.equal(t.asked.length, FEED_POLICY.hourlyLimit); assert.ok(why.slice(0, -1).every((w) => w.startsWith('round done')), why.join(' | '));
+  // Last the forums, each to its end; then the reasons of all of them.
+  assert.equal(f.asked.length, 4 * FORUMS.length); assert.deepEqual([...new Set(got.map((x) => x.repo))].slice(-3), [...FORUMS]); assert.match(why.at(-1), /hourly limit.*everything read, Stack Exchange; everything read, discuss\.vllm\.ai; .*huggingface\.co$/); assert.ok(s.asked.length > 3, `${why.join(' | ')}`);
   assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length); assert.ok(state.trackers && state.questions.places[QUESTIONS[0].repo].done);
-  const kept = await feedMore({ asked: [], trackers: {}, questions: { places: { x: 1 } } }, t.get, { now: () => now, getQuestions: null }); assert.deepEqual(kept.state.questions, { places: { x: 1 } });
+  // Two sources out of reach: the third is read all the same, and the places of the others stay.
+  const gone = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); }; const g = forum(60);
+  const r = await feedMore({ trackers: { a: 1 } }, gone, { now: () => now, getQuestions: gone, getPosts: g.get }); assert.equal(r.items.length, 48); assert.equal(r.why, `round done, ${FORUMS[0]}`); assert.deepEqual(r.state.trackers, { a: 1 }); assert.ok(r.state.questions.quietUntil > now);
+  assert.match((await feedMore({}, gone, { now: () => now, getQuestions: gone, getPosts: gone })).why, /^GitHub: ECONNRESET; Stack Exchange answered ECONNRESET; discuss\.vllm\.ai answered ECONNRESET; /);
+  const kept = await feedMore({ asked: [], trackers: {}, questions: { places: { x: 1 } }, forums: { y: 2 } }, t.get, { now: () => now, getQuestions: null }); assert.deepEqual([kept.state.questions, kept.state.forums], [{ places: { x: 1 } }, { y: 2 }]);
 });
 
 test('questions are read as questions (2026-12-24)', () => {

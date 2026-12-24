@@ -202,9 +202,11 @@ try {
   // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
   const work = workQueue(path.join(DATA, 'data/local/work'), { log: console.log });
   // Reading for the turns: a tracker that does not answer only means older texts or fewer turns.
+  // The store is filled at the start of a run; before a session, when its place is already chosen, only
+  // what that session still lacks is fetched.
   const readMore = async (tokens = 0) => {
     try {
-      const w = await refill(work, feedMore, githubGet(), { tokens: Math.max(tokens, SPEND_POLICY.readingTokens), rounds: 12 });
+      const w = await refill(work, feedMore, githubGet(), { tokens: tokens || SPEND_POLICY.readingTokens, rounds: 40 });
       if (tokens || w.added) console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`);
     } catch (err) { console.log(`reading: ${err.message}`); }
   };
