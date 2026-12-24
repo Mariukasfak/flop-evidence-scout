@@ -111,9 +111,9 @@ export const SPEND_POLICY = Object.freeze({
   plainRestMs: 6 * 3600_000,
   plainStrikes: 2,
   // Unread text kept waiting for the turns: a session of 60 reads 2.2 million tokens and a grant of 100
-  // FLOP pays for a dozen in a row. GitHub gives about 700,000 an hour and the help sites up to 3 million
-  // (issue-feed.mjs), 18 million a day; every run adds to the store, spending or not.
-  readingTokens: 9_000_000,
+  // FLOP pays for a dozen in a row, 27 million. Between two sessions 40 pages come in, 1 to 2 million
+  // (issue-feed.mjs), so the store takes in a whole night's reading while there is nothing to spend.
+  readingTokens: 30_000_000,
   // An agent that has earned its next grant and gets it within this long keeps no refund fee back: a
   // refund loses nothing by waiting for the grant, and the FLOP would lie idle until then (grantSoon).
   grantSoonMs: 5 * 3600_000,

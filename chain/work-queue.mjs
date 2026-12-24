@@ -59,7 +59,7 @@ const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 /** Reading items of one tracker as one prompt. */
 export function workPrompt(items, titles = {}) {
   const nums = [...new Set(items.map((x) => x.issue))].join(', '); const repo = items[0]?.repo;
-  return [task(repo), '', ...items.flatMap((x) => [head(x, titles[titleKey(x)]), x.text, '']),
+  return [task(repo), '', ...items.flatMap((x) => [head(x, x.title ?? titles[titleKey(x)]), x.text, '']),
     `NOTES on ${words(repo)?.all ?? 'issues'} ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }
@@ -141,7 +141,7 @@ export function workQueue(dir, { policy = WORK_POLICY, log = () => {}, now = () 
     add(items) {
       if (!items.length) return 0;
       const titles = readJson('titles.json', {});
-      for (const x of items) if (x.title) titles[titleKey(x)] = x.title;
+      for (const x of items) if (x.kind === 'issue' && x.title) titles[titleKey(x)] = x.title; // a forum's posts carry their own
       writeJson('titles.json', titles);
       const s = state();
       if (s.offset > 4_000_000) {

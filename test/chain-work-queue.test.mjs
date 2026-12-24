@@ -193,7 +193,7 @@ test('forumRound: every post of a forum once, newest first, without names and bo
   const busy = await forumRound('discuss.vllm.ai', {}, async () => ({ status: 429, body: null }), { now: () => 5 }); assert.match(busy.why, /answered 429/); assert.match((await forumRound('discuss.vllm.ai', busy.state, null, { now: () => 6 })).why, /rests/);
   const get = forumGet(async () => { throw new Error('asked'); });
   for (const bad of ['https://discuss.vllm.ai/session/x', 'https://evil.example/posts.json', 'https://discuss.vllm.ai.evil.example/posts.json', 'https://discussXvllm.ai/posts.json', 'https://discuss.vllm.ai/posts.json?before=1&api_key=2']) await assert.rejects(get(bad), /not a page of a forum we read/, bad);
-  const p = workPrompt(got.slice(0, 4), { 'discuss.vllm.ai#122': 'Topic 22' }); assert.match(p, /^You read the public forum discuss\.vllm\.ai\./); assert.match(p, /### Post in topic 122 "Topic 22" \(/); assert.match(p, /NOTES on topics 123, 122\./);
+  const p = workPrompt(got.slice(0, 4)); assert.match(p, /^You read the public forum discuss\.vllm\.ai\./); assert.match(p, /### Post in topic 122 "Topic 22" \(/); assert.match(p, /NOTES on topics 123, 122\./);
   assert.match(workPrompt([first]), /### Topic \d+ \(\d{4}-\d\d-\d\d, answered\): Topic \d+/);
 });
 
