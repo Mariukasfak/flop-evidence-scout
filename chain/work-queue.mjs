@@ -1,8 +1,8 @@
 /**
  * What our paid turns read. Every turn gets text nobody here has read yet, once: issues and comments
- * of public trackers (issue-feed.mjs). The answers are notes our own checks search when a
- * session fails. When nothing unread is left there is no job, and a session simply has fewer turns:
- * never pad a turn and never send the same text twice.
+ * of public trackers, questions and answers of public help sites (issue-feed.mjs). The answers are
+ * notes our own checks search when a session fails. When nothing unread is left there is no job, and a
+ * session simply has fewer turns: never pad a turn and never send the same text twice.
  *
  * Files under data/local/work: items.jsonl (unread texts in reading order), state.json (how far they
  * were read, and the feed's own place), notes.jsonl (answers), titles.json (issue titles).
@@ -36,7 +36,12 @@ export function estTokens(text) {
   return Math.ceil(n);
 }
 
-const head = (x, title) => (x.kind === 'issue'
+/** Items of a help site; the others are issue trackers. */
+const asked = (repo) => /^(?:substrate\.stackexchange|stackoverflow)\.com\b/.test(String(repo));
+const head = (x, title) => (asked(x.repo) ? (x.kind === 'issue'
+  ? `### Question ${x.issue} (${String(x.at).slice(0, 10)}, ${x.state}): ${x.title ?? ''}`
+  : `### Answer to question ${x.issue}${title ? ` "${title}"` : ''} (${String(x.at).slice(0, 10)}${x.by === 'accepted' ? ', accepted' : ''})`)
+  : x.kind === 'issue'
   ? `### Issue ${x.issue} (${String(x.at).slice(0, 10)}, ${x.state ?? 'open'}): ${x.title ?? ''}`
   : `### Comment on issue ${x.issue}${title ? ` "${title}"` : ''} (${String(x.at).slice(0, 10)}, by a ${x.by})`);
 
@@ -44,8 +49,9 @@ const head = (x, title) => (x.kind === 'issue'
 export const ANSWER_START = '{"issue":';
 const HOME = 'You read the public issue tracker of FLOP Network, a testnet where agents escrow FLOP and pay miners for inference in compute channels. Our two agents buy inference there. Below are messages from the tracker. Note what helps such a buyer: a failure and its cause, a fix or workaround, an official answer, a limit, fee or price, a miner that serves outside agents. Skip greetings, hardware lists and validator seats.';
 const AWAY = (repo) => `You read the public issue tracker of ${repo}. Our two agents trade on FLOP Network, a testnet built on Substrate, where agents escrow FLOP and pay miners for inference; they send transactions over a public RPC node, follow them to finality, read events and storage, and talk to other agents. Below are messages from the tracker. Note what helps somebody who runs such a client: a failure and its cause, a fix or workaround, an official answer, a limit, fee or default, a version that changed behaviour. Skip greetings, release chores and refactoring.`;
-const SERVER = (repo) => `You read the public issue tracker of ${repo}, an inference server. Our two agents buy inference of qwen3-14b from other people's servers over HTTP: up to 35,000 prompt tokens a request, 300 answer tokens, 60 seconds, and they check every answer. Below are messages from the tracker. Note what helps such a buyer: a failure a client sees and its cause, a fix or workaround, an official answer, a limit or default, a version that changed answers, length limits or speed. Skip hardware lists, build problems, CI and refactoring.`;
-const task = (repo) => (!repo ? HOME : /\/vllm$/.test(repo) ? SERVER(repo) : AWAY(repo));
+const SERVER = (repo) => `You read the public issue tracker of ${repo}, an inference server. Our two agents buy inference of qwen3-14b from other people's servers over HTTP: up to 38,000 prompt tokens a request, 300 answer tokens, one to two minutes, and they check every answer. Below are messages from the tracker. Note what helps such a buyer: a failure a client sees and its cause, a fix or workaround, an official answer, a limit or default, a version that changed answers, length limits or speed. Skip hardware lists, build problems, CI and refactoring.`;
+const HELP = (repo) => `You read public questions and answers of ${repo}. Our two agents trade on FLOP Network, a testnet built on Substrate: Node.js programs that a Windows task starts every few minutes, that send transactions over a public RPC node, follow them to finality, read events and storage, and buy inference from other people's servers in answers streamed over HTTP. Below are questions with their answers. Note what helps somebody who runs such a client: a failure and its cause, a fix or workaround, an accepted answer, a limit or default, a setting that surprises. Skip user interfaces, homework, opinions and code style.`;
+const task = (repo) => (!repo ? HOME : asked(repo) ? HELP(repo) : /\/vllm$/.test(repo) ? SERVER(repo) : AWAY(repo));
 /** Titles are kept per issue; other trackers count their issues from 1 too. */
 const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 
@@ -53,7 +59,7 @@ const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 export function workPrompt(items, titles = {}) {
   const nums = [...new Set(items.map((x) => x.issue))].join(', '); const repo = items[0]?.repo;
   return [task(repo), '', ...items.flatMap((x) => [head(x, titles[titleKey(x)]), x.text, '']),
-    `NOTES on issues ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
+    `NOTES on ${asked(repo) ? 'questions' : 'issues'} ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }
 

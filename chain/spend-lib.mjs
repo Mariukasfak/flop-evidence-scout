@@ -14,7 +14,7 @@
  * computeChannel.timeout on miners edge-03 / edge-04, so answers stay short (384 tokens),
  * a miner that failed us is skipped for 24 h, and an agent stops after two failures a day.
  */
-import { sessionLoad } from './multi-turn.mjs';
+import { sessionLoad, promptGn, TURN_POLICY } from './multi-turn.mjs';
 
 export const MILLI = 10n ** 15n;
 export const SPEND_POLICY = Object.freeze({
@@ -106,9 +106,17 @@ export const SPEND_POLICY = Object.freeze({
   // How many of them are asked for an offer in one look, and in the last one.
   laneOffers: 4,
   lastLaneOffers: 10,
-  // Unread text kept waiting for the turns: two sessions of the largest kind. GitHub gives us about
-  // 700,000 tokens an hour (issue-feed.mjs hourlyLimit), so every run adds to it, spending or not.
-  readingTokens: 1_200_000,
+  // Two miners that left an open without an offer unacknowledged within plainRestMs, and no such
+  // session settled since: the terms on the list do not hold for us, so offers only for that long.
+  plainRestMs: 6 * 3600_000,
+  plainStrikes: 2,
+  // Unread text kept waiting for the turns: a session of 60 reads 2.2 million tokens and a grant of 100
+  // FLOP pays for a dozen in a row. GitHub gives about 700,000 an hour and the help sites up to 3 million
+  // (issue-feed.mjs), 18 million a day; every run adds to the store, spending or not.
+  readingTokens: 9_000_000,
+  // An agent that has earned its next grant and gets it within this long keeps no refund fee back: a
+  // refund loses nothing by waiting for the grant, and the FLOP would lie idle until then (grantSoon).
+  grantSoonMs: 5 * 3600_000,
   // Nobody usable: keep looking at the operator's list, where edges accept for a few seconds.
   listTries: 30,
   listPollMs: 8_000,
@@ -231,6 +239,14 @@ export function grantOverdue(claimState, journal, agent, now = Date.now(), polic
   return { overdue: true, unspent: true, late, why: `grant funded ${new Date(funded).toISOString()} waiting ${(waited / 3600_000).toFixed(1)} h unspent${late ? ' (late)' : ''}` };
 }
 
+/** Does this agent's next grant (one a day, only after a paid settle since the last) come within grantSoonMs? */
+export function grantSoon(claimState, journal, agent, now = Date.now(), policy = SPEND_POLICY) {
+  const c = claimState?.[agent];
+  const funded = c?.result === 'funded' ? Date.parse(c.doneAt ?? c.at) : Date.parse(c?.lastFundedAt ?? '');
+  const left = funded + DAY_MS - now;
+  return left > 0 && left <= policy.grantSoonMs && journal.some((e) => e.agent === agent && isPaidSettle(e) && Date.parse(e.at) > funded);
+}
+
 /**
  * Who goes first in a run: an overdue grant, then a grant without a paid settle yet (without one
  * the next claim is refused), then the given order. 2026-12-22: Scribe, already safe with two
@@ -244,9 +260,10 @@ export function agentOrder(agents, claimState, journal, now = Date.now(), policy
 /**
  * Our own fees at this chain fee multiplier (transactionPayment.nextFeeMultiplier, 1 = normal):
  * may we sign, and how much must stay free beside the escrow. via: how the channel is opened; an
- * open on a miner's signed offer costs a third more than a force open.
+ * open on a miner's signed offer costs a third more than a force open. refundLater: the next grant can
+ * pay for a refund (grantSoon).
  */
-export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, late = false, via = 'force' } = {}) {
+export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, late = false, via = 'force', refundLater = false } = {}) {
   const m = Number(chainMult);
   if (!Number.isFinite(m) || m <= 0) return { ok: false, why: 'chain fee multiplier unknown' };
   const perOpen = via === 'offer' ? policy.buyerOfferFeePerMult : policy.buyerOpenFeePerMult;
@@ -264,8 +281,8 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
   // here gives 0.83 / 0.87 / 0.79) and direct-session signs nothing above planMult.
   const need = overdue
     ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * perOpen))
-    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (perOpen + policy.buyerRefundFeePerMult)));
-  return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue ? ' (overdue grant: open fee reserved, refund not)' : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
+    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (perOpen + (refundLater ? 0 : policy.buyerRefundFeePerMult))));
+  return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue || refundLater ? ` (${overdue ? 'overdue grant' : 'next grant soon'}: open fee reserved, refund not)` : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
 
 /**
@@ -835,21 +852,78 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * and a share of the failed ones. 2026-12-23: at 10 FLOP a session edge-11 carries about 22M G_n,
  * edge-14 17M and a gc miner 5M; the picker, which spreads load, named a gc miner every time.
  * Two free places at least: the last one is often gone before our open is acknowledged.
- * known: miners that settled for us; busy: also those without room now, to see what we could wait
- * for; blockSeconds and seconds go to sessionLoad. What the list says is a promise: laneByOffer asks.
+ * known: miners that settled for us; kept: what they gave of what they promised (promiseKept); busy:
+ * also those without room now, to see what we could wait for; blockSeconds and seconds go to
+ * sessionLoad. What the list says is a promise: laneByOffer asks.
+ * A miner may stand here twice: via 'offer', and via 'force' at the price it lists for an open without
+ * its signed offer (plainTerms). forceMilli: what that open costs; forceEscrow: what is there for it,
+ * more than escrow because it is cheaper; refused: plainRefusals' answer.
  */
-export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, known = new Set(), busy = false, ...time } = {}, policy = SPEND_POLICY) {
+export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, ...time } = {}, policy = SPEND_POLICY) {
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? { ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: 2 } : m));
-  const rows = new Map(list.map((m) => [m?.miner, m]));
-  return listCandidates({ data: list }, escrow, avoid, Infinity)
-    .filter((c) => c.model === 'qwen/qwen3-14b')
-    .map((c) => ({ ...c, row: rows.get(c.miner) }))
+  const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, time)).filter(Boolean);
+  return [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
+    const rows = new Map(some.map((m) => [m?.miner, m]));
+    return listCandidates({ data: some }, most, avoid, Infinity).filter((c) => c.model === 'qwen/qwen3-14b').map((c) => ({ ...c, via, row: rows.get(c.miner) }));
+  })
     .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
-    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c.miner, load, c.floor, { openMilli, known }, policy) }; })
+    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept }, policy) }; })
     .sort((x, y) => y.value - x.value);
 }
+const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. */
-const laneValue = (miner, load, floor, { openMilli, known }, policy) => load.gn / (floor + Number(BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000) * (known.has(miner) ? 1 : policy.unknownShare);
+const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
+  / (floor + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
+
+/**
+ * What tensormesh's list asks for a channel opened without a signed offer, as a row bestLanes can weigh,
+ * or null. Its field withoutSignedOffer, first seen 2026-12-24: "6 FLOP plus 0.02 FLOP per answer, at
+ * most 60 answers, up to 3600 blocks". By 14:00 UTC that day others had opened 458 channels at exactly
+ * those prices and every one was acknowledged: 404 settled, 42 open, 12 refunded. Ours of 12-23 (0 of 17
+ * acknowledged) had paid 4 FLOP. On offers the same miners sold 20 answers for 6.4 to 13.5 FLOP.
+ * How many answers: an edge with more than 14 places gave each of 45 visits of 60 answers two places
+ * (edge-58: 108M G_n each), those with ten places up to three until about 11:30 UTC and one since; they are
+ * asked for all they take. At the others one place is all there is, so only what it can settle is paid for.
+ */
+export function plainTerms(m, time = {}) {
+  const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
+  const o = m?.withoutSignedOffer?.otherwise; const one = num(m?.session_gflops); const places = num(m?.places) ?? 0;
+  const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
+  if ([base, each, most, blocks, one].includes(null)) return null;
+  const row = { ...m, maxTurns: most, maxDurationBlocks: blocks, session_gflops: one * (places > 14 && most >= 60 ? 2 : 1) };
+  const load = sessionLoad(row, time);
+  const turns = places > 14 || places === 10 ? load.turns : Math.min(load.turns, Math.max(20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
+  return { ...row, maxTurns: turns, minEscrowFlop: (Math.ceil(Math.round((base + each * turns) * 1e6) / 1000) / 1000).toFixed(3) };
+}
+
+/**
+ * Per lane (miner and route), how much of the G_n we planned with its last three sessions brought, 0.1
+ * to 3. 2026-12-23: edge-45 promised 29.6M twice, brought 7.9M and 0.6M and was chosen a third time.
+ * Sessions that ended because we had nothing left to read say nothing about the miner.
+ */
+export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000) {
+  const by = new Map();
+  for (const e of journal) {
+    if (!isPaidSettle(e) || !(Number(e.planGn) > 0) || !(now - Date.parse(e.at) < windowMs) || /nothing unread/.test(String(e.turnsEnded))) continue;
+    by.set(laneKey(e), [...(by.get(laneKey(e)) ?? []), e].slice(-3));
+  }
+  const sum = (rows, f) => rows.reduce((n, e) => n + Number(e[f] ?? 0), 0);
+  return new Map([...by].map(([k, rows]) => [k, Math.min(3, Math.max(0.1, sum(rows, 'aggregateGn') / sum(rows, 'planGn')))]));
+}
+
+/**
+ * Miners that left an open at their listed price (plainTerms) unacknowledged in the last day; all: so
+ * many of them lately, with no such session settled since, that the list's terms do not hold for us.
+ */
+export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) {
+  const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0);
+  const since = Math.max(0, ...ours.filter(isPaidSettle).map((e) => Date.parse(e.at)));
+  const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test(String(e.error))).map((e) => ({ miner: e.miner, t: Date.parse(e.failedAt ?? e.at) }));
+  return {
+    miners: new Set(lost.filter((x) => now - x.t < policy.avoidMinerMs).map((x) => x.miner)),
+    all: lost.filter((x) => x.t > since && now - x.t < policy.plainRestMs).length >= policy.plainStrikes
+  };
+}
 
 /**
  * The lane to open, by the offer its miner signs when asked: the channel gets the offer's terms, and
@@ -857,31 +931,33 @@ const laneValue = (miner, load, floor, { openMilli, known }, policy) => load.gn 
  * 8 for 8; edge-58 listed 51 free places and signed nothing. lanes: bestLanes' answer, best first;
  * offer(lane) resolves to checkOfferPick's answer. "Request a fresh offer only when ready to open
  * one", the operator asks: so one miner at a time, only while the next lane may still be better than
- * what is signed already, and at most `most` of them.
+ * what is signed already, and at most `most` of them. A lane via 'force' has its terms on the list.
  * Returns { best: the lane with the offer's minMilli, floor, load and value, or null; why }.
  */
-export async function laneByOffer(lanes, offer, { openMilli = 930n, known = new Set(), most = SPEND_POLICY.laneOffers, ...time } = {}, policy = SPEND_POLICY) {
+export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), most = SPEND_POLICY.laneOffers, ...time } = {}, policy = SPEND_POLICY) {
   let best = null; const why = [];
   for (const lane of lanes.slice(0, most)) {
     if (best && best.value >= lane.value) break;
-    const o = await offer(lane);
+    const o = lane.via === 'force' ? { ok: true, minMilli: BigInt(Math.ceil(lane.floor * 1000 - 1e-6)) } : await offer(lane);
     if (!o.ok) { why.push(`${laneName(lane)}: ${o.why}`); continue; }
     const floor = Number(o.minMilli) / 1000;
     const load = sessionLoad({ ...lane.row, ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.maxDurationBlocks ? { maxDurationBlocks: o.maxDurationBlocks } : {}) }, time);
-    const value = laneValue(lane.miner, load, floor, { openMilli, known }, policy);
+    const value = laneValue(lane, load, floor, { openMilli, forceMilli, known, kept }, policy);
     if (!best || value > best.value) best = { ...lane, floor, minMilli: o.minMilli, load, value };
   }
   return { best, why: why.join('; ') };
 }
 /**
- * What a patient buyer usually finds, in G_n per FLOP: the middle of the hourly bests of the last day.
+ * What a patient buyer usually finds, in G_n per FLOP: the middle of the hourly bests of the last day, or
+ * of the last four hours when that is more (2026-12-24: from 3.5M to 12M within a day).
  * looks: { 'YYYY-MM-DDTHH': the best free lane seen in that hour }.
  */
 export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
-  const from = new Date(now - DAY_MS).toISOString().slice(0, 13);
-  const best = Object.entries(looks ?? {}).filter(([h, v]) => h > from && Number(v) > 0).map(([, v]) => Number(v));
-  while (best.length < policy.laneHours) best.push(policy.laneUsual);
-  return best.sort((x, y) => x - y)[best.length >> 1];
+  const best = (ms) => { const from = new Date(now - ms).toISOString().slice(0, 13); return Object.entries(looks ?? {}).filter(([h, v]) => h > from && Number(v) > 0).map(([, v]) => Number(v)); };
+  const middle = (all) => all.sort((x, y) => x - y)[all.length >> 1];
+  const day = best(DAY_MS); const late = best(4 * 3600_000);
+  while (day.length < policy.laneHours) day.push(policy.laneUsual);
+  return Math.max(middle(day), late.length >= 3 ? middle(late) : 0);
 }
 
 /**
@@ -923,8 +999,8 @@ export function worthOpening({ gn, escrow, grown, openMilli, usual }, policy = S
   const cost = Number(BigInt(escrow) + BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000;
   return Number(gn) / usual + gain >= cost * policy.worthShare;
 }
-/** edge-16, gc-29: how the operator's own list calls it. */
-export const laneName = (lane) => /\/\/([a-z]+-\d+)/.exec(String(lane?.endpoint))?.[1] ?? String(lane?.miner).slice(0, 8);
+/** edge-16, gc-29: how the operator's own list calls it; without an offer: said so. */
+export const laneName = (lane) => `${/\/\/([a-z]+-\d+)/.exec(String(lane?.endpoint))?.[1] ?? String(lane?.miner).slice(0, 8)}${lane?.via === 'force' ? ' without an offer' : ''}`;
 
 /**
  * Miners that settled for us (either agent) in the last windowMs at least as often as they failed,

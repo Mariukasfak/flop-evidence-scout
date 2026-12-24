@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trimText, toItem, nextLink, feedRound, feedAll, githubGet, FEED_POLICY, TRACKERS } from '../chain/issue-feed.mjs';
+import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, toQuestion, stackGet, githubGet, FEED_POLICY, QUESTION_POLICY, QUESTIONS, TRACKERS } from '../chain/issue-feed.mjs';
 import { workQueue, estTokens, workPrompt, readNotes, refill, ANSWER_START } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
@@ -156,6 +156,41 @@ test('a text longer than a turn still goes, alone; read texts leave the file', (
   const place = q.next().issues; const size = fs.statSync(path.join(dir, 'items.jsonl')).size;
   q.add(items(1, 20000)); assert.ok(fs.statSync(path.join(dir, 'items.jsonl')).size < size / 2); assert.deepEqual(q.next().issues, place);
   fs.rmSync(dir, { recursive: true });
+});
+
+// A help site: n questions, one a day, each with two answers; from the newest on, 100 a page.
+const site = (n, quota = 300) => { const asked = []; const q = (i) => ({ question_id: i, title: `Why does &quot;call ${i}&quot; hang?`, body_markdown: `Question ${i}: Vec&lt;u8&gt; never decodes after the upgrade. `.repeat(3), creation_date: 1_600_000_000 + i * 86_400, is_answered: i % 2 === 0, answers: [{ answer_id: 10 * i + 1, body_markdown: `Answer ${i}: fetch the metadata again. `.repeat(4), creation_date: 1_600_000_100 + i * 86_400, is_accepted: true }, { answer_id: 10 * i + 2, body_markdown: 'Thanks!', creation_date: 1_600_000_200 + i * 86_400 }] });
+  return { asked, get: async (url) => { asked.push(url); const before = Number(/todate=(\d+)/.exec(url)?.[1] ?? Infinity); const left = Array.from({ length: n }, (_, i) => q(n - i)).filter((x) => x.creation_date <= before); return { status: 200, body: { items: left.slice(0, 100), has_more: left.length > 100, quota_remaining: quota - asked.length } }; } }; };
+
+test('questionRound: every question of every site once, newest first, answers with their question, within the allowance (2026-12-24)', async () => {
+  const [q, a, ...none] = toQuestion({ question_id: 9, title: 'Is &lt;T&gt; needed?', body_markdown: `${body(1)} &amp;lt;`, creation_date: 1_766_000_000, is_answered: true, answers: [{ answer_id: 91, body_markdown: body(2), creation_date: 1_766_000_100, is_accepted: true }, { answer_id: 92, body_markdown: '+1', creation_date: 1_766_000_200 }] }, 'x.com');
+  assert.deepEqual([q.id, q.issue, q.repo, q.kind, q.state, q.title, a.id, a.issue, a.kind, a.by, none.length], ['q9', 9, 'x.com', 'issue', 'answered', 'Is <T> needed?', 'a91', 9, 'comment', 'accepted', 0]); assert.ok(q.text.endsWith('&lt;'));
+  const s = site(230, 9999); let now = 1e12; let state; const got = []; let r;
+  for (let i = 0; i < 99; i++) { r = await questionRound(state, s.get, { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); now += 60_000; if (!r.items.length) break; }
+  assert.equal(r.why, 'every question read'); assert.equal(got.length, 460 * QUESTIONS.length); assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length);
+  assert.deepEqual([...new Set(got.map((x) => x.repo))], QUESTIONS.map((x) => x.repo)); assert.equal(got[0].issue, 230); assert.equal(got[1].id, 'a2301');
+  // Each group leaves out the tags of the ones before it, so no question stands in two of them.
+  assert.match(QUESTIONS[3].query, /tagged=websocket;server-sent-events&nottagged=substrate;.*;scheduled-tasks$/);
+  const many = site(9e3, 9999); let st; let pages = 0; for (; pages < 99; pages++) { const x = await questionRound(st, many.get, { now: () => 5 }); st = x.state; if (!x.items.length) { assert.match(x.why, /hourly limit/); break; } } assert.equal(pages, QUESTION_POLICY.hourlyLimit);
+  // The day's allowance runs low, or the site asks for a pause: it is left alone for a while.
+  const low = await questionRound({}, site(500, QUESTION_POLICY.leave).get, { now: () => 5 }); assert.equal(low.items.length, 200); assert.match((await questionRound(low.state, null, { now: () => 6 })).why, /rests/);
+  const down = await questionRound({}, async () => ({ status: 502, body: null }), { now: () => 5 }); assert.match(down.why, /answered 502/); assert.equal((await questionRound(down.state, null, { now: () => 3_000_000 })).items.length, 0);
+  await assert.rejects(stackGet(async () => { throw new Error('asked'); })('https://evil.example/2.3/questions'), /not the Stack Exchange API/);
+});
+
+test('feedMore: GitHub first, questions when its hour is used up, both places kept (2026-12-24)', async () => {
+  const t = tracker(); const s = site(150); const now = Date.parse(at(300)); const why = []; let state; const got = [];
+  for (let i = 0; i < 16; i++) { const r = await feedMore(state, t.get, { now: () => now, getQuestions: s.get }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); why.push(r.why); }
+  assert.equal(t.asked.length, FEED_POLICY.hourlyLimit); assert.ok(why.every((w) => w.startsWith('round done')), why.join(' | ')); assert.ok(s.asked.length > 3, `${why.join(' | ')}`);
+  assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length); assert.ok(state.trackers && state.questions.places[QUESTIONS[0].repo].done);
+  const kept = await feedMore({ asked: [], trackers: {}, questions: { places: { x: 1 } } }, t.get, { now: () => now, getQuestions: null }); assert.deepEqual(kept.state.questions, { places: { x: 1 } });
+});
+
+test('questions are read as questions (2026-12-24)', () => {
+  const text = 'The task never starts after a reboot unless the user logs on. '.repeat(3); const repo = 'stackoverflow.com (windows-task-scheduler)';
+  const p = workPrompt([{ id: 'q5', issue: 5, repo, kind: 'issue', at: at(1), by: 'user', state: 'answered', title: 'Task never starts', text }, { id: 'a6', issue: 5, repo, kind: 'comment', at: at(2), by: 'accepted', text }], { [`${repo}#5`]: 'Task never starts' });
+  assert.match(p, /^You read public questions and answers of stackoverflow\.com \(windows-task-scheduler\)\./); assert.match(p, /### Question 5 \(2026-12-22, answered\): Task never starts/);
+  assert.match(p, /### Answer to question 5 "Task never starts" \(2026-12-22, accepted\)/); assert.match(p, /NOTES on questions 5\./); assert.ok(p.endsWith(`\n${ANSWER_START}`));
 });
 
 test('workPrompt ends inside the first note, readNotes takes only whole lines about the texts it held', () => {

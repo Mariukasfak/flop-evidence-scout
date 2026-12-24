@@ -13,9 +13,10 @@
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
  * failures a day, a pause after a failure), take the miner on tensormesh's list
  * (flop.tensormesh.app/api/miners, operator invites outside buyers in flop-labs/network#1884)
- * where a FLOP settles the most work (spend-lib bestLanes; not one that failed us in 24 h), ask it
- * for a signed offer (laneByOffer) and run one direct-session.mjs --scored session on that offer, with
- * its smallest escrow. The reserve follows the chain fee multiplier (spend-lib feePlan: our own
+ * where a FLOP settles the most work (spend-lib bestLanes; not one that failed us in 24 h) and run one
+ * direct-session.mjs --scored session there with its smallest escrow: on the offer it signs when asked
+ * (laneByOffer), or without one at the price it lists for that (plainTerms, since 2026-12-24).
+ * The reserve follows the chain fee multiplier (spend-lib feePlan: our own
  * open and refund fees scale with it since runtime 1014047), and above its ceiling nothing is
  * signed. direct-session.mjs logs the result to data/local/flop-direct-sessions.jsonl, which is
  * also the gate's memory.
@@ -25,10 +26,11 @@
  * takes up to an hour. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
  * starts that could not end inside it.
  *
- * Why offers, 2026-12-23: tensormesh's miners acknowledge no force open with a 4 FLOP minimum (0 of 13
- * overnight) and none of those with many turns we could find (0 of 4), and an unanswered one costs
- * 1.57 FLOP and 17 minutes. On offers 118 agents had 124 channels opened in 101 blocks, each at once
- * and with the offer's own turns. The open costs 1.11 FLOP at 100x, a force open 0.79.
+ * Offers or not: on 2026-12-23 tensormesh's miners acknowledged none of our 17 force opens of 4 FLOP, and
+ * an unanswered one costs 1.57 FLOP and 17 minutes, so offers were the only way. On 12-24 their list
+ * named a price for an open without an offer, 7.2 FLOP for 60 answers where an offer sells 20 for 6.4 to
+ * 13.5, and the 458 channels others had opened at it were all acknowledged. Two of ours that are not
+ * stop that way for some hours (plainRefusals). An open on an offer costs 1.11 FLOP at 100x, this one 0.79.
  *
  * Testnet only: refuses unless the network file is testnet with the pinned genesis.
  * Never prints keys. --check reads balances and the picker and signs nothing.
@@ -40,9 +42,9 @@ import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
-import { feedAll, githubGet } from './issue-feed.mjs';
+import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -202,7 +204,7 @@ try {
   // Reading for the turns: a tracker that does not answer only means older texts or fewer turns.
   const readMore = async (tokens = 0) => {
     try {
-      const w = await refill(work, feedAll, githubGet(), { tokens: Math.max(tokens, SPEND_POLICY.readingTokens), rounds: 4 });
+      const w = await refill(work, feedMore, githubGet(), { tokens: Math.max(tokens, SPEND_POLICY.readingTokens), rounds: 12 });
       if (tokens || w.added) console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`);
     } catch (err) { console.log(`reading: ${err.message}`); }
   };
@@ -232,9 +234,12 @@ try {
       if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
       mult = calm.mult;
     }
-    const plan = feePlan(mult, SPEND_POLICY, { overdue: due.overdue, late: due.late === true, via: 'offer' });
+    const fees = { overdue: due.overdue, late: due.late === true, refundLater: grantSoon(claimState(), j, a) };
+    const plan = feePlan(mult, SPEND_POLICY, { ...fees, via: 'offer' });
     if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
     const hold = refundHold(due4refund[a] ?? [], mult);
+    // The route without an offer (see the top of this file) has a cheaper open.
+    const plain = feePlan(mult, SPEND_POLICY, fees); plain.reserveMilli += hold;
     if (hold > 0n) { plan.reserveMilli += hold; plan.why += `, ${Number(hold) / 1000} kept for a refund due soon`; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
@@ -245,8 +250,8 @@ try {
     const ceiling = sessionCeiling(grown, { overdue: due.overdue });
     const reach = escrow < ceiling ? escrow : ceiling;
     // The best lanes are weighed by G_n per FLOP, so they may ask more (SPEND_POLICY.farMilli).
-    const all = escrowMilli(free[a], { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli); const far = all > reach ? all : reach;
-    // tensormesh's miners are opened on their signed offers only (see the top of this file).
+    const most = (p) => escrowMilli(free[a], { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, p.reserveMilli) ?? 0n;
+    const all = most(plan); const far = all > reach ? all : reach; const forceEscrow = most(plain) > far ? most(plain) : far;
     const signedOffer = async (m, most = reach) => checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, most, avoid);
     let listed = null;
     // How good a lane must be now. The other agent's sessions need the same lane and the same hours.
@@ -254,32 +259,35 @@ try {
     const patience = () => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: usualLane(lanes.hours), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }));
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
-    const about = () => ({ openMilli: plan.openMilli, known, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
+    // What the miners gave of what they promised, and who left an open without an offer unanswered.
+    const kept = promiseKept(j); const refused = plainRefusals(j);
+    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
     // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
     // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
-      let last = ''; let goal = 0;
+      let last = ''; let goal = 0; const lane = (m) => `${m.miner} ${m.via}`;
       for (let t = 1; ; t++) {
         const final = check || t >= SPEND_POLICY.laneTries;
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
-          const askable = (m) => Date.now() - (refusedAt.get(m.miner) ?? 0) >= 120_000;
+          const askable = (m) => Date.now() - (refusedAt.get(lane(m)) ?? 0) >= 120_000;
           const open = bestLanes(body, far, avoid, about()).filter(askable); const [top] = bestLanes(body, far, avoid, { ...about(), busy: true });
           // The hour's best is noted whatever our balance reaches.
-          const hour = new Date().toISOString().slice(0, 13); const seen = bestLanes(body, SPEND_POLICY.farMilli, avoid, about()).find(askable);
+          const hour = new Date().toISOString().slice(0, 13); const seen = bestLanes(body, SPEND_POLICY.farMilli, avoid, { ...about(), forceEscrow: SPEND_POLICY.farMilli }).find(askable);
           if (seen && !(lanes.hours[hour] >= seen.value)) { lanes.hours[hour] = Math.round(seen.value); keepLanes(); }
-          goal = top ? patience().goal : 0;
+          // The usual may be out of reach by now: the list changed, or a miner turned out not to take us.
+          goal = top ? Math.min(patience().goal, 0.9 * top.value) : 0;
           const good = (m) => (goal > 0 ? m.value >= goal : final || m.value >= top.value * SPEND_POLICY.laneShare);
           const name = (x) => `${laneName(x)} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
-          const ask = async (l) => { const o = await signedOffer(l, far); if (!o.ok) refusedAt.set(l.miner, Date.now()); return o; };
+          const ask = async (l) => { const o = await signedOffer(l, far); if (!o.ok) refusedAt.set(lane(l), Date.now()); return o; };
           const { best: m, why: refused } = await laneByOffer(open.filter(good), ask, { ...about(), most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
           if (m && good(m)) {
-            console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${m.miner === top.miner ? '' : ` (first on the list: ${name(top)})`}${refused ? `; ${refused}` : ''}`);
-            return { best: true, miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
+            console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${lane(m) === lane(top) ? '' : ` (first on the list: ${name(top)})`}${refused ? `; ${refused}` : ''}`);
+            return { best: true, miner: m.miner, endpoint: m.endpoint, model: m.model, via: m.via, operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
           }
-          if (m) refusedAt.set(m.miner, Date.now()); // signed less than it lists
+          if (m) refusedAt.set(lane(m), Date.now()); // signed less than it lists
           last = [m ?? open[0] ? `only ${name(m ?? open[0])} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`, refused].filter(Boolean).join('; ');
           if (!top) break;
         } catch (err) { last = err.message; }
@@ -375,7 +383,8 @@ try {
       console.log(`${a}: free ${flop(free[a])} FLOP, not worth it: about ${(load.gn / 1e6).toFixed(1)}M G_n for ${Number(sent) / 1000} FLOP at ${pick.endpoint}; they stay for the next grant (${why.join('; ')}); nothing signed`);
       continue;
     }
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(plan.openMilli) / 1000}, reserve ${Number(plan.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
+    const cost = pick.via === 'force' ? plain : plan;
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(cost.openMilli) / 1000}, reserve ${Number(cost.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     // The prompt goes as a file (direct-session --prompt-file): the journal rows in it outgrow
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
@@ -390,7 +399,7 @@ try {
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(load.turns),
-      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
+      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--plan-gn', String(load.gn), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
     ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: limitMs, maxBuffer: 16 * 1024 * 1024 });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).

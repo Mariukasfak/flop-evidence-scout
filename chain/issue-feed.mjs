@@ -1,6 +1,7 @@
 /**
  * Reading matter for our paid turns: public issue trackers, each issue and comment once. First the
- * one of flop-labs/network, then the others of TRACKERS.
+ * one of flop-labs/network, then the others of TRACKERS; while GitHub's hour is used up, public
+ * questions with their answers (QUESTIONS).
  *
  * 2026-12-22: about 4,300 issues and 17,400 comments, where operators, buyers and the FLOP team
  * describe the same failures we meet (challenges changing mid-session, settles that never land,
@@ -182,6 +183,79 @@ export async function feedAll(state, get, opts = {}) {
     if (r.items.length || r.why !== 'everything read') return { items: r.items, state: { ...shared, trackers: places }, why: `${r.why}, ${repo}` };
   }
   return { items: [], state: { ...shared, trackers: places }, why: 'everything read' };
+}
+
+/**
+ * Help sites on the software our agents stand on, read when GitHub gives no more: a session of 60 turns
+ * reads 2.2 million tokens, and GitHub's share is 700,000 an hour. Counted 2026-12-24:
+ * substrate.stackexchange.com holds 5,141 questions and 5,754 answers, about 4 million tokens, 75,000 a
+ * page; on Stack Overflow chains and their calls have 1,700 questions, scheduled tasks 8,000, sockets and
+ * streams 30,000. A question stands in the first group that names one of its tags.
+ */
+const TAGS = [['substrate', 'polkadot', 'polkadot-js', 'json-rpc', 'ed25519', 'vllm'], ['windows-task-scheduler', 'scheduled-tasks'], ['websocket', 'server-sent-events']];
+export const QUESTIONS = Object.freeze([
+  { repo: 'substrate.stackexchange.com', query: 'questions?site=substrate' },
+  ...TAGS.map((tags, i) => ({ repo: `stackoverflow.com (${tags[0]})`, query: `search/advanced?site=stackoverflow&tagged=${tags.join(';')}${i ? `&nottagged=${TAGS.slice(0, i).flat().join(';')}` : ''}` }))
+]);
+const STACK = 'https://api.stackexchange.com/2.3/';
+// Made with /filters/create: the fields toQuestion reads, bodies as Markdown, answers with their question.
+const STACK_FIELDS = '!)Rbg8wH8BcL_rlwVoRI07lPzTiHaERrhIy7-';
+export const QUESTION_POLICY = Object.freeze({ hourlyLimit: 40, leave: 50, restMs: 6 * 3600_000 }); // an address has 300 requests a day
+
+const plain = (s) => String(s ?? '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+/** A question of the Stack Exchange API and its answers as reading items. */
+export function toQuestion(q, repo, policy = FEED_POLICY) {
+  const issue = Number(q?.question_id); const text = trimText(plain(q?.body_markdown), policy.maxChars);
+  if (!Number.isSafeInteger(issue) || text.length < policy.minChars) return [];
+  const at = (x) => new Date(Number(x.creation_date) * 1000).toISOString();
+  const answers = (q.answers ?? []).map((a) => ({ id: `a${a.answer_id}`, issue, repo, kind: 'comment', at: at(a), by: a.is_accepted ? 'accepted' : 'user', text: trimText(plain(a.body_markdown), policy.maxChars) }));
+  return [{ id: `q${issue}`, issue, repo, kind: 'issue', at: at(q), by: 'user', state: q.is_answered ? 'answered' : 'unanswered', title: trimText(plain(q.title), 200), text },
+    ...answers.filter((a) => a.text.length >= policy.minChars).sort((x, y) => x.at.localeCompare(y.at))];
+}
+
+/**
+ * One page of questions, newest first, from the first source that has any left. Every page asks for
+ * questions older than the oldest one taken, so new ones do not shift it.
+ * state: { asked: [ms], quietUntil, places: { repo: { before, done } } }.
+ */
+export async function questionRound(state, get, { now = () => Date.now(), policy = QUESTION_POLICY } = {}) {
+  const s = { asked: [], ...state, places: { ...state?.places } };
+  s.asked = s.asked.filter((t) => now() - t < 3600_000);
+  if (now() < (s.quietUntil ?? 0)) return { items: [], state: s, why: 'Stack Exchange rests' };
+  for (const { repo, query } of QUESTIONS) {
+    const place = s.places[repo] ?? {};
+    if (place.done) continue;
+    if (s.asked.length >= policy.hourlyLimit) return { items: [], state: s, why: `hourly limit of ${policy.hourlyLimit} pages of questions` };
+    s.asked.push(now());
+    const r = await get(`${STACK}${query}&pagesize=100&order=desc&sort=creation&filter=${encodeURIComponent(STACK_FIELDS)}${place.before ? `&todate=${place.before}` : ''}`);
+    const list = r.body?.items;
+    if (r.status !== 200 || !Array.isArray(list)) { s.quietUntil = now() + 3600_000; return { items: [], state: s, why: `Stack Exchange answered ${r.status}` }; }
+    if (Number(r.body.backoff) > 0) s.quietUntil = now() + Number(r.body.backoff) * 1000;
+    if (Number(r.body.quota_remaining) <= policy.leave) s.quietUntil = now() + policy.restMs;
+    s.places[repo] = { before: list.length ? Math.min(...list.map((q) => Number(q.creation_date))) - 1 : place.before, done: !r.body.has_more || !list.length };
+    const items = list.flatMap((q) => toQuestion(q, repo));
+    if (items.length) return { items, state: s, why: `round done, ${repo}` };
+  }
+  return { items: [], state: s, why: 'every question read' };
+}
+
+/** One round of reading: GitHub's while it gives any, else a page of questions, whose place is state.questions. */
+export async function feedMore(state, get, { getQuestions = stackGet(), ...opts } = {}) {
+  const { questions, ...trackers } = state ?? {};
+  const r = await feedAll(trackers, get, opts);
+  if (r.items.length) return { ...r, state: { ...r.state, questions }, why: r.why.startsWith('round done') ? r.why : `round done, then ${r.why}` };
+  const q = await questionRound(questions, getQuestions, opts.now ? { now: opts.now } : {});
+  return { items: q.items, state: { ...r.state, questions: q.state }, why: q.items.length ? q.why : `${r.why}; ${q.why}` };
+}
+
+/** The Stack Exchange API over fetch, without any account. */
+export function stackGet(fetchImpl = (...a) => globalThis.fetch(...a)) {
+  return async (url) => {
+    if (!url.startsWith(STACK)) throw new Error(`not the Stack Exchange API: ${url}`);
+    const res = await fetchImpl(url, { headers: { 'user-agent': 'research-client', accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
+    let body = null; try { body = JSON.parse(await res.text()); } catch { /* status tells */ }
+    return { status: res.status, body };
+  };
 }
 
 /** The GitHub API over fetch, without any account. */

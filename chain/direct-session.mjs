@@ -79,6 +79,9 @@ const window = opt('window') === undefined ? null : Number(opt('window'));
 if (window !== null && !(Number.isSafeInteger(window) && window >= 300)) { console.log('--window must be 300 blocks or more'); process.exit(1); }
 const timeLimit = opt('time-limit') === undefined ? null : Number(opt('time-limit'));
 if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must be 600 seconds or more'); process.exit(1); }
+// --plan-gn: what the caller expects to settle, for the journal (spend-lib promiseKept compares).
+const planGn = opt('plan-gn') === undefined ? undefined : Number(opt('plan-gn'));
+if (planGn !== undefined && !(Number.isSafeInteger(planGn) && planGn > 0)) { console.log('--plan-gn must be a positive whole number'); process.exit(1); }
 const endsAt = timeLimit === null ? null : Date.now() + (timeLimit - process.uptime()) * 1000;
 const queue = args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
 const firstJob = queue?.next({ tokens: firstTokens }) ?? null;
@@ -107,7 +110,7 @@ const jsonSafe = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 // Rows name the route and operator, so auto-spend can tell a proven lane from a new one.
 const log = (e) => {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, ...e }, jsonSafe)}\n`);
+  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, planGn, ...e }, jsonSafe)}\n`);
 };
 
 const signer = await agentSigner(agent);
@@ -127,8 +130,8 @@ if (args.includes('--check')) { console.log('check only: nothing signed'); await
 log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
-const turns = []; let ended = null; let firstDone = false;
-const turnFields = () => (turns.length ? { turns: turns.length, turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
+const turns = []; let ended = null; let firstDone = false; let rate = null; // G_n a block the channel may settle
+const turnFields = () => (turns.length ? { turns: turns.length, ...(rate ? { rate } : {}), turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
 let startBlock = null; let quick = null;
 try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
@@ -151,7 +154,8 @@ try {
   }
   // An open the miner has no room for fails on chain and costs its fee all the same, 1.1 FLOP at
   // 100x (2026-12-19 edge-17, 12-20 edge-38: MinerCapacityFullyReserved): so the chain is asked first.
-  if (via === 'offer') {
+  // Without an offer the miner could not acknowledge it, which costs the same.
+  if (via === 'offer' || TENSORMESH.test(String(endpoint))) {
     const room = await computeChannel.readMinerCapacity(api, miner).catch(() => null);
     if (room && !room.fits) throw new Error(`the miner has no room on chain (${room.reason}: ${room.reserved} of ${room.cap} G_n/s reserved, a session takes ${room.rate}). No channel was submitted`);
   }
@@ -174,6 +178,8 @@ try {
     };
     firstDone = true; keep(firstJob, first, 0, seconds);
     if (maxTurns < 2 || !queue) return;
+    const { channel } = await rt.snapshot(channelId);
+    if (channel?.snapshotCap) { rate = Number(channel.snapshotCap); say(`the channel may settle ${rate} G_n a block`); }
     // An offer carries its own turn limit; a force open the one we asked for.
     const limit = Math.min(maxTurns, (await api.query.computeChannel.channels(channelId)).unwrap().sla.maxTurns.toNumber());
     ended = await runExtraTurns({
