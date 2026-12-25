@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { networkConfig, connect, agentSigner, DATA, opt } from './net.mjs';
 import { refundPlan, refundDecision } from './spend-lib.mjs';
+import { quickSigner } from './session-runtime.mjs';
 
 const args = process.argv.slice(2);
 const agent = opt(args, 'agent', 'scout');
@@ -68,9 +69,15 @@ try {
   else if (!go) { if (!auto) throw new Error(plan.why); console.log('nothing signed'); }
   else {
     status = 'failed';
+    // With a tip and a short life (session-runtime quickSigner): without them a refund waited behind
+    // 4,000 transactions for minutes (2026-12-25), and past auto-spend's 5 min limit on 12-22.
+    const quick = quickSigner(api, signer, { log: (m) => console.log(m) });
+    const tx = await quick(api.tx.computeChannel[plan.call](channelId));
     const res = await new Promise((resolve, reject) => {
       let unsub;
-      api.tx.computeChannel[plan.call](channelId).signAndSend(signer, (r) => {
+      tx.send((r) => {
+        // Not included in its life: nothing paid, the next run asks again.
+        if (quick.dead) { status = 'notdue'; reject(new Error(`${plan.call} was not included before block ${quick.dead.death}; nothing paid`)); return; }
         if (r.dispatchError) {
           let why = r.dispatchError.toString();
           if (r.dispatchError.isModule) { const d = api.registry.findMetaError(r.dispatchError.asModule); why = `${d.section}.${d.name}`; }
