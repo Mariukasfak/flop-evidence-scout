@@ -335,18 +335,23 @@ test('quickSigner: our calls carry a tip and die before the offer does (2026-12-
   assert.equal(marketTip([]), F * 3n / 100n); assert.equal(marketTip(Array(5000).fill(F)), F * 3n / 20n);
   assert.equal(marketTip([...Array(600).fill(F / 5n), ...Array(900).fill(F / 20n)]), F / 20n, '600 offer more, the rest as much');
   assert.equal(marketTip([...Array(599).fill(F), 0n]), F * 3n / 100n, 'a short queue needs no more than the least');
-  const world = ({ usedAt = Infinity, finalizedAt = Infinity } = {}) => {
-    const w = { best: 100, signed: null, sent: 0, stopped: 0, reports: [] }; const num = (n) => ({ number: { toNumber: () => n } });
-    w.api = { rpc: { author: { pendingExtrinsics: async () => [{ isSigned: true, tip: { toBigInt: () => 5n } }] }, chain: { getFinalizedHead: async () => w.best - 4, getHeader: async (h) => num(h ?? w.best) } },
+  const world = ({ usedAt = Infinity, finalizedAt = Infinity, lagging = null } = {}) => {
+    const w = { best: 100, signed: null, sent: 0, stopped: 0, reports: [] }; const num = (n) => ({ number: { toNumber: () => n }, parentHash: n - 1 });
+    w.api = { registry: { createType: (_t, o) => o }, rpc: { author: { pendingExtrinsics: async () => [{ isSigned: true, tip: { toBigInt: () => 5n } }] }, chain: { getFinalizedHead: async () => w.best - 4, getHeader: async (h) => num(h ?? (lagging?.shift() ?? w.best)) } },
       at: async (h) => ({ query: { system: { account: async (who) => ({ nonce: { toNumber: () => { assert.equal(who, 'us'); return h >= usedAt ? 8 : 7; } } }) } } }) };
     // As over HTTPS: the send is answered with the first status, which is the final one.
-    w.tx = { hash: 'h', nonce: { toNumber: () => 7 }, era: { asMortalEra: { death: () => 128 } }, signAsync: async (who, o) => { w.signed = o; }, send: (cb) => { w.sent++; return new Promise((r) => { w.land = () => { cb({ status: { isFinalized: true } }); r(() => { w.stopped++; }); }; }); } };
+    w.tx = { hash: 'h', nonce: { toNumber: () => 7 }, era: { asMortalEra: { death: (at) => at + 32 } }, signAsync: async (who, o) => { w.signed = o; }, send: (cb) => { w.sent++; return new Promise((r) => { w.land = () => { cb({ status: { isFinalized: true } }); r(() => { w.stopped++; }); }; }); } };
     w.sleep = async () => { w.best += 3; if (w.best - 4 >= finalizedAt) w.land(); await new Promise((r) => setImmediate(r)); };
     w.quick = quickSigner(w.api, { address: 'us' }, { sleep: w.sleep }); return w;
   };
-  const lost = world(); const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: 32, tip: F * 3n / 100n });
+  const lost = world(); const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: { current: 96, period: 32 }, blockHash: 96, tip: F * 3n / 100n }, 'signed on the finalized block');
   const end = await new Promise((r) => { tx.send(r); }); assert.equal(end.status.type, 'Invalid'); assert.equal(end.status.isInvalid, true);
   assert.equal(lost.quick.dead.death, 128); assert.ok(lost.best - 4 >= 128, 'only once the finalized chain is past its life'); assert.equal(lost.sent, 1);
+  // 2026-12-25, 0xbeb5fff4: a node 40 blocks behind answered one look; the life still starts at the block signed on.
+  for (const lagging of [[60], [100, 60], [100, 100, 60, 60]]) {
+    const w = world({ lagging }); const t = await w.quick(w.tx); assert.equal(w.signed.era.current, 96); await new Promise((r) => { t.send(r); });
+    assert.equal(w.quick.dead.death, 128); assert.ok(w.best - 4 >= 128, 'not called dead while it can still be included');
+  }
   // Included: the watch brings the outcome, nothing is called dead, even when it lands in its last block.
   for (const o of [{ finalizedAt: 110 }, { usedAt: 125, finalizedAt: 140 }]) {
     const w = world(o); const t = await w.quick(w.tx); const seen = []; const stop = t.send((r) => seen.push(r.status)); for (let i = 0; i < 40 && !seen.length; i++) { w.best < 160 && o.usedAt && await w.sleep(); await new Promise((r) => setImmediate(r)); }

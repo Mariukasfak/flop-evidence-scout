@@ -118,6 +118,21 @@ export function marketTip(waiting, { ahead = 600, least = (3n * FLOP) / 100n, mo
   return tip < least ? least : tip > most ? most : tip;
 }
 
+/** The block a call is signed on (its life starts there): the freshest that several looks find. */
+export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
+  let best = null;
+  // One after another: calls of the same tick share a request and so a node.
+  for (let i = 0; i < looks; i++) {
+    const h = await api.rpc.chain.getHeader();
+    if (!best || h.number.toNumber() > best.number.toNumber()) best = h;
+  }
+  const top = best.number.toNumber();
+  // As @polkadot/api chooses: the finalized block while it is near, else the parent of the best one.
+  const hash = await api.rpc.chain.getFinalizedHead();
+  const number = (await api.rpc.chain.getHeader(hash)).number.toNumber();
+  return top - number <= maxLag ? { number, hash } : { number: top - 1, hash: best.parentHash };
+}
+
 /**
  * Signs our chain calls so that each lands soon or never: a tip and a short life. The SDK gives
  * neither. 2026-12-23 08:50 UTC: 1,600 transactions waited, our open without a tip was included 79
@@ -128,15 +143,20 @@ export function marketTip(waiting, { ahead = 600, least = (3n * FLOP) / 100n, mo
  *
  * The result is the SDK submitter's prepareSigned hook; .dead is set when a call was not included in
  * its life: the finalized chain is past it and the account's nonce is unused.
+ *
+ * The life is counted from the very block the call was signed on. 2026-12-25 16:22 UTC: the public RPC
+ * is several nodes, one was a period behind, and the block read from it after signing gave a death 16 s
+ * after the signature. The open was called dead, then included 43 blocks later: 6.66 FLOP in a channel
+ * nobody knew of (0xbeb5fff4).
  */
 export function quickSigner(api, signer, { era = 32, tips = {}, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
   const prepare = async (tx) => {
     prepare.dead = null;
     const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.filter((x) => x.isSigned).map((x) => x.tip.toBigInt()), () => []);
     const tip = marketTip(waiting, tips);
-    await tx.signAsync(signer, { era, tip });
-    const best = (await api.rpc.chain.getHeader()).number.toNumber();
-    const death = tx.era.asMortalEra.death(best); const nonce = tx.nonce.toNumber();
+    const born = await signingBlock(api);
+    await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip });
+    const death = tx.era.asMortalEra.death(born.number); const nonce = tx.nonce.toNumber();
     log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP (${waiting.length} transactions waiting), good until block ${death}`);
     const send = tx.send.bind(tx);
     tx.send = async (report) => {
