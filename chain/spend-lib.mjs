@@ -894,15 +894,19 @@ const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, size
  * How many answers: an edge with more than 14 places gave each of 45 visits of 60 answers two places
  * (edge-58: 108M G_n each), those with ten places up to three until about 11:30 UTC and one since; they are
  * asked for all they take. At the others one place is all there is, so only what it can settle is paid for.
+ * 2026-12-25: a crowded edge gives one place too. Of 500 channels at edge-58 from 04:35 to 08:33 UTC two got
+ * more than one, ours (7.2 FLOP, 61 of 64 places taken) settled 32.3M, not 99M. So two are planned
+ * only while half of its places are free, as they were on 12-24.
  */
 export function plainTerms(m, time = {}) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const o = m?.withoutSignedOffer?.otherwise; const one = num(m?.session_gflops); const places = num(m?.places) ?? 0;
   const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
   if ([base, each, most, blocks, one].includes(null)) return null;
-  const row = { ...m, maxTurns: most, maxDurationBlocks: blocks, session_gflops: one * (places > 14 && most >= 60 ? 2 : 1) };
+  const two = places > 14 && most >= 60 && 2 * Number(m?.capacity_free_slots) >= places;
+  const row = { ...m, maxTurns: most, maxDurationBlocks: blocks, session_gflops: one * (two ? 2 : 1) };
   const load = sessionLoad(row, time);
-  const turns = places > 14 || places === 10 ? load.turns : Math.min(load.turns, Math.max(20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
+  const turns = two || places === 10 ? load.turns : Math.min(load.turns, Math.max(20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
   return { ...row, maxTurns: turns, minEscrowFlop: (Math.ceil(Math.round((base + each * turns) * 1e6) / 1000) / 1000).toFixed(3) };
 }
 

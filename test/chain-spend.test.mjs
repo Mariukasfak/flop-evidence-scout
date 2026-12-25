@@ -1056,6 +1056,8 @@ test('plainTerms: a session without a signed offer costs what the list says for 
   const { plainTerms } = await import('../chain/spend-lib.mjs'); const at = { blockSeconds: 1.7 }; const [e16, e58, e91, e14] = LIST.data;
   // Twice the listed rate at edge-58, all 60 answers: 7.2 FLOP as the other buyer paid.
   const big = plainTerms(e58, at); assert.equal(big.minEscrowFlop, '7.200'); assert.equal(big.maxTurns, 60); assert.equal(big.session_gflops, 63_404); assert.equal(big.maxDurationBlocks, 3600);
+  // Crowded, it gives one place (2026-12-25), and only what that settles is paid for.
+  const packed = plainTerms({ ...e58, capacity_free_slots: 7 }, at); assert.equal(packed.session_gflops, 31_702); assert.ok(packed.maxTurns < 45 && Number(packed.minEscrowFlop) < 7, packed.minEscrowFlop);
   const ten = plainTerms(e91, at); assert.equal(ten.minEscrowFlop, '7.200'); assert.equal(ten.session_gflops, 21_540);
   // One place settles about 40M G_n in our hour: 60 answers would be paid for and not used.
   const one = plainTerms(e16, at); assert.ok(one.maxTurns >= 24 && one.maxTurns <= 34, `${one.maxTurns}`); assert.equal(Number(one.minEscrowFlop), Number((6 + 0.02 * one.maxTurns).toFixed(3)));
