@@ -858,8 +858,11 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * A miner may stand here twice: via 'offer', and via 'force' at the price it lists for an open without
  * its signed offer (plainTerms). forceMilli: what that open costs; forceEscrow: what is there for it,
  * more than escrow because it is cheaper; refused: plainRefusals' answer.
+ * sizeOf(minMilli): what a session with that minimum is sent (sizeSession). 2026-12-25 01:01 UTC: gc-197
+ * asked for 4 FLOP and got 7.787, because Scout's refill had to grow; weighed at 4 it passed for a usual
+ * lane, and two sessions brought 25M G_n each where edge-58 gives 99M for the same FLOP.
  */
-export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, ...time } = {}, policy = SPEND_POLICY) {
+export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? { ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: 2 } : m));
   const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, time)).filter(Boolean);
   return [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
@@ -867,13 +870,20 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
     return listCandidates({ data: some }, most, avoid, Infinity).filter((c) => c.model === 'qwen/qwen3-14b').map((c) => ({ ...c, via, row: rows.get(c.miner) }));
   })
     .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
-    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept }, policy) }; })
+    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) }; })
     .sort((x, y) => y.value - x.value);
 }
 const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
+/** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
+const laneEscrow = (floor, sizeOf) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)))) / 1000) : floor);
+/**
+ * The best of these lanes (bestLanes, busy ones included) that has settled a planned session for us, or
+ * null: what we know we can get, so what a session may wait for although few hours have shown it yet.
+ */
+export const sureLane = (lanes, kept) => lanes.find((l) => kept.has(laneKey(l))) ?? null;
 /** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. */
-const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
-  / (floor + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
+const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
+  / (laneEscrow(floor, sizeOf) + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
 
 /**
  * What tensormesh's list asks for a channel opened without a signed offer, as a row bestLanes can weigh,
@@ -934,7 +944,7 @@ export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) 
  * what is signed already, and at most `most` of them. A lane via 'force' has its terms on the list.
  * Returns { best: the lane with the offer's minMilli, floor, load and value, or null; why }.
  */
-export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), most = SPEND_POLICY.laneOffers, ...time } = {}, policy = SPEND_POLICY) {
+export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), most = SPEND_POLICY.laneOffers, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   let best = null; const why = [];
   for (const lane of lanes.slice(0, most)) {
     if (best && best.value >= lane.value) break;
@@ -942,7 +952,7 @@ export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli =
     if (!o.ok) { why.push(`${laneName(lane)}: ${o.why}`); continue; }
     const floor = Number(o.minMilli) / 1000;
     const load = sessionLoad({ ...lane.row, ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.maxDurationBlocks ? { maxDurationBlocks: o.maxDurationBlocks } : {}) }, time);
-    const value = laneValue(lane, load, floor, { openMilli, forceMilli, known, kept }, policy);
+    const value = laneValue(lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy);
     if (!best || value > best.value) best = { ...lane, floor, minMilli: o.minMilli, load, value };
   }
   return { best, why: why.join('; ') };

@@ -1085,6 +1085,29 @@ test('bestLanes: an open without an offer is weighed beside the offers, by what 
   assert.deepEqual(plainRefusals([lost('X', '2026-12-24T19:00:00Z', { operator: undefined }), lost(M58, '2026-12-24T19:00:00Z', { planGn: undefined }), lost(M58, '2026-12-24T19:00:00Z', { error: 'turn 0 timed out' })], now), { miners: new Set(), all: false }, 'other miners, the 4 FLOP opens of 12-23, other failures');
 });
 
+test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 2026-12-25 01:01 UTC)', async () => {
+  const { bestLanes, laneByOffer, sureLane, lanePatience, sizeSession, growthPolicy } = await import('../chain/spend-lib.mjs');
+  const body = { data: [...LIST.data.map((m) => (m.miner === M58 ? { ...m, capacity_free_slots: 0 } : m)), edge(77, 'M77', { session_gflops: 31702, places: 12, minEscrowFlop: '4', withoutSignedOffer: undefined })] };
+  body.data[4].miner = '5FYm874T5A52pLB6kU33yEgr9UyFoyFrq7jbGz3UD5Pchifp'; const M77 = body.data[4].miner;
+  const now = Date.parse('2026-12-25T01:01:20Z'); const free = 19_692_224_000_000_000_000n; const plan = feePlan(100, SPEND_POLICY, { via: 'offer' });
+  const claimState = { scout: { result: 'funded', lastFundedAt: '2026-12-25T01:01:04Z' } }; const grown = growthPolicy({ claimState, journal: [], agent: 'scout', free, plan, now });
+  const sizeOf = (minMilli) => sizeSession({ escrow: escrowMilli(free, { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli), reach: 12_000n, minMilli, grown, openMilli: plan.openMilli });
+  assert.equal(sizeOf(4000n), 7787n);
+  const about = { blockSeconds: 1.7, openMilli: 1230n, forceMilli: 930n, known: new Set([M58]) }; const of = (l) => l.find((x) => x.miner === M77 && x.via === 'offer');
+  const cheap = of(bestLanes(body, 16_800n, new Set(), about)); const real = of(bestLanes(body, 16_800n, new Set(), { ...about, sizeOf }));
+  assert.ok(Math.abs(cheap.value * (4 + 2.706) - real.value * (7.787 + 2.706)) < 1, 'the same G_n over what really goes out');
+  // A minimum above what we plan is paid as it is.
+  const at = (o) => bestLanes(LIST, 30_000n, new Set(), { ...about, ...o }).find((x) => x.miner === M58 && x.via === 'force').value;
+  assert.equal(at({ sizeOf: () => 2000n }), at({}));
+  // The offer's own minimum is weighed the same way.
+  const signed = await laneByOffer([real], async () => ({ ok: true, minMilli: 4000n, maxTurns: 20, maxDurationBlocks: 3600 }), { ...about, sizeOf }); assert.ok(Math.abs(signed.best.value - real.value) < 1);
+  // edge-58 settled a planned session for us: worth waiting for from the first hour, though the usual is still 3.25M.
+  const kept = new Map([[`${M58} force`, 1]]); const every = bestLanes(body, 16_800n, new Set(), { ...about, kept, sizeOf, busy: true }); const sure = sureLane(every, kept);
+  assert.equal(sure.miner, M58); assert.equal(sure.via, 'force'); assert.equal(sureLane(every, new Map()), null);
+  const goal = (since) => lanePatience({ claimState, agent: 'scout', free: { scout: free }, plan, usual: Math.max(3_250_000, sure.value), since, now }).goal;
+  assert.ok(real.value < goal(null) && sure.value > goal(null)); assert.ok(goal(now - 3 * 3600_000) === 0, 'and not for ever');
+});
+
 test('grantSoon: the last FLOP before the next grant is used, the fee of a refund waits for that grant (2026-12-24)', async () => {
   const { grantSoon, bestLanes, sizeSession } = await import('../chain/spend-lib.mjs'); const now = Date.parse('2026-12-24T14:50:00Z');
   const claims = { scribe: { result: 'funded', at: '2026-12-23T19:00:20Z' }, scout: { result: 'refused', at: '2026-12-24T12:00:00Z', lastFundedAt: '2026-12-23T18:00:20Z' } };

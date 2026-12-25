@@ -44,7 +44,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -105,7 +105,7 @@ const keepLanes = () => {
   lanes.hours = Object.fromEntries(Object.entries(lanes.hours).sort(([x], [y]) => (x < y ? -1 : 1)).slice(-48));
   try { fs.writeFileSync(lanesPath, JSON.stringify(lanes)); } catch { /* the next look writes it */ }
 };
-const waiting = (a, on) => { if (on && !lanes.since[a]) lanes.since[a] = new Date().toISOString(); if (!on) delete lanes.since[a]; keepLanes(); };
+const waiting = (a, on, since) => { if (on && !lanes.since[a]) lanes.since[a] = since ?? new Date().toISOString(); if (!on) delete lanes.since[a]; keepLanes(); };
 
 let exit = 0;
 try {
@@ -215,6 +215,7 @@ try {
   const ran = {};
   const again = {};
   const noOpen = new Set(); // miners whose session of this run ended before anything was submitted
+  const full = new Map(); // miners without room on chain: asked again after two minutes, a place frees up soon
   while (queue.length) {
     const a = queue.shift();
     if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${SESSION_KILL_MS / 60_000}; the next run goes on`); break; }
@@ -258,33 +259,37 @@ try {
     let listed = null;
     // How good a lane must be now. The other agent's sessions need the same lane and the same hours.
     for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
-    const patience = () => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: usualLane(lanes.hours), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }));
+    const patience = (sure = 0) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: Math.max(usualLane(lanes.hours), sure), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }));
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
     const kept = promiseKept(j); const refused = plainRefusals(j);
+    // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
+    const sizeOf = (minMilli) => sizeSession({ escrow: all, reach, minMilli, grown, openMilli: plan.openMilli });
     const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
     // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
     // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
-      let last = ''; let goal = 0; const lane = (m) => `${m.miner} ${m.via}`;
+      let last = ''; let goal = 0; let sure = 0; const lane = (m) => `${m.miner} ${m.via}`;
       for (let t = 1; ; t++) {
         const final = check || t >= SPEND_POLICY.laneTries;
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
-          const askable = (m) => Date.now() - (refusedAt.get(lane(m)) ?? 0) >= 120_000;
-          const open = bestLanes(body, far, avoid, about()).filter(askable); const [top] = bestLanes(body, far, avoid, { ...about(), busy: true });
+          const askable = (m) => Date.now() - Math.max(refusedAt.get(lane(m)) ?? 0, full.get(m.miner) ?? 0) >= 120_000;
+          const open = bestLanes(body, far, avoid, { ...about(), sizeOf }).filter(askable);
+          const every = bestLanes(body, far, avoid, { ...about(), sizeOf, busy: true }); const [top] = every;
+          sure = sureLane(every, kept)?.value ?? 0;
           // The hour's best is noted whatever our balance reaches.
           const hour = new Date().toISOString().slice(0, 13); const seen = bestLanes(body, SPEND_POLICY.farMilli, avoid, { ...about(), forceEscrow: SPEND_POLICY.farMilli }).find(askable);
           if (seen && !(lanes.hours[hour] >= seen.value)) { lanes.hours[hour] = Math.round(seen.value); keepLanes(); }
           // The usual may be out of reach by now: the list changed, or a miner turned out not to take us.
-          goal = top ? Math.min(patience().goal, 0.9 * top.value) : 0;
+          goal = top ? Math.min(patience(sure).goal, 0.9 * top.value) : 0;
           const good = (m) => (goal > 0 ? m.value >= goal : final || m.value >= top.value * SPEND_POLICY.laneShare);
           const name = (x) => `${laneName(x)} ${(x.load.gn / 1e6).toFixed(1)}M G_n for ${x.floor} FLOP`;
           const ask = async (l) => { const o = await signedOffer(l, far); if (!o.ok) refusedAt.set(lane(l), Date.now()); return o; };
-          const { best: m, why: refused } = await laneByOffer(open.filter(good), ask, { ...about(), most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
+          const { best: m, why: refused } = await laneByOffer(open.filter(good), ask, { ...about(), sizeOf, most: final ? SPEND_POLICY.lastLaneOffers : SPEND_POLICY.laneOffers });
           if (m && good(m)) {
             console.log(`${a}: best lane ${name(m)}, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read${lane(m) === lane(top) ? '' : ` (first on the list: ${name(top)})`}${refused ? `; ${refused}` : ''}`);
             return { best: true, miner: m.miner, endpoint: m.endpoint, model: m.model, via: m.via, operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
@@ -297,7 +302,7 @@ try {
         await new Promise((ok) => setTimeout(ok, SPEND_POLICY.lanePollMs));
       }
       const m = (x) => `${(x / 1e6).toFixed(2)}M`;
-      if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, usual ${m(usualLane(lanes.hours))}, up to ${Math.round(patience().budgetMs / 60_000)} min of patience a session` };
+      if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, usual ${m(Math.max(usualLane(lanes.hours), sure))}, up to ${Math.round(patience(sure).budgetMs / 60_000)} min of patience a session` };
       why.push(`tensormesh list: ${last}`);
       return null;
     };
@@ -375,7 +380,7 @@ try {
     const pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
     if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); waiting(a, true); continue; }
-    waiting(a, false);
+    const waited = lanes.since[a]; waiting(a, false);
     // How many turns of how much text: by the miner's offer, cautious without one.
     const load = pick.load ?? sessionLoad(null, about());
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
@@ -424,7 +429,13 @@ try {
     if (r.status !== 0) {
       // Nothing was submitted, nothing was paid: another miner is asked at once (the same one again when
       // the crowded chain, not the miner, was the reason).
-      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) { again[a] = (again[a] ?? 0) + 1; if (!/was not included/.test(`${r.stdout ?? ''}`)) noOpen.add(pick.miner); queue.unshift(a); continue; }
+      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) {
+        again[a] = (again[a] ?? 0) + 1;
+        // Full on chain: the wait for a good lane goes on, with the time it has taken so far.
+        if (/no room on chain/.test(out.join(' '))) { full.set(pick.miner, Date.now()); waiting(a, true, waited); }
+        else if (!/was not included/.test(`${r.stdout ?? ''}`)) noOpen.add(pick.miner);
+        queue.unshift(a); continue;
+      }
       exit = 2; break;
     }
     ran[a] = (ran[a] ?? 0) + 1;
