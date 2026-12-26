@@ -167,6 +167,36 @@ test('a miner whose answer to our open took long to land gets as long for the se
   assert.ok(ask(523n, 2200n).go); assert.match(ask(523n, 2300n).stop, /the window leaves no room/); assert.ok(ask(0n, 2700n).go); assert.ok(roomLeft({ channel: c, aggregateGn: 0n, landing: 523n }) < roomLeft({ channel: c, aggregateGn: 0n }));
 });
 
+test('a call of ours that no block took is signed again, an offer only while it lasts (2026-12-26, two opens in a row)', async () => {
+  const id = `0x${'ab'.repeat(32)}`; const lines = [];
+  // ends: how each try ends: 'dead' (its life is over, nothing was paid), 'lost' (nobody knows), or it lands.
+  const run = async (call, ends, arg, o = {}) => {
+    let dead = null; let sent = 0; const send = async () => { const e = ends[sent++]; dead = e === 'dead' ? { death: 100 + 20 * sent } : null; if (e) throw new Error(`outcome unconfirmed (${e})`); return { channelId: id }; };
+    const rt = tuneRuntime(plainRuntime({ chain: { forceOpen: send, openChannelWithOffer: send, forceSettle: send, timeout: send, expireForceOpen: send } }), { notTaken: () => dead, log: (l) => lines.push(l), ...o });
+    const r = await rt.chain[call](arg).then(() => 'landed', (e) => e.message); return [r, sent];
+  };
+  assert.deepEqual(await run('forceOpen', ['dead', 'dead', null], {}), ['landed', 3]); assert.equal(lines.filter((l) => /signed again/.test(l)).length, 2); assert.equal(openedId(lines.at(-1)), id);
+  assert.deepEqual(await run('forceOpen', Array(9).fill('dead'), {}), ['outcome unconfirmed (dead)', 6]);
+  assert.deepEqual(await run('forceOpen', ['lost', null], {}), ['outcome unconfirmed (lost)', 1], 'it may still land: never a second one');
+  assert.deepEqual(await run('forceOpen', ['dead', 'lost', null], {}), ['outcome unconfirmed (lost)', 2]);
+  for (const call of ['timeout', 'expireForceOpen']) assert.deepEqual(await run(call, ['dead', null], id), ['landed', 2]);
+  // The offer ends at block 150: the first life was over at 120, a second fits (144), a third (164) does not.
+  assert.deepEqual(await run('openChannelWithOffer', ['dead', null], { offer: { expiry: 150n } }), ['landed', 2]); assert.equal(openedId(lines.at(-1)), id);
+  assert.deepEqual(await run('openChannelWithOffer', ['dead', 'dead', null], { offer: { expiry: 150n } }), ['outcome unconfirmed (dead)', 2]);
+  assert.deepEqual(await run('openChannelWithOffer', ['dead', null], { offer: {} }), ['outcome unconfirmed (dead)', 1]);
+});
+
+test('runExtraTurns ends sooner when the miner was slow to answer our open', async () => {
+  const run = async (landing) => {
+    let block = 1000n; let turns = 1; let gn = 0n; const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2000n, snapshotCap: 30_000n, currentCap: 30_000n, escrow: 10n ** 19n });
+    const chatTurn = async (_r, check) => { const r = { gN: 1_300_000n, promptTokens: 30_000n }; check?.(r); block += 40n; turns++; gn += r.gN; return r; };
+    const why = await runExtraTurns({ session: { turnsVerified: () => turns, aggregateGn: () => gn }, chatTurn, request: {}, first: { gN: 1_300_000n, promptTokens: 30_000n }, firstTokens: 30_000, firstSeconds: 60, snapshot: async () => ({ block, channel: c, landing }), pause: async (n) => { block += BigInt(Math.ceil(n)); }, basePerTurn: 0n, maxTurns: 90,
+      work: { next: () => ({ prompt: 'x', tokens: 30_000 }), done: () => {}, release: () => {} }, now: () => Number(block) * 2000 });
+    assert.match(why, /the window leaves no room/); return Number(block);
+  };
+  const [quick, slow] = [await run(0n), await run(500n)]; assert.ok(quick > 2600 && quick <= 2760, String(quick)); assert.ok(slow <= 2250 && slow > 2050, String(slow));
+});
+
 const closingRun = (o) => {
   let t = 0; let block = 2000n;
   const rt = tuneRuntime(plainRuntime({ snapshot: async () => { if (o.blind?.(block)) { block++; throw new Error('RPC HTTP 502'); } const s = o.state(block); return { block: block++, channel: channel({ state: s, openedAt: 1003n }) }; } }),
@@ -369,10 +399,7 @@ test('a session on the SDK itself: nothing unread left means fewer turns', { ski
 });
 
 test('quickSigner: our calls carry a tip and die before the offer does (2026-12-23, 1.17 FLOP lost)', async () => {
-  const { marketTip, quickSigner } = await import('../chain/session-runtime.mjs'); const F = 10n ** 18n;
-  assert.equal(marketTip([]), F * 3n / 100n); assert.equal(marketTip(Array(5000).fill(F)), F * 3n / 20n);
-  assert.equal(marketTip([...Array(600).fill(F / 5n), ...Array(900).fill(F / 20n)]), F / 20n, '600 offer more, the rest as much');
-  assert.equal(marketTip([...Array(599).fill(F), 0n]), F * 3n / 100n, 'a short queue needs no more than the least');
+  const { quickSigner } = await import('../chain/session-runtime.mjs'); const F = 10n ** 18n;
   const world = ({ usedAt = Infinity, finalizedAt = Infinity, lagging = null } = {}) => {
     const w = { best: 100, signed: null, sent: 0, stopped: 0, reports: [] }; const num = (n) => ({ number: { toNumber: () => n }, parentHash: n - 1 });
     w.api = { registry: { createType: (_t, o) => o }, rpc: { author: { pendingExtrinsics: async () => [{ isSigned: true, tip: { toBigInt: () => 5n } }] }, chain: { getFinalizedHead: async () => w.best - 4, getHeader: async (h) => num(h ?? (lagging?.shift() ?? w.best)) } },
@@ -382,9 +409,11 @@ test('quickSigner: our calls carry a tip and die before the offer does (2026-12-
     w.sleep = async () => { w.best += 3; if (w.best - 4 >= finalizedAt) w.land(); await new Promise((r) => setImmediate(r)); };
     w.quick = quickSigner(w.api, { address: 'us' }, { sleep: w.sleep }); return w;
   };
-  const lost = world(); const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: { current: 96, period: 32 }, blockHash: 96, tip: F * 3n / 100n }, 'signed on the finalized block');
+  const lost = world(); const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: { current: 96, period: 32 }, blockHash: 96, tip: F * 8n / 100n }, 'signed on the finalized block');
   const end = await new Promise((r) => { tx.send(r); }); assert.equal(end.status.type, 'Invalid'); assert.equal(end.status.isInvalid, true);
   assert.equal(lost.quick.dead.death, 128); assert.ok(lost.best - 4 >= 128, 'only once the finalized chain is past its life'); assert.equal(lost.sent, 1);
+  // Signed again: the same nonce (a node may still count the dead call), and from the third on a higher tip.
+  for (const tip of [8n, 16n, 32n, 32n]) { const t = await lost.quick(lost.tx); assert.equal(lost.signed.nonce, 7); assert.equal(lost.signed.tip, F * tip / 100n); await new Promise((r) => { t.send(r); }); assert.equal(lost.quick.dead.nonce, 7); }
   // 2026-12-25, 0xbeb5fff4: a node 40 blocks behind answered one look; the life still starts at the block signed on.
   for (const lagging of [[60], [100, 60], [100, 100, 60, 60]]) {
     const w = world({ lagging }); const t = await w.quick(w.tx); assert.equal(w.signed.era.current, 96); await new Promise((r) => { t.send(r); });

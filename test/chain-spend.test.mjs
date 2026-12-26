@@ -1134,6 +1134,14 @@ test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 
   assert.ok(real.value < goal(null) && sure.value > goal(null)); assert.ok(goal(now - 3 * 3600_000) === 0, 'and not for ever');
 });
 
+test('cutOffRow: a session cut off with its run comes back by its own log (2026-12-26)', async () => {
+  const { cutOffRow, notTheMiner, refundCandidates } = await import('../chain/spend-lib.mjs'); const now = Date.parse('2026-12-27T06:00:00Z'); const id = `0x${'c3'.repeat(32)}`; const olderMs = 90 * 60_000;
+  const start = { at: '2026-12-27T04:00:00Z', agent: 'scribe', event: 'start', miner: 'M', maxFlop: '6780000000000000000', freeBefore: '9' }; const said = `2026-12-27T04:00:00Z scribe at https://x\n04:01:10 channel ${id} is on the chain\n04:03:00 turn 0\n`;
+  const row = cutOffRow([start], 'scribe', { olderMs, said }, now); assert.equal(row.event, 'failed'); assert.equal(row.channelId, id); assert.equal(row.miner, 'M'); assert.equal(row.maxFlop, start.maxFlop); assert.ok(notTheMiner(row)); assert.deepEqual(refundCandidates([start, row], 'scribe', {}), [id]);
+  assert.equal(cutOffRow([start], 'scribe', { olderMs, said: '' }, now).channelId, null);
+  assert.equal(cutOffRow([start], 'scribe', { olderMs, said }, Date.parse('2026-12-27T05:20:00Z')), null, 'it may still run'); assert.equal(cutOffRow([start, row], 'scribe', { olderMs, said }, now), null); assert.equal(cutOffRow([start], 'scout', { olderMs, said }, now), null); assert.equal(cutOffRow([], 'scout', { olderMs, said }, now), null);
+});
+
 test('runMinutes, runTimes: a session is as long as the Windows task and the miner allow (2026-12-26)', async () => {
   const { runMinutes, runTimes, plainTerms, bestLanes, growthPolicy } = await import('../chain/spend-lib.mjs');
   const xml = (limit) => `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task>\r\n  <Settings>\r\n    <ExecutionTimeLimit>${limit}</ExecutionTimeLimit>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n  </Settings>\r\n</Task>`;

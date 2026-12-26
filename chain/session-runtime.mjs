@@ -4,6 +4,8 @@
  *
  * What each part answers, from the journal of 2026-12-19..22 (88 settled, 47 failed):
  * - forceOpen: the SDK opens for one turn; the channel gets maxTurns (multi-turn.mjs uses them).
+ * - a call of ours that no block took in its short life (quickSigner) is signed again. 2026-12-26 21:06
+ *   and 21:13 UTC two opens at edge-58 ended that way, and each time the search for a miner began anew.
  * - forceSettle: never sent. tensormesh channels need TOPLOC evidence, so it failed five times and
  *   burned ~1.3 FLOP more than waiting for the refund; elsewhere it locks the escrow for 12 days
  *   without a voucher (2026-12-14, 28.4 FLOP).
@@ -36,14 +38,28 @@ const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
-  redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000
+  redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000,
+  notTaken = () => null, landTries = 6, offerRoom = 24
 } = {}) {
+  // notTaken: quickSigner's dead, set only when the call was not included and never can be: nothing was
+  // paid and there is no second one. until: the last block its content is good for (an offer's expiry);
+  // offerRoom: how many blocks after the old life the new one is over.
+  const landed = async (send, until = null) => {
+    for (let i = 1; ; i++) {
+      try { return await send(); } catch (err) {
+        const dead = notTaken();
+        if (!dead || i >= landTries || (until !== null && dead.death + offerRoom > Number(until))) throw err;
+        log(`no block took our call before ${dead.death}; signed again (${i + 1} of ${landTries})`);
+      }
+    }
+  };
   // The channel is named as soon as it exists: whoever has to end this session knows which one to look
   // after (spend-lib openedId).
   const named = (r) => { if (r?.channelId) log(`channel ${hex(r.channelId)} is on the chain`); return r; };
   const forceOpen = rt.chain.forceOpen.bind(rt.chain); const offerOpen = rt.chain.openChannelWithOffer?.bind(rt.chain);
-  rt.chain.forceOpen = async (open) => named(await forceOpen({ ...open, maxTurns }));
-  if (offerOpen) rt.chain.openChannelWithOffer = async (...a) => named(await offerOpen(...a));
+  rt.chain.forceOpen = async (open) => named(await landed(() => forceOpen({ ...open, maxTurns })));
+  if (offerOpen) rt.chain.openChannelWithOffer = async (open) => named(await landed(() => offerOpen(open), open.offer?.expiry ?? 0));
+  for (const call of ['timeout', 'expireForceOpen']) { const send = rt.chain[call]?.bind(rt.chain); if (send) rt.chain[call] = (id) => landed(() => send(id)); }
   rt.chain.forceSettle = async () => { throw new Error('force settle is off (it needs evidence only the miner has, or locks the escrow for 12 days); the escrow comes back after the window'); };
   rt.pause = () => sleep(pauseMs);
 
@@ -132,11 +148,15 @@ export function tuneRuntime(rt, {
 }
 
 const FLOP = 10n ** 18n;
-/** What our transaction offers the block author (raw FLOP): at most `ahead` of the waiting ones offer more, about three blocks of them. */
-export function marketTip(waiting, { ahead = 600, least = (3n * FLOP) / 100n, most = (3n * FLOP) / 20n } = {}) {
-  const tip = waiting.map(BigInt).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))[ahead] ?? 0n;
-  return tip < least ? least : tip > most ? most : tip;
-}
+/**
+ * What our calls offer the block author (raw FLOP). The pool ranks by the tip times how many such calls fit
+ * into a block, and that number ends at 2^64: a force open is at the top from 0.044 FLOP, an open on an
+ * offer from 0.060, a refund from 0.071 (weights of runtime 1014058). Among those at the top the call
+ * whose life ends first goes first, whatever it pays. 2026-12-26 21:15 UTC, full blocks, 3,397 calls whose
+ * life ended within a minute: 84% got in of those that offered 0.05 to 0.1 FLOP, 83% of those above 0.3, all
+ * of them in the last three blocks of their life. Until then we offered up to 0.15 and lived 32 blocks.
+ */
+const TOP_TIP = (8n * FLOP) / 100n;
 
 /** The block a call is signed on (its life starts there): the freshest that several looks find. */
 export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
@@ -158,8 +178,10 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
  * neither. 2026-12-23 08:50 UTC: 1,600 transactions waited, our open without a tip was included 79
  * blocks after it was signed and 34 after the offer in it had expired: 1.17 FLOP of fee for nothing.
  * In those minutes opens with 0.02 FLOP of tip or more were in after 6 blocks (nine of ten within 18),
- * those without after 25 (54). An offer lives 50 blocks, the call now 32, so it cannot outlive the
- * offer, and one that was not included costs nothing.
+ * those without after 25 (54). An offer lives 50 blocks, the call 32 or fewer (era), so it cannot outlive
+ * the offer, and one that was not included costs nothing. In full blocks a call goes in at the end of its
+ * life (TOP_TIP), so a shorter one is in sooner and far from the SDK's own limit of two minutes, after
+ * which it gives up a channel that did open (2026-12-26 14:22 UTC, 0x61e83b7c, 2.4 FLOP).
  *
  * The result is the SDK submitter's prepareSigned hook; .dead is set when a call was not included in
  * its life: the finalized chain is past it and the account's nonce is unused.
@@ -169,15 +191,17 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
  * after the signature. The open was called dead, then included 43 blocks later: 6.66 FLOP in a channel
  * nobody knew of (0xbeb5fff4).
  */
-export function quickSigner(api, signer, { era = 32, tips = {}, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
+export function quickSigner(api, signer, { era = 32, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
+  let missed = 0;
   const prepare = async (tx) => {
-    prepare.dead = null;
-    const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.filter((x) => x.isSigned).map((x) => x.tip.toBigInt()), () => []);
-    const tip = marketTip(waiting, tips);
+    // The top moves with a runtime's weights: after two calls that were not taken the next offers twice as much.
+    const last = prepare.dead; prepare.dead = null; if (last) missed++;
+    const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.length, () => 'unknown');
+    const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - 1, 0), 2));
     const born = await signingBlock(api);
-    await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip });
+    await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip, ...(last ? { nonce: last.nonce } : {}) });
     const death = tx.era.asMortalEra.death(born.number); const nonce = tx.nonce.toNumber();
-    log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP (${waiting.length} transactions waiting), good until block ${death}`);
+    log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP (${waiting} transactions waiting), good until block ${death}`);
     const send = tx.send.bind(tx);
     tx.send = async (report) => {
       let over = false;
@@ -192,7 +216,7 @@ export function quickSigner(api, signer, { era = 32, tips = {}, everyMs = 3000, 
             if (over || (await api.rpc.chain.getHeader(head)).number.toNumber() < death) continue;
             const used = (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
             if (over || used) return; // included: the watch above brings its outcome
-            over = true; prepare.dead = { death, tip };
+            over = true; prepare.dead = { death, tip, nonce };
             report({ status: { isInvalid: true, type: 'Invalid' }, txHash: tx.hash });
           } catch { /* asked again */ }
         }

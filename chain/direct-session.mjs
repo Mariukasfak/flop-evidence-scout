@@ -69,7 +69,10 @@ if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 
 // --prompt-file: auto-spend's prompt outgrows the Windows command line (32,767 chars) as the
 // journal grows (14,917 chars on 2026-12-17, ~170 more per settle), so it comes as a file.
 const promptFile = opt('prompt-file');
-const say = (line) => console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
+// Our caller gets the output only when we are done; the log says it meanwhile, and after a restart of the
+// computer which channel was open (spend-lib cutOffRow).
+const sessionLog = path.join(DATA, 'data/local', `session-${agent}.log`);
+const say = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); try { fs.appendFileSync(sessionLog, `${l}\n`); } catch { /* only for looking */ } };
 const maxTurns = Number(opt('max-turns', '1'));
 if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
 const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 38_000) { console.log(`--${name} must be 1000..38000`); process.exit(1); } return n; };
@@ -128,6 +131,7 @@ try { feeMult = Number((await api.query.transactionPayment.nextFeeMultiplier()).
 if (maxFeeMult !== undefined && !(feeMult !== null && feeMult <= maxFeeMult)) { console.log(`chain fee multiplier ${feeMult ?? 'unknown'} is above the allowed ${maxFeeMult}: nothing signed`); await api.disconnect(); process.exit(1); }
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
 log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
+try { fs.writeFileSync(sessionLog, `${new Date().toISOString()} ${agent} at ${endpoint}\n`); } catch { /* only for looking */ }
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
 const turns = []; let ended = null; let firstDone = false; let rate = null; // G_n a block the channel may settle
@@ -164,10 +168,10 @@ try {
   const { createDirectSessionRuntime } = await import(new URL('./node_modules/@flop-labs/sdk/dist/compute-channel/direct-session-chain.js', import.meta.url).href);
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
-    maxTurns, log: say, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
+    maxTurns, log: say, notTaken: () => quick?.dead ?? null, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
   });
-  quick = quickSigner(api, signer, { log: say }); rt.chain.chain.prepareSigned = quick;
+  quick = quickSigner(api, signer, { era: 16, log: say }); rt.chain.chain.prepareSigned = quick;
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
   installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);

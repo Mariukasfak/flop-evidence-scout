@@ -753,12 +753,22 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = D
 }
 
 /**
+ * The same for a session that was cut off together with its run (the computer restarted: 2026-12-10, 12-11,
+ * 12-21): its start is older than a session can last. said: the session's own log.
+ */
+export function cutOffRow(journal, agent, { olderMs, said }, now = Date.now()) {
+  const start = journal.filter((e) => e.agent === agent).at(-1);
+  if (start?.event !== 'start' || !(now - Date.parse(start.at) >= olderMs)) return null;
+  return { at: new Date(now).toISOString(), agent, miner: start.miner, maxFlop: start.maxFlop, event: 'failed', error: 'direct-session was cut off with its run, without a result', channelId: openedId(said), freeAfter: null };
+}
+
+/**
  * A failure that says nothing about the miner a session on its signed offer would meet: the outcome
  * of our own open was lost on the way, the RPC node's socket dropped, or a force open was not
  * acknowledged (an offer needs no acknowledgement). 2026-12-21..23: 14 of 32 failures were of this
  * kind and kept six miners out for a day each, edge-11 among them, one of the two best lanes then.
  */
-export const notTheMiner = (e) => /open (?:submission )?outcome unknown|miner acknowledgement timed out|WebSocket is not connected/.test(String(e?.error))
+export const notTheMiner = (e) => /open (?:submission )?outcome unknown|miner acknowledgement timed out|WebSocket is not connected|was cut off with its run/.test(String(e?.error))
   || /^disconnected from wss?:/.test(String(e?.causes?.[0]));
 
 /**
@@ -954,7 +964,8 @@ export function plainTerms(m, time = {}) {
   const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
   if ([base, each, most, blocks, one].includes(null)) return null;
   const two = places > 14 && most >= 60 && 2 * Number(m?.capacity_free_slots) >= places;
-  const row = { ...m, maxTurns: most, maxDurationBlocks: blocks, session_gflops: one * (two ? 2 : 1) };
+  // direct-session asks for at most 3,600 blocks.
+  const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * (two ? 2 : 1) };
   const load = sessionLoad(row, time);
   const turns = two || places === 10 ? load.turns : Math.min(load.turns, Math.max(20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
   return { ...row, maxTurns: turns, minEscrowFlop: (Math.ceil(Math.round((base + each * turns) * 1e6) / 1000) / 1000).toFixed(3) };

@@ -44,7 +44,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -75,9 +75,11 @@ const RUN_STARTED = Date.now();
 const taskXml = () => spawnSync('schtasks', ['/query', '/tn', 'FLOP-auto-spend', '/xml'], { encoding: 'utf8', timeout: 20_000, windowsHide: true }).stdout;
 const { runMs: RUN_MS, killMs: SESSION_KILL_MS, startMs: START_MS, lockMs: LOCK_MS } = runTimes(Number(process.env.FLOP_RUN_MINUTES) || runMinutes(taskXml()));
 const lockFile = path.join(DATA, 'data/local', 'auto-spend.lock');
+// After a restart of the computer nobody holds the lock any more, whatever its age.
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
 try {
   const held = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-  if (Date.now() - Date.parse(held.at) < LOCK_MS) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
+  if (alive(held.pid) && Date.now() - Date.parse(held.at) < LOCK_MS) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
 } catch { /* no lock */ }
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
@@ -151,6 +153,13 @@ try {
       }
     } finally { await api.disconnect(); }
   };
+  // A session cut off with its run left a start without a result; with the channel's id in a row the look
+  // below takes the escrow back.
+  for (const a of agents) {
+    let said = ''; try { said = fs.readFileSync(path.join(DATA, 'data/local', `session-${a}.log`), 'utf8'); } catch { /* none yet */ }
+    const row = check ? null : cutOffRow(journal(), a, { olderMs: LOCK_MS, said });
+    if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed (channel ${row.channelId ?? 'not known'})`); }
+  }
   // Refunds first (spend-lib REFUND_POLICY): a stuck channel of ours is refunded when its fee is
   // cheap against the escrow and the free balance can pay it; what comes back is spent below.
   // channel-timeout --auto decides on chain and says REFUND_STATUS; closed, failed and settling are remembered.
