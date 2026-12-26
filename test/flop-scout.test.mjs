@@ -644,8 +644,8 @@ describe('FLOP Scout Technocore Integration & Autonomous Engine', () => {
     assert.equal(rails.canSendMessage(body, { dedupeKey: body }).allowed, true);
     rails.recordSent(body, { dedupeKey: body });
 
-    // Still spent one millisecond short of the window.
-    rails.recentHashes.set(rails.hashContent(body), Date.now() - (windowMs - 1));
+    // Still spent a second short of the window (one millisecond could pass before the check).
+    rails.recentHashes.set(rails.hashContent(body), Date.now() - (windowMs - 1000));
     assert.equal(
       rails.canSendMessage(body, { dedupeKey: body }).allowed,
       false,

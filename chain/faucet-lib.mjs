@@ -58,11 +58,15 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
  * nothing was reserved in that case; we honour retryAfterSeconds, never less than 60 s, except for
  * `queue: "busy"` (the claim never reached the faucet): llms.txt says to wait Retry-After and repeat
  * the same request, so its own 20-30 s are kept, plus one (2026-12-26: seven hours at one try a minute).
+ * A claim taken in (202) whose receipt then answers only 502 is an unknown outcome: the same request
+ * again after a minute (llms.txt: keep the nonce, repeat it later). Until 2026-12-26 such a run ended
+ * there and the wallet waited for the next hour; the grants of 12-24 came on such repeats.
  * Also busy: a 503 whose only text is "Faucet busy; retry with the same nonce" (2026-11-30
  * 21:00 UTC, no reason or action field, so both agents gave up after one try; network#2203),
  * and gateway errors (502/503/504 or a non-JSON body, mistakes log #18). Same nonce, so safe.
  */
 export function busyRetrySeconds(status, body) {
+  if (status === 202 && body?.status === 'pending' && [202, 502, 503, 504].includes(body.lastStatus)) return 60;
   const gateway = [502, 503, 504].includes(status) && (!body || body.raw !== undefined || /busy|same nonce|retry/i.test(String(body.error ?? '')));
   const busy = body?.reason === 'faucet_busy' || (status === 503 && body?.action === 'retry_later') || gateway;
   if (!busy) return null;

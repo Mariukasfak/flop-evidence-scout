@@ -69,6 +69,11 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   assert.equal(busyRetrySeconds(503, { ...edge, retryAfterSeconds: 1 }), 20);
   assert.equal(busyRetrySeconds(503, { ...edge, retryAfterSeconds: undefined }), 60);
   assert.equal(busyRetrySeconds(503, { ...edge, queue: 'full' }), 60, 'any other queue keeps the minute');
+  // 2026-12-26 08:06 UTC, Scribe: taken in, then the receipt's page answered 502. Same nonce, in a minute.
+  const { nextClaimNonce } = await import('../chain/faucet-lib.mjs'); const lost = { status: 'pending', lastStatus: 502 };
+  assert.equal(busyRetrySeconds(202, lost), 60); assert.equal(nextClaimNonce('5', lost.reason, 10, lost.queue), '5');
+  assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus: 401 }), null);
+  assert.equal(busyRetrySeconds(502, { reason: 'transfer_failed' }), null, 'final, not repeated');
 });
 
 test('nextClaimNonce: a definite unpaid refusal signs a higher nonce, an unknown outcome keeps it', async () => {
