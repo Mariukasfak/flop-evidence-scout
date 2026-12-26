@@ -47,6 +47,13 @@ export const SPEND_POLICY = Object.freeze({
   refillCapMilli: 100_000n,  // faucet /limits rolling24HourCapFlop
   refillMultiplier: 2n,      // faucet /limits refillSpendMultiplier
   sessionLossPct: 220n,      // a settled session's overhead in % of its open fee: the open plus half a failure (~2.2 FLOP at 100x)
+  // What it really was from 2026-12-24 to 26, for the plan of a day (growthPolicy): 16 sessions at 100x
+  // cost 1.07 of the open we plan with (1.317 FLOP on an offer, 1.001 without one), one of them 3.66 FLOP.
+  sessionCostPct: 125n,
+  // The least a session carries, in open fees, while the refill is still growing to its cap (growthPolicy).
+  // One more session brings its G_n once and costs its fees twice in the next grant, FLOP that settle
+  // G_n and grow again the day after: it pays from about 4 x its fees.
+  growFeeRatio: 4n,
   // A miner's own minimum may raise a session to twice the planned size, never less than this
   // (sessionCeiling); a dearer lane is passed over and the next one asked.
   // 2026-12-23: 12000 (was 5000). Overnight every listed miner went to 8 FLOP or more (43 of 60 edges
@@ -340,16 +347,17 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
 }
 
 /**
- * How large should this agent's next session be, so that its next refill grows to the faucet's cap?
+ * How large should this agent's next session be, so that its FLOP settle the most G_n over the days?
  * The refill pays refillMultiplier x the escrow settled since the last grant, at least 10 and at
  * most 100 FLOP in 24 h. Grants 2026-12-13..21 against the escrow settled before them: 12 -> 24,
- * 5.75 -> 11, 10.9 -> 21, 26.2 -> 52, 36.9 -> 77, 46.8 -> 90. G_n does not follow the escrow, so
- * up to the cap a FLOP of escrow comes back double while an extra session costs about sessionLoss x its
- * open fee (the open plus its share of failed sessions). Scout stood at 10 FLOP a day for a week
- * with 1.86 FLOP sessions; Scribe reached 90.
- *   need = what still has to settle for a full refill; sessions = what the rest of the balance
- *   pays for beside it, at most what fits in the time left until the next claim (sessionLaneMs
- *   each); the escrow is need / sessions, up to capMilli.
+ * 5.75 -> 11, 10.9 -> 21, 26.2 -> 52, 36.9 -> 77, 46.8 -> 90. G_n does not follow the escrow, so a
+ * session carries its miner's minimum (sessionEscrow), the last one all that is left, and more only when
+ *   the hours until the next claim hold too few sessions (sessionLaneMs each) for what still has to
+ *   settle for a full refill (need), or for all there is: that is then shared among them;
+ *   the refill cannot be full: a session's fees are missing twice in the next grant, so it carries at
+ *   least growFeeRatio x its open. Scout stood at 10 FLOP a day for a week with 1.86 FLOP sessions.
+ * Until 2026-12-26 a balance too small for the full refill went out 12 FLOP at a time: Scout's 32.6 in two
+ * sessions of 40.6M G_n, 48 for the next day and 5.9 idle. Four of 6.6 settle 162M and bring 54 to 55.
  * Before the first settle of a grant at most half goes into one session: a forced settlement locks
  * its escrow for 10 days, and without a settle the next claim is refused.
  * Returns the policy for sessionEscrow, or the given one when the grant time is unknown.
@@ -366,11 +374,11 @@ export function growthPolicy({ claimState, journal, agent, free, plan, now = Dat
   // A full refill is earned: escrow buys nothing more, sessions do.
   if (need <= 0n) return { ...policy, sessionMilli: policy.minEscrowMilli, sessionFeeRatio: 0n, needMilli: 0n };
   const spendable = BigInt(free) / MILLI - plan.reserveMilli;
-  const loss = plan.openMilli * policy.sessionLossPct / 100n;
-  const paid = loss > 0n ? (spendable - need) / loss : 0n;
   const fit = BigInt(Math.max(2, Math.floor((funded + policy.refillEveryMs - now) / policy.sessionLaneMs)));
-  const sessions = paid < fit ? paid : fit;
-  let target = sessions >= 1n ? need / sessions : policy.capMilli;
+  // What is there for escrow when every hour left has its session.
+  const room = spendable - fit * plan.openMilli * policy.sessionCostPct / 100n;
+  const least = policy.growFeeRatio * plan.openMilli;
+  let target = room >= need ? need / fit : (room / fit > least ? room / fit : least);
   if (settled === 0n && target > (spendable - plan.openMilli) / 2n) target = (spendable - plan.openMilli) / 2n;
   if (target > policy.capMilli) target = policy.capMilli;
   return { ...policy, needMilli: need, ...(target > policy.sessionMilli ? { sessionMilli: target } : {}) };

@@ -802,14 +802,15 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
     const escrow = escrowMilli(F(free), SPEND_POLICY, p.reserveMilli);
     return sessionEscrow(escrow, 300n, growthPolicy({ claimState, journal, agent, free: F(free), plan: p, now }), p.openMilli);
   };
-  // Scribe, 83.4 free, 1.86 settled since a 90 FLOP grant: about 15 sessions of 3.2 instead of 21 of 1.86
+  // Scribe, 83.4 free, 1.86 settled since a 90 FLOP grant: the 48.1 that are missing in the 21 sessions the
+  // hours hold (15 of 3.2 until 2026-12-26, when a session's fees were taken for twice what they are)
   const e = size('scribe', 83.4, [{ ...settle('scribe', 1.86), at: '2026-12-21T10:37:49Z' }]);
-  assert.ok(e > 2800n && e < 3600n, `${e}`);
-  // Scout, 12.4 free: half before the first settle, the rest after it
-  assert.equal(size('scout', 12.4, []), 4442n);
+  assert.equal(e, 48_140n / 21n); assert.ok(83_400n - 21n * (e + 1_001n) > 0n, 'all 21 are paid for');
+  // Scout, 12.4 free, no full refill in reach: four open fees a session, the rest after it
+  assert.equal(size('scout', 12.4, []), 3720n);
   assert.equal(size('scout', 7.0, [settle('scout', 4.4)]), 4415n);
   // rows before the grant do not count
-  assert.equal(size('scout', 12.4, [{ ...settle('scout', 40), at: '2026-12-21T01:00:00Z' }]), 4442n);
+  assert.equal(size('scout', 12.4, [{ ...settle('scout', 40), at: '2026-12-21T01:00:00Z' }]), 3720n);
   // a full refill earned: the smallest sessions, whatever the fee
   assert.equal(size('scribe', 40, [settle('scribe', 50.5)]), 600n);
   // cheap fees: small sessions reach the cap by number, as many as the hours left hold
@@ -820,8 +821,8 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   const hours = (h) => Date.parse('2026-12-22T09:45:21Z') - h * 3600_000;
   assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(20)), 2744n);
   assert.equal(size('scribe', 90, [settle('scribe', 0.6)], cheap, hours(5)), 12000n);
-  // never above the cap, unknown grant: the old size
-  assert.equal(size('scribe', 45, [settle('scribe', 1)]), 12000n);
+  // a full refill out of reach: four open fees (12 FLOP until 2026-12-26); unknown grant: the old size
+  assert.equal(size('scribe', 45, [settle('scribe', 1)]), 3720n);
   assert.equal(growthPolicy({ claimState: {}, journal: [], agent: 'scout', free: F(12), plan }), SPEND_POLICY);
 });
 
@@ -867,13 +868,13 @@ test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one
   const now = Date.parse('2026-12-23T11:10:00Z'); const claimState = { scribe: { lastFundedAt: '2026-12-23T11:00:00Z' }, scout: { lastFundedAt: '2026-12-23T11:00:00Z' } };
   const plan = feePlan(100, SPEND_POLICY, { via: 'offer' });
   // As auto-spend asks: what one session may take (reach) and all that is there (up to farMilli).
-  const day = (agent, balance, minMilli) => {
+  const day = (agent, balance, minMilli, fee = plan.openMilli) => {
     const journal = []; const parts = []; let free = balance;
     for (;;) {
       const f = free * MILLI; const escrow = escrowMilli(f, SPEND_POLICY, plan.reserveMilli); if (escrow === null || escrow < minMilli) return { parts, left: free };
       const grown = growthPolicy({ claimState, journal, agent, free: f, plan, now }); const ceiling = sessionCeiling(grown);
       const part = sizeSession({ escrow: escrowMilli(f, { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli), reach: escrow < ceiling ? escrow : ceiling, minMilli, grown, openMilli: plan.openMilli });
-      parts.push(Number(part)); free -= part + plan.openMilli;
+      parts.push(Number(part)); free -= part + fee;
       journal.push({ agent, event: 'settled', at: '2026-12-23T11:05:00Z', maxFlop: String(part * MILLI), minerPaid: String(part * MILLI) });
     }
   };
@@ -884,6 +885,22 @@ test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one
   assert.deepEqual(day('scout', 15_106n, 6000n).parts, [12000]);
   // From 17 FLOP on two sessions fit.
   const two = day('scout', 20_000n, 6000n).parts; assert.equal(two.length, 2); assert.ok(two[0] + two[1] > 14_500, `${two}`);
+  // 2026-12-26: 32.6 FLOP would have gone out as 12 + 12 with 5.9 idle, 55 as four of 12. A session settles
+  // the same G_n whatever its escrow, so they go in more of them, for about the same refill.
+  const sum = (x) => x.reduce((n, y) => n + y, 0); const check = (parts, n, least) => { assert.equal(parts.length, n, `${parts}`); assert.ok(sum(parts) > least, `${parts}`); };
+  check(day('scout', 32_572n, 6600n, 1001n).parts, 4, 26_000); // without an offer, whose open is cheaper
+  check(day('scout', 32_572n, 4000n).parts, 5, 24_000); check(day('scout', 55_000n, 4000n).parts, 8, 43_000);
+  assert.ok(day('scout', 55_000n, 4000n).parts.slice(0, -1).every((x) => x === 4920), 'four open fees, so that the refill still grows');
+});
+
+test('growthPolicy: few hours before the claim a session carries its share of all that is left (2026-12-26)', async () => {
+  const { growthPolicy } = await import('../chain/spend-lib.mjs'); const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const funded = Date.parse('2026-12-26T12:00:00Z');
+  const size = (free, hoursLeft) => growthPolicy({ claimState: { scout: { lastFundedAt: new Date(funded).toISOString() } }, journal: [], agent: 'scout', free: free * MILLI, plan, now: funded + (24 - hoursLeft) * 3600_000 }).sessionMilli;
+  assert.equal(size(32_572n, 24), 4920n); assert.equal(size(32_572n, 10), 4920n);
+  const late = size(32_572n, 4); assert.ok(late > 8000n && late < 8800n, `${late}: three sessions`);
+  assert.equal(size(101_644n, 4), 12_000n, 'three sessions cannot settle 50: the cap'); assert.ok(size(101_644n, 24) < 2500n, 'a full refill is reached by number');
+  // The sizes never jump up as the balance grows past what a full refill needs.
+  let last = 0n; for (let free = 20_000n; free <= 110_000n; free += 1000n) { const s = size(free, 24); assert.ok(s <= 4920n, `${free}: ${s}`); last = s; } assert.ok(last < 2500n);
 });
 
 test('worthOpening: a small session with a left-over balance waits for the next grant (2026-12-23, Scout)', async () => {
@@ -1096,10 +1113,10 @@ test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 
   const now = Date.parse('2026-12-25T01:01:20Z'); const free = 19_692_224_000_000_000_000n; const plan = feePlan(100, SPEND_POLICY, { via: 'offer' });
   const claimState = { scout: { result: 'funded', lastFundedAt: '2026-12-25T01:01:04Z' } }; const grown = growthPolicy({ claimState, journal: [], agent: 'scout', free, plan, now });
   const sizeOf = (minMilli) => sizeSession({ escrow: escrowMilli(free, { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli }, plan.reserveMilli), reach: 12_000n, minMilli, grown, openMilli: plan.openMilli });
-  assert.equal(sizeOf(4000n), 7787n);
+  assert.equal(sizeOf(4000n), 4920n, '7787 on that day, four open fees since 12-26');
   const about = { blockSeconds: 1.7, openMilli: 1230n, forceMilli: 930n, known: new Set([M58]) }; const of = (l) => l.find((x) => x.miner === M77 && x.via === 'offer');
   const cheap = of(bestLanes(body, 16_800n, new Set(), about)); const real = of(bestLanes(body, 16_800n, new Set(), { ...about, sizeOf }));
-  assert.ok(Math.abs(cheap.value * (4 + 2.706) - real.value * (7.787 + 2.706)) < 1, 'the same G_n over what really goes out');
+  assert.ok(Math.abs(cheap.value * (4 + 2.706) - real.value * (4.92 + 2.706)) < 1, 'the same G_n over what really goes out');
   // A minimum above what we plan is paid as it is.
   const at = (o) => bestLanes(LIST, 30_000n, new Set(), { ...about, ...o }).find((x) => x.miner === M58 && x.via === 'force').value;
   assert.equal(at({ sizeOf: () => 2000n }), at({}));
