@@ -58,7 +58,7 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
  * nothing was reserved in that case; we honour retryAfterSeconds, never less than 60 s, except for
  * `queue: "busy"` (the claim never reached the faucet): llms.txt says to wait Retry-After and repeat
  * the same request, so its own 20-30 s are kept, plus one (2026-12-26: seven hours at one try a minute).
- * A claim taken in (202) whose receipt then answers only 502 is an unknown outcome: the same request
+ * A claim taken in (202) whose receipt names no result is an unknown outcome: the same request
  * again after a minute (llms.txt: keep the nonce, repeat it later). Until 2026-12-26 such a run ended
  * there and the wallet waited for the next hour; the grants of 12-24 came on such repeats.
  * Also busy: a 503 whose only text is "Faucet busy; retry with the same nonce" (2026-11-30
@@ -66,7 +66,7 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
  * and gateway errors (502/503/504 or a non-JSON body, mistakes log #18). Same nonce, so safe.
  */
 export function busyRetrySeconds(status, body) {
-  if (status === 202 && body?.status === 'pending' && [202, 502, 503, 504].includes(body.lastStatus)) return 60;
+  if (status === 202 && body?.status === 'pending' && (body.lastStatus === null || body.lastStatus === 202 || body.lastStatus >= 500)) return 60;
   const gateway = [502, 503, 504].includes(status) && (!body || body.raw !== undefined || /busy|same nonce|retry/i.test(String(body.error ?? '')));
   const busy = body?.reason === 'faucet_busy' || (status === 503 && body?.action === 'retry_later') || gateway;
   if (!busy) return null;
@@ -106,19 +106,92 @@ export function nextClaimNonce(prevNonce, reason, now = Date.now(), queue = null
  * as the wallet has a settled session after that refusal (`lastSpendAt`): the cause is fixed, so
  * one new request follows. On 2026-11-30 both agents were refused at 03:07 / 05:14 UTC, spent at
  * 08:00 UTC, and the 24 h rest would have kept them from asking until the next morning.
+ *
+ * early: earlyRefill's answer. A paid claim's rest ends with it too, because the faucet has no
+ * cooldown for refills any more.
  */
-export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000, lastSpendAt = null) {
+export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000, lastSpendAt = null, early = null) {
   if (!prev) return { action: 'new' };
   const final = ['funded', 'refused'].includes(prev.result);
   if (final) {
     const since = Date.parse(prev.doneAt ?? prev.at);
     const spent = Date.parse(lastSpendAt ?? '');
+    if (prev.result === 'funded' && early?.ok) return { action: 'new', why: early.why };
     if (prev.result === 'refused' && prev.reason === 'agent_spend_missing' && Number.isFinite(spent) && spent > since) return { action: 'new', why: 'spent since the refusal' };
     return now - since < dayMs ? { action: 'rest', until: new Date(since + dayMs).toISOString() } : { action: 'new' };
   }
   const retryAt = Date.parse(prev.retryAt ?? '');
   if (Number.isFinite(retryAt) && now < retryAt) return { action: 'wait', until: prev.retryAt };
   return { action: 'recheck', nonce: prev.nonce };
+}
+
+/**
+ * The refill rules /limits publishes now, or null when one is missing: then nothing is asked early.
+ * The faucet's home page (read 2026-12-26): a refill is twice the escrow settled since the last
+ * grant, at least 10 FLOP, at most 100 per account in a rolling 24 h; "Qualifying refills have no
+ * address cooldown"; near the cap it pays what is left of it, down to 2; three grants a day per IP.
+ */
+export function refillRules(limits) {
+  const a = limits?.faucet?.agent ?? {};
+  const r = { cap: Number(a.rolling24HourCapFlop), times: Number(a.refillSpendMultiplier), least: Number(a.refillFlop),
+    minPaid: Number(a.minimumRefillSpendFlop), ipDay: Number(limits?.perClient?.ipGrantsPerDay) };
+  return Object.values(r).every((x) => Number.isFinite(x) && x > 0) ? r : null;
+}
+
+/** The paid claims in flop-testnet-claim.jsonl text, oldest first: { at, agent, amount in FLOP or null }. */
+export function fundedGrants(jsonl) {
+  const out = [];
+  for (const line of String(jsonl ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.result !== 'funded' || !Number.isFinite(Date.parse(e.at))) continue;
+    // Rows before 2026-12-26 hold the amount only inside the answer, cut at 600 characters.
+    const amount = Number(e.amount ?? /"amount":\s*"?([0-9.]+)/.exec(String(e.body ?? ''))?.[1]);
+    out.push({ at: e.at, agent: e.agent, amount: amount > 0 ? amount : null });
+  }
+  return out.sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
+}
+
+/**
+ * May this wallet ask again although its last grant is less than 24 h old? Until 2026-12-26 it never
+ * did: Scout stood at 10 to 18 FLOP a day for ten days, while other wallets drew four refills a day.
+ * Yes when the refill due (rules.times x the escrow settled since the last grant) is worth one of
+ * the three places a day our two wallets share: worthFlop, or any refill the allowance covers in
+ * full once the wallet cannot pay another session (emptyFlop). The last free place stays with the
+ * other wallet while that has had none. What does not fit under the 24 h cap is lost for good, so a
+ * small rest of the allowance is not asked for. The faucet decides; a 429 is waited out as it says.
+ *   log: flop-testnet-claim.jsonl text; sessions: flop-direct-sessions.jsonl text; rules: refillRules.
+ */
+export function earlyRefill({ log, sessions, agent, rules, now = Date.now(), worthFlop = 40, emptyFlop = 5 }) {
+  const no = (why) => ({ ok: false, why });
+  if (!rules) return no('the faucet does not publish its refill rules');
+  const all = fundedGrants(log);
+  const last = all.filter((g) => g.agent === agent).pop();
+  if (!last) return no('no grant yet');
+  const day = all.filter((g) => now - Date.parse(g.at) < 24 * 3600_000);
+  const mine = day.filter((g) => g.agent === agent);
+  if (mine.some((g) => g.amount === null)) return no('the amount of a grant is not known');
+  let settled = 0; let paid = 0; let free = null;
+  for (const line of String(sessions ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.agent !== agent || !(Date.parse(e.at) > Date.parse(last.at))) continue;
+    if (e.freeAfter != null && Number.isFinite(Number(e.freeAfter))) free = Number(e.freeAfter) / 1e18;
+    // minerPaid null = a forced settlement still in its challenge window
+    if (e.event !== 'settled' || e.minerPaid === null) continue;
+    const m = Number(e.minerPaid ?? 0) / 1e18;
+    settled += Number(e.maxFlop ?? 0) / 1e18 || m / 0.85; paid += m;
+  }
+  if (!(paid >= rules.minPaid)) return no('nothing settled since the last grant');
+  const due = Math.min(rules.cap, Math.max(rules.least, Math.floor(settled * rules.times)));
+  const left = rules.cap - mine.reduce((t, g) => t + g.amount, 0);
+  const pays = Math.min(due, left);
+  const text = `${settled.toFixed(2)} FLOP settled since the last grant, ${due} due, ${Math.max(left, 0)} left of ${rules.cap} in 24 h`;
+  if (day.length >= rules.ipDay) return no(`${text}; ${day.length} grants a day is all one address gets`);
+  if (day.length === mine.length && day.length >= rules.ipDay - 1) return no(`${text}; the last place of the day is the other wallet's`);
+  const empty = free !== null && free < emptyFlop;
+  if (pays >= worthFlop || (empty && left >= due)) return { ok: true, why: text, pays };
+  return no(`${text}; ${empty ? 'too little of the cap is free' : 'more to spend first'}`);
 }
 
 /**
@@ -157,20 +230,25 @@ export function lastFundedAt(jsonl, agent) {
 
 /**
  * Which agent claims first in a run: the one funded longest ago (never funded = first), ties
- * keep the given order. The faucet pays one grant per IP per 24 h (2026-12-01 03:00 UTC: Scout's
- * claim got 429 ip_cooldown "This IP funded recently" after Scribe was paid at 01:08), and both
- * wallets come free at about the same hour, so a fixed Scribe-first order would starve Scout.
+ * keep the given order. The faucet paid one grant per IP per 24 h then (2026-12-01 03:00 UTC: Scout's
+ * claim got 429 ip_cooldown "This IP funded recently" after Scribe was paid at 01:08; /limits says
+ * three since at least 12-09), so a fixed Scribe-first order would have starved Scout.
  */
 export function claimOrder(jsonl, agents = ['scribe', 'scout']) {
   const t = (a) => { const at = lastFundedAt(jsonl, a); return at ? Date.parse(at) : -Infinity; };
   return agents.map((a, i) => ({ a, i, t: t(a) })).sort((x, y) => x.t - y.t || x.i - y.i).map((x) => x.a);
 }
 
-/** When to try again after a refusal that says "later" (cooldowns), or null. */
+/**
+ * When to try again after a refusal that says "later" (cooldowns, caps), or null. The wallet's own
+ * 24 h limit names the time in details.nextEligibleAt, the shared one in details.nextFreeAt (llms.txt).
+ */
 export function retryAtFor(status, body, now = Date.now()) {
   if (status !== 429) return null;
   const s = Number(body?.retryAfterSeconds);
-  return Number.isFinite(s) && s > 0 ? new Date(now + s * 1000).toISOString() : null;
+  const named = Date.parse(body?.details?.nextEligibleAt ?? body?.details?.nextFreeAt ?? '');
+  const at = Math.max(Number.isFinite(s) && s > 0 ? now + s * 1000 : 0, Number.isFinite(named) && named > now ? named : 0);
+  return at > 0 ? new Date(at).toISOString() : null;
 }
 
 /**
@@ -179,10 +257,14 @@ export function retryAtFor(status, body, now = Date.now()) {
  * postFunding). A 202 `{status:"pending", receipt}` means the ledger reserved the grant: wait
  * Retry-After, then GET <claimPath>/status with `Authorization: Bearer <receipt>` until 200
  * (included/finalized, with txHash) or 502 transfer_failed. A 503 `queue:"busy"` while polling is
- * waited out too. Any other status-read answer, or the deadline, leaves the outcome unknown: it is
- * returned as status 202 / pending so the caller keeps the nonce and re-sends the same request
- * later (same nonce = same transaction, never a second payment). The receipt is a bearer secret:
- * it never leaves this function (not in the returned body, logs or state).
+ * waited out too. llms.txt names two final answers, so a gateway error (5xx without transfer_failed)
+ * or a lost answer to a status read says nothing about the grant, and the receipt is read again
+ * after a pause: on 2026-12-26 three claims were taken in and all three receipts dropped at their
+ * first 502, while every repeat of the claim itself met the full queue. A refused read (4xx) or
+ * the deadline leaves the outcome unknown: it is returned as status 202 / pending so the caller
+ * keeps the nonce and re-sends the same request later (same nonce = same transaction, never a
+ * second payment). The receipt is a bearer secret: it never leaves this function (not in the
+ * returned body, logs or state).
  */
 export const CLAIM_RECEIPT_RE = /^0x[0-9a-f]{32}$/;
 export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -194,7 +276,8 @@ export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = 
     return { status: res.status, body, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null };
   };
   const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return rest; };
-  const unknown = (lastStatus, error = null) => ({ status: 202, body: { status: 'pending', lastStatus }, error, pending: true });
+  let reads = 0; let lastReason = null;
+  const unknown = (lastStatus, error = null) => ({ status: 202, body: { status: 'pending', lastStatus, reads, ...(lastReason ? { lastReason } : {}) }, error, pending: true });
   let r;
   try {
     r = await read(await fetchFn(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
@@ -212,13 +295,17 @@ export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = 
       delay = r.retryAfter ? Math.min(r.retryAfter, 60) : 3;
     } else if (receipt && r.status === 503 && r.body?.queue === 'busy') {
       delay = r.retryAfter ? Math.min(r.retryAfter, 30) : 3;
+    } else if (receipt && (r.status === null || r.status >= 500) && r.body?.reason !== 'transfer_failed') {
+      delay = r.retryAfter ? Math.min(r.retryAfter, 60) : 20;
     } else break;
     if (now() + delay * 1000 >= end) return unknown(r.status);
     await sleepFn(delay * 1000);
+    reads += 1;
     try {
       r = await read(await fetchFn(`${url}/status`, { method: 'GET', redirect: 'error', cache: 'no-store',
         headers: { Authorization: `Bearer ${receipt}` }, signal: AbortSignal.timeout(requestTimeoutMs) }));
-    } catch (err) { return unknown(null, `status read: ${err.message}`); }
+      if (r.status !== 202) lastReason = String(r.body?.reason ?? r.body?.error ?? r.body?.raw ?? '').replace(/0x[0-9a-f]{32,}/gi, '0x…').slice(0, 80) || null;
+    } catch (err) { r = { status: null, body: null, retryAfter: null }; lastReason = `status read: ${err.message}`.slice(0, 80); }
   }
   if (receipt && !(r.status === 200 || (r.status === 502 && r.body?.reason === 'transfer_failed'))) return unknown(r.status);
   return { status: r.status, body: scrub(r.body), error: null, pending: false };

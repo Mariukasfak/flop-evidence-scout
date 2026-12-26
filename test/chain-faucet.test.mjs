@@ -73,6 +73,7 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   const { nextClaimNonce } = await import('../chain/faucet-lib.mjs'); const lost = { status: 'pending', lastStatus: 502 };
   assert.equal(busyRetrySeconds(202, lost), 60); assert.equal(nextClaimNonce('5', lost.reason, 10, lost.queue), '5');
   assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus: 401 }), null);
+  for (const lastStatus of [202, 520, null]) assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus }), 60, `the last look at the receipt: ${lastStatus}`);
   assert.equal(busyRetrySeconds(502, { reason: 'transfer_failed' }), null, 'final, not repeated');
 });
 
@@ -112,6 +113,65 @@ test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async
   assert.equal(retryAtFor(429, { reason: 'ip_cooldown', retryAfterSeconds: 43488 }, now), '2026-11-29T18:06:21.000Z');
   assert.equal(retryAtFor(503, { reason: 'faucet_busy', retryAfterSeconds: 60 }, now), null);
   assert.equal(retryAtFor(429, {}, now), null);
+  // llms.txt: the wallet's own limit names its time in details.nextEligibleAt, the shared one in nextFreeAt.
+  assert.equal(retryAtFor(429, { reason: 'agent_daily_cap', details: { nextEligibleAt: '2026-11-29T20:00:00Z' } }, now), '2026-11-29T20:00:00.000Z');
+  assert.equal(retryAtFor(429, { reason: 'daily_cap', retryAfterSeconds: 60, details: { nextFreeAt: '2026-11-29T07:00:00Z' } }, now), '2026-11-29T07:00:00.000Z', 'the later of the two');
+  assert.equal(retryAtFor(429, { reason: 'agent_daily_cap', details: { nextEligibleAt: 'soon' } }, now), null);
+});
+
+// What the faucet and our own files said on 2026-12-25 and 26: amounts, times and escrow are real.
+const FLOP = 1e18;
+const LIMITS = { faucet: { agent: { refillFlop: 10, rolling24HourCapFlop: 100, refillSpendMultiplier: 2, minimumRefillSpendFlop: '0.425' } }, perClient: { ipGrantsPerDay: 3 } };
+const paidRow = (at, agent, amount) => JSON.stringify({ at, agent, result: 'funded', body: `{"success":true,"amount":${amount},"tier":"agent","txHash":"0x12","rewardGuidance":"Spend Testnet FL` });
+const settledRow = (at, agent, escrow, free) => JSON.stringify({ at, agent, event: 'settled', maxFlop: String(escrow * FLOP), minerPaid: String(escrow * 0.85 * FLOP), freeAfter: String(free * FLOP) });
+
+test('earlyRefill: a spent grant is asked for again the same day, inside the limits /limits publishes', async () => {
+  const { earlyRefill, refillRules, fundedGrants, claimGate } = await import('../chain/faucet-lib.mjs');
+  const rules = refillRules(LIMITS);
+  assert.deepEqual(rules, { cap: 100, times: 2, least: 10, minPaid: 0.425, ipDay: 3 });
+  assert.equal(refillRules({ ...LIMITS, perClient: {} }), null, 'a rule that is not published any more');
+  const log = [paidRow('2026-12-25T01:01:04.723Z', 'scout', 18), paidRow('2026-12-25T07:49:43.114Z', 'scribe', 100), 'junk', '{"at":"2026-12-25T09:00:00Z","agent":"scout","result":"sent"}', ''].join('\r\n');
+  assert.deepEqual(fundedGrants(log).map((g) => [g.agent, g.amount]), [['scout', 18], ['scribe', 100]], 'the amount is read out of an answer cut short');
+  const sessions = [settledRow('2026-12-25T00:30:00Z', 'scout', 9, 1), settledRow('2026-12-25T04:00:00Z', 'scout', 7.75, 9.5), settledRow('2026-12-25T06:00:00Z', 'scout', 7.75, 1.57), settledRow('2026-12-25T07:00:00Z', 'scribe', 6, 0.5)].join('\n');
+  const at = (t, over = {}) => earlyRefill({ log, sessions, agent: 'scout', rules, now: Date.parse(t), ...over });
+  const yes = at('2026-12-25T08:00:00Z');
+  assert.equal(yes.ok, true); assert.equal(yes.pays, 31, 'twice 15.5, what was settled before the grant is not in it');
+  const paid = { result: 'funded', doneAt: '2026-12-25T01:01:04.720Z', nonce: '1' };
+  assert.equal(claimGate(paid, Date.parse('2026-12-25T08:00:00Z'), undefined, null, yes).action, 'new');
+  assert.equal(claimGate(paid, Date.parse('2026-12-25T08:00:00Z'), undefined, null, { ok: false }).action, 'rest');
+  assert.equal(claimGate({ ...paid, result: 'refused', reason: 'x' }, Date.parse('2026-12-25T08:00:00Z'), undefined, null, yes).action, 'rest', 'a refusal keeps its rest');
+  // With 9.5 FLOP still there a refill of 15 is not worth a place; 40 is.
+  const half = sessions.split('\n').slice(0, 2).join('\n');
+  assert.equal(at('2026-12-25T05:00:00Z', { sessions: half }).ok, false);
+  const big = [settledRow('2026-12-25T04:00:00Z', 'scout', 20, 30)].join('\n');
+  assert.equal(at('2026-12-25T05:00:00Z', { sessions: big }).ok, true);
+  assert.equal(at('2026-12-25T08:00:00Z', { sessions: '' }).ok, false, 'nothing settled since the grant');
+  assert.equal(at('2026-12-25T08:00:00Z', { sessions: JSON.stringify({ at: '2026-12-25T06:00:00Z', agent: 'scout', event: 'settled', maxFlop: String(9 * FLOP), minerPaid: null, freeAfter: '0' }) }).ok, false, 'a forced settlement is no spend yet');
+  assert.equal(at('2026-12-25T08:00:00Z', { rules: null }).ok, false);
+  assert.equal(at('2026-12-25T08:00:00Z', { log: '' }).ok, false);
+  assert.equal(at('2026-12-25T08:00:00Z', { log: log.replace('"amount\\":18,', '') }).ok, false, 'an unknown amount could be the whole 100');
+});
+
+test('earlyRefill: the 100 FLOP a day and the three places of one address are kept', async () => {
+  const { earlyRefill, refillRules } = await import('../chain/faucet-lib.mjs');
+  const rules = refillRules(LIMITS);
+  const ask = (grants, sessions, agent, t) => earlyRefill({ log: grants.map((g) => paidRow(...g)).join('\n'), sessions: sessions.map((s) => settledRow(...s)).join('\n'), agent, rules, now: Date.parse(t) });
+  // Scribe drew 100: nothing is left before the day is over, however much was settled.
+  assert.equal(ask([['2026-12-25T07:49:43Z', 'scribe', 100]], [['2026-12-25T20:00:00Z', 'scribe', 60, 1]], 'scribe', '2026-12-26T07:00:00Z').ok, false);
+  // Scout's next days: 31, then 52 once 26 are settled, then 48 when the 31 are a day old.
+  const scout = [['2026-12-26T13:00:00Z', 'scout', 31], ['2026-12-26T14:00:00Z', 'scribe', 100]];
+  assert.equal(ask(scout, [['2026-12-26T18:00:00Z', 'scout', 26.4, 2]], 'scout', '2026-12-26T18:05:00Z').pays, 52);
+  const then = [...scout, ['2026-12-26T23:00:00Z', 'scout', 52]];
+  const spent = [['2026-12-26T18:00:00Z', 'scout', 26.4, 2], ['2026-12-27T06:00:00Z', 'scout', 45, 2]];
+  assert.equal(ask(then, spent, 'scout', '2026-12-27T06:05:00Z').ok, false, 'three grants in 24 h, and 17 FLOP left of the cap');
+  assert.equal(ask(then, spent, 'scout', '2026-12-27T13:01:00Z').ok, true);
+  assert.equal(ask(then, spent, 'scout', '2026-12-27T13:01:00Z').pays, 48);
+  // A small rest of the cap is not asked for: what does not fit under it would be lost.
+  assert.equal(ask([['2026-12-26T13:00:00Z', 'scout', 83]], [['2026-12-26T18:00:00Z', 'scout', 45, 2]], 'scout', '2026-12-26T19:00:00Z').ok, false);
+  // Two of three places are Scout's own: the last one stays with the wallet that has had none.
+  const two = [['2026-12-26T01:00:00Z', 'scout', 10], ['2026-12-26T06:00:00Z', 'scout', 18]];
+  assert.equal(ask(two, [['2026-12-26T09:00:00Z', 'scout', 15, 2]], 'scout', '2026-12-26T10:00:00Z').ok, false);
+  assert.equal(ask([two[0], ['2026-12-26T02:00:00Z', 'scribe', 100]], [['2026-12-26T09:00:00Z', 'scout', 15, 2]], 'scout', '2026-12-26T10:00:00Z').ok, true);
 });
 
 test('gateWaitMs: a rest or cooldown ending before the next hourly run is waited out, longer ones are not', async () => {
@@ -199,7 +259,7 @@ test('postAgentClaim: 202 receipt is polled with a Bearer header until 200 inclu
   assert.ok(!JSON.stringify(r).includes(RECEIPT), 'receipt kept out of the result');
 });
 
-test('postAgentClaim: 502 transfer_failed is final; other status answers and the deadline stay pending', async () => {
+test('postAgentClaim: 502 transfer_failed is final; a refused read and the deadline stay pending', async () => {
   const { postAgentClaim, nextClaimNonce } = await import('../chain/faucet-lib.mjs');
   const pend = { status: 202, retryAfter: 5, body: { success: false, status: 'pending', receipt: RECEIPT } };
   let f = fakeFaucet([pend, { status: 502, body: { reason: 'transfer_failed' } }]);
@@ -212,11 +272,20 @@ test('postAgentClaim: 502 transfer_failed is final; other status answers and the
   assert.equal(r.status, 202); assert.equal(r.pending, true); assert.equal(r.body.lastStatus, 401);
   assert.equal(nextClaimNonce('5', r.body.reason, 10), '5', 'unknown outcome keeps the nonce');
 
-  f = fakeFaucet([pend, { throw: 'socket hang up' }]);
-  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
-  assert.equal(r.status, 202); assert.equal(r.pending, true);
+  // 2026-12-26: three claims were taken in and each receipt was dropped at its first 502.
+  f = fakeFaucet([pend, { status: 502, body: '<html>Bad gateway</html>' }, { throw: 'socket hang up' }, { status: 502, retryAfter: 7, body: { error: `no row for ${RECEIPT}` } }, { status: 200, body: { success: true, amount: 31, txHash: TX } }]);
+  const slept = [];
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => slept.push(ms) });
+  assert.equal(r.status, 200); assert.equal(r.body.amount, 31); assert.deepEqual(slept, [5000, 20000, 20000, 7000]);
+  assert.equal(f.calls.filter((c) => c.init.method === 'POST').length, 1, 'the claim itself is sent once');
 
   let t = 0;
+  f = fakeFaucet([pend, ...Array(9).fill({ status: 502, body: { error: `no row for ${RECEIPT}` } })]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t, deadlineMs: 60_000 });
+  assert.equal(r.pending, true); assert.equal(r.body.lastStatus, 502); assert.equal(r.body.reads, 3);
+  assert.equal(r.body.lastReason, 'no row for 0x…'); assert.ok(!JSON.stringify(r).includes(RECEIPT), 'receipt kept out of the reason');
+
+  t = 0;
   f = fakeFaucet([pend, pend, pend, pend]);
   r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t, deadlineMs: 12_000 });
   assert.equal(r.status, 202); assert.equal(r.pending, true); assert.equal(f.calls.length, 3, 'stops polling at the deadline');

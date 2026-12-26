@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * The agent's signed Testnet faucet claim (10 test FLOP per wallet per rolling 24 h).
+ * The agent's signed Testnet faucet claim (twice what it settled since the last grant, 10 to 100
+ * test FLOP per wallet in a rolling 24 h).
  *
  *   node testnet-agent-claim.mjs --agent scout [--check]
  *
@@ -11,9 +12,10 @@
  *   4. POST {address, nonce, signature} to the claim path; keep txHash.
  * Repeating a request with the same nonce returns the same transaction and never pays
  * twice, so an unfinished claim is re-checked with its nonce; a new nonce is used only
- * after the previous claim reached a final result and 24 h have passed since that result
- * (doneAt), and a "retry later" cooldown (retryAt) is waited out without sending. Refusals are
- * logged and final. The TechnoCore room is NOT a Testnet claim path.
+ * after the previous claim reached a final result and either 24 h have passed since that result
+ * (doneAt) or the grant is spent and the faucet's own limits leave room for a refill (earlyRefill,
+ * since 2026-12-26), and a "retry later" cooldown (retryAt) is waited out without sending. Refusals
+ * are logged and final. The TechnoCore room is NOT a Testnet claim path.
  *
  * Two waits (2026-11-28), both on the faucet's own instructions: when /limits says
  * daily_cap_reached and dailyCap.nextFreeAt is within 65 min, the run waits for it; when
@@ -25,12 +27,13 @@
  * answer means that nonce is unpaid and may be recorded as failed, so the next POST signs a
  * higher nonce (nextClaimNonce); every unknown outcome still keeps its nonce.
  *
- * User consent 2026-11-23: one official faucet request per agent (Scout, Scribe) per day.
+ * User consent: official faucet requests for our two agents (2026-11-23, then once a day); since
+ * 2026-12-09 the airdrop decisions are ours, inside the faucet's published limits per wallet and per IP.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, busyRetrySeconds, claimGate, gateWaitMs, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim } from './faucet-lib.mjs';
+import { capWaitMs, busyRetrySeconds, claimGate, earlyRefill, gateWaitMs, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -38,9 +41,9 @@ const DAY_MS = 24 * 3600 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const args = process.argv.slice(2);
-// faucet-claims.ps1 runs both agents side by side with --max-posts 50, so each wallet's open
-// claim is tried about once a minute through most of every hour (2026-12-02: the queue was full
-// all day and the old one-after-the-other runs covered each wallet 40 minutes of every 120).
+// faucet-claims.ps1 runs both agents side by side with --max-posts 56 (minutes), so each wallet's
+// open claim is tried at the faucet's own pace through nearly every hour (2026-12-02: the queue was
+// full all day and the old one-after-the-other runs covered each wallet 40 minutes of every 120).
 const MAX_POSTS = Math.min(Math.max(Number(opt(args, 'max-posts', 40)) || 40, 1), 58);
 const agent = opt(args, 'agent', 'scout');
 const check = args.includes('--check');
@@ -68,23 +71,43 @@ const stateFile = path.join(DATA, 'data/local', 'flop-testnet-claim-state.json')
 let state = {};
 try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
 const prev = state[agent];
-let sessions = '';
-try { sessions = fs.readFileSync(path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl'), 'utf8'); } catch { /* no sessions yet */ }
-let gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
-// A rest or cooldown that ends before the next hourly run is waited out here (2026-12-03: the
-// grant otherwise slid up to an hour later every day); the POST budget shrinks by the wait so the
-// run still ends within the hour and the task's 80 min limit.
-let posts = MAX_POSTS;
-const early = check ? null : gateWaitMs(gate);
-if (early !== null) {
-  console.log(`${agent} ${address}: ${gate.action === 'rest' ? 'the 24 h rest' : `the faucet's ${prev.reason ?? 'retry later'}`} ends ${gate.until}; waiting ${Math.round(early / 1000)} s in this run`);
-  await sleep(early + 5000);
-  posts = Math.max(MAX_POSTS - Math.ceil((early + 5000) / 60_000), 5);
-  gate = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+const localText = (name) => { try { return fs.readFileSync(path.join(DATA, 'data/local', name), 'utf8'); } catch { return ''; } };
+// Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
+const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
+let rules; // the refill rules /limits publishes now, asked only while a paid claim is resting
+let early = null;
+async function decide() {
+  const sessions = localText('flop-direct-sessions.jsonl');
+  const usual = claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent));
+  if (usual.action !== 'rest' || prev.result !== 'funded') return usual;
+  if (rules === undefined) rules = refillRules(await readLimits());
+  early = earlyRefill({ log: localText('flop-testnet-claim.jsonl'), sessions, agent, rules });
+  return claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent), early);
 }
-if (gate.why) console.log(`${agent} ${address}: last claim was refused (${prev.reason}) at ${prev.doneAt}; ${gate.why}, so one new request`);
+const began = Date.now();
+const minutesLeft = () => MAX_POSTS - Math.ceil((Date.now() - began) / 60_000);
+let gate = await decide();
+// A rest or cooldown that ends before the next hourly run is waited out here (2026-12-03: the
+// grant otherwise slid up to an hour later every day); the time to POST shrinks by the wait, so the
+// run still ends before the next one starts. While a paid claim rests, a session may settle
+// that makes the next refill due: the run looks again every five minutes.
+for (let looks = 0; !check; looks++) {
+  const ms = gateWaitMs(gate, Date.now(), (minutesLeft() - 5) * 60_000);
+  if (ms !== null) {
+    console.log(`${agent} ${address}: ${gate.action === 'rest' ? 'the 24 h rest' : `the faucet's ${prev.reason ?? 'retry later'}`} ends ${gate.until}; waiting ${Math.round(ms / 1000)} s in this run`);
+    await sleep(ms + 5000);
+    gate = await decide();
+    break;
+  }
+  if (gate.action !== 'rest' || prev.result !== 'funded' || minutesLeft() < 12) break;
+  if (!looks) console.log(`${agent} ${address}: paid at ${prev.doneAt ?? prev.at}, the next request not before ${gate.until}, or when more is due (now ${early?.why}); looking again every 5 min`);
+  await sleep(5 * 60_000);
+  gate = await decide();
+}
+const posts = Math.max(minutesLeft(), 5);
+if (gate.why) console.log(`${agent} ${address}: last claim ${prev.result === 'refused' ? `was refused (${prev.reason})` : 'was paid'} at ${prev.doneAt}; ${gate.why}, so one new request`);
 if (gate.action === 'rest') {
-  console.log(`${agent} ${address}: last claim ended ${prev.result} at ${prev.doneAt ?? prev.at}; next one after ${gate.until}; nothing sent`); process.exit(0);
+  console.log(`${agent} ${address}: last claim ended ${prev.result} at ${prev.doneAt ?? prev.at}; next one after ${gate.until}${early ? ` (${early.why})` : ''}; nothing sent`); process.exit(0);
 }
 if (gate.action === 'wait') {
   console.log(`${agent} ${address}: the faucet said ${prev.reason ?? 'retry later'}; nonce ${prev.nonce} waits until ${gate.until}; nothing sent`); process.exit(0);
@@ -95,8 +118,6 @@ const prevFinal = gate.action === 'new';
 let nonce = gate.action === 'recheck' ? nextClaimNonce(gate.nonce, prev.reason, undefined, prev.queue) : String(Date.now());
 const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 
-// Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
-const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
 // /chain `asyncClaims: true` (2026-12-09): claims go to the async receipt lane.
 const asyncClaims = chain?.asyncClaims === true;
 let limits = await readLimits();
@@ -144,29 +165,33 @@ saveSent();
 
 // llms.txt 2026-12-09: send `async: true` when /chain advertises asyncClaims, then follow the
 // 202 receipt (postAgentClaim keeps the receipt out of logs and state).
+// The budget is minutes, not tries: the faucet's own pause for a busy queue is under a minute.
+// A receipt is followed for up to ten minutes, but never into the next hourly run.
+const until = Date.now() + posts * 60_000;
 const post = () => postAgentClaim({ url: `${FAUCET}${claimPath}`,
-  payload: { address, nonce, signature, ...(asyncClaims ? { async: true } : {}) } });
+  payload: { address, nonce, signature, ...(asyncClaims ? { async: true } : {}) },
+  deadlineMs: Math.min(10 * 60_000, Math.max(until + 90_000 - Date.now(), 60_000)) });
 
 let answer;
-// The budget is minutes, not tries: the faucet's own pause for a busy queue is under a minute.
-const until = Date.now() + posts * 60_000;
 for (let attempt = 1; ; attempt++) {
   answer = await post();
   const wait = answer.error ? null : busyRetrySeconds(answer.status, answer.body);
   if (wait === null || Date.now() + wait * 1000 >= until) break;
   const rotate = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue) !== nonce;
-  console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
+  const taken = answer.status === 202 ? `taken in, ${answer.body?.reads ?? 0} looks at the receipt, the last ${answer.body?.lastStatus ?? 'lost'} ${answer.body?.lastReason ?? ''}` : '';
+  console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? taken}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
   await sleep(wait * 1000);
   if (rotate) { nonce = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue); signature = sign(nonce); saveSent(); }
 }
 const { status, body, error } = answer;
 
 const txHash = body?.txHash ?? body?.tx ?? null;
+const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
 // address_cooldown: this wallet was already paid in the last 24 h (an earlier claim), a final answer.
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : body?.reason === 'address_cooldown' ? 'refused' : status >= 400 && status < 500 && status !== 429 ? 'refused' : 'sent';
 const now = new Date().toISOString();
-saveMine({ at: firstAt, nonce, address, result, status, txHash, reason: body?.reason ?? null, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
+saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason: body?.reason ?? null, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
   doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null });
-logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, body: body && JSON.stringify(body).slice(0, 600), error });
+logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, ...(result === 'funded' ? { amount } : {}), body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
 console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason, undefined, body?.queue) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
