@@ -55,7 +55,9 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
 /**
  * Seconds before re-sending the same signed claim (same nonce, so it can never pay twice),
  * or null when the answer is not the faucet's "busy, retry later". The faucet says
- * nothing was reserved in that case; we honour retryAfterSeconds, never less than 60 s.
+ * nothing was reserved in that case; we honour retryAfterSeconds, never less than 60 s, except for
+ * `queue: "busy"` (the claim never reached the faucet): llms.txt says to wait Retry-After and repeat
+ * the same request, so its own 20-30 s are kept, plus one (2026-12-26: seven hours at one try a minute).
  * Also busy: a 503 whose only text is "Faucet busy; retry with the same nonce" (2026-11-30
  * 21:00 UTC, no reason or action field, so both agents gave up after one try; network#2203),
  * and gateway errors (502/503/504 or a non-JSON body, mistakes log #18). Same nonce, so safe.
@@ -65,6 +67,7 @@ export function busyRetrySeconds(status, body) {
   const busy = body?.reason === 'faucet_busy' || (status === 503 && body?.action === 'retry_later') || gateway;
   if (!busy) return null;
   const s = Number(body?.retryAfterSeconds);
+  if (body?.reason === 'faucet_busy' && body.queue === 'busy' && Number.isFinite(s) && s > 0) return Math.min(Math.max(Math.ceil(s) + 1, 20), 300);
   return Math.min(Math.max(Number.isFinite(s) ? s : 60, 60), 300);
 }
 

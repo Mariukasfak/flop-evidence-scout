@@ -18,7 +18,7 @@
  * Two waits (2026-11-28), both on the faucet's own instructions: when /limits says
  * daily_cap_reached and dailyCap.nextFreeAt is within 65 min, the run waits for it; when
  * the claim answers faucet_busy ("nothing was reserved, retry later"), the same signed
- * claim is re-sent after retryAfterSeconds (at least 60 s), at most 40 times. On 2026-11-27
+ * claim is re-sent after retryAfterSeconds (busyRetrySeconds), for --max-posts minutes. On 2026-11-27
  * every Scribe run hit the spent cap or the busy queue once and gave up for the hour.
  *
  * Since 2026-12-02 (llms.txt text of 12-01): a structured `faucet_busy` or `transfer_failed`
@@ -148,10 +148,12 @@ const post = () => postAgentClaim({ url: `${FAUCET}${claimPath}`,
   payload: { address, nonce, signature, ...(asyncClaims ? { async: true } : {}) } });
 
 let answer;
+// The budget is minutes, not tries: the faucet's own pause for a busy queue is under a minute.
+const until = Date.now() + posts * 60_000;
 for (let attempt = 1; ; attempt++) {
   answer = await post();
   const wait = answer.error ? null : busyRetrySeconds(answer.status, answer.body);
-  if (wait === null || attempt >= posts) break;
+  if (wait === null || Date.now() + wait * 1000 >= until) break;
   const rotate = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue) !== nonce;
   console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? ''}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s`);
   await sleep(wait * 1000);

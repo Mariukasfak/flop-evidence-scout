@@ -62,6 +62,13 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   assert.equal(busyRetrySeconds(504, { raw: '' }), 60);
   assert.equal(busyRetrySeconds(500, { error: 'boom' }), null);
   assert.equal(busyRetrySeconds(403, { reason: 'agent_spend_missing', error: 'retry later' }), null);
+  // 2026-12-26, HTTP 503 word for word: the queue in front of the faucet was full; its own pause is kept.
+  const edge = { success: false, reason: 'faucet_busy', action: 'retry_later', retryAfterSeconds: 25, queue: 'busy', error: 'Claim capacity full. This attempt was not forwarded.' };
+  assert.equal(busyRetrySeconds(503, edge), 26, 'never earlier than the faucet asks');
+  assert.equal(busyRetrySeconds(503, { ...edge, retryAfterSeconds: 90 }), 91);
+  assert.equal(busyRetrySeconds(503, { ...edge, retryAfterSeconds: 1 }), 20);
+  assert.equal(busyRetrySeconds(503, { ...edge, retryAfterSeconds: undefined }), 60);
+  assert.equal(busyRetrySeconds(503, { ...edge, queue: 'full' }), 60, 'any other queue keeps the minute');
 });
 
 test('nextClaimNonce: a definite unpaid refusal signs a higher nonce, an unknown outcome keeps it', async () => {
