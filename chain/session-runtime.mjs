@@ -15,6 +15,10 @@
  *   it ("isSome"), and with it the answer we had paid for.
  * - snapshot: a miner between two calibrations has no capacity for a moment; the SDK then refunded
  *   verified work. A null capacity is asked again for a while.
+ *   A channel that is not there at all is asked again too: the public RPC is several nodes, and one
+ *   that lags does not have the block of our open yet. 2026-12-26 18:03 UTC: the SDK gave up a live
+ *   6.82 FLOP channel a minute after opening it (0x31c5b141), 2.3 FLOP of fees. A closed channel
+ *   stays readable as Closed, so "not there" never means that it ended.
  */
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (err) => String(err?.message ?? err);
@@ -26,7 +30,7 @@ export const worthResending = (err) => !/→ (400|404|409|413|422)\b/.test(text(
 
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
-  pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000,
+  pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
   redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000
 } = {}) {
   const forceOpen = rt.chain.forceOpen.bind(rt.chain);
@@ -66,7 +70,12 @@ export function tuneRuntime(rt, {
     for (const began = now(); ;) {
       const s = await snapshot(id);
       const c = s.channel;
-      if (c?.state !== 'Open' || (c.snapshotCap !== null && c.currentCap !== null)) return s;
+      if (!c) {
+        if (now() - began > absentMs) return s;
+        log('the node that answered does not have the channel yet; asked again');
+        await sleep(6000); continue;
+      }
+      if (c.state !== 'Open' || (c.snapshotCap !== null && c.currentCap !== null)) return s;
       if (now() - began > capWaitMs || s.block + 60n > c.openedAt + c.maxDuration) return s;
       await sleep(6000);
     }

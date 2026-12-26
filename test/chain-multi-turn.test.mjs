@@ -141,6 +141,15 @@ test('tuneRuntime: a miner between two calibrations is waited for, not refunded'
   assert.equal((await rt.snapshot('id')).channel.currentCap, 6500n);
 });
 
+test('tuneRuntime: a fresh channel that a lagging node does not have yet is asked for again (2026-12-26, 0x31c5b141)', async () => {
+  let n = 0; let t = 0; const clock = { sleep: async (ms) => { t += ms; }, now: () => t };
+  const late = tuneRuntime(plainRuntime({ snapshot: async () => ({ block: 1100n, channel: n++ < 3 ? null : channel() }) }), clock);
+  assert.equal((await late.snapshot('id')).channel.state, 'Open'); assert.equal(n, 4);
+  t = 0;
+  const never = tuneRuntime(plainRuntime({ snapshot: async () => ({ block: 1100n, channel: null }) }), clock);
+  assert.equal((await never.snapshot('id')).channel, null); assert.ok(t > 180_000 && t < 200_000);
+});
+
 const closing = (o) => {
   let t = 0; let block = 2000n;
   const rt = tuneRuntime(plainRuntime({ snapshot: async () => { if (o.blind?.(block)) { block++; throw new Error('RPC HTTP 502'); } const s = o.state(block); return { block: block++, channel: channel({ state: s, openedAt: 1003n }) }; } }),
