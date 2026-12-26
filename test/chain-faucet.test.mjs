@@ -121,7 +121,8 @@ test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async
 
 // What the faucet and our own files said on 2026-12-25 and 26: amounts, times and escrow are real.
 const FLOP = 1e18;
-const LIMITS = { faucet: { agent: { refillFlop: 10, rolling24HourCapFlop: 100, refillSpendMultiplier: 2, minimumRefillSpendFlop: '0.425' } }, perClient: { ipGrantsPerDay: 3 } };
+// Copied from GET /limits, 2026-12-26 15:47 UTC (the fields we read, where the faucet puts them).
+const LIMITS = JSON.parse('{"network":"testnet","faucet":{"status":"open","agent":{"minimumRefillSpendFlop":"0.425","grantFlop":5,"claimPath":"/v1/testnet/agent-claims","refillFlop":10,"rolling24HourCapFlop":100,"refillSpendMultiplier":2},"perClient":{"ipGrantsPerDay":3,"ipRangeGrantsPerDay":20,"ipCooldownSeconds":10}},"signingHeld":false}');
 const paidRow = (at, agent, amount) => JSON.stringify({ at, agent, result: 'funded', body: `{"success":true,"amount":${amount},"tier":"agent","txHash":"0x12","rewardGuidance":"Spend Testnet FL` });
 const settledRow = (at, agent, escrow, free) => JSON.stringify({ at, agent, event: 'settled', maxFlop: String(escrow * FLOP), minerPaid: String(escrow * 0.85 * FLOP), freeAfter: String(free * FLOP) });
 
@@ -129,7 +130,7 @@ test('earlyRefill: a spent grant is asked for again the same day, inside the lim
   const { earlyRefill, refillRules, fundedGrants, claimGate } = await import('../chain/faucet-lib.mjs');
   const rules = refillRules(LIMITS);
   assert.deepEqual(rules, { cap: 100, times: 2, least: 10, minPaid: 0.425, ipDay: 3 });
-  assert.equal(refillRules({ ...LIMITS, perClient: {} }), null, 'a rule that is not published any more');
+  assert.equal(refillRules({ faucet: { ...LIMITS.faucet, perClient: {} } }), null, 'a rule that is not published any more');
   const log = [paidRow('2026-12-25T01:01:04.723Z', 'scout', 18), paidRow('2026-12-25T07:49:43.114Z', 'scribe', 100), 'junk', '{"at":"2026-12-25T09:00:00Z","agent":"scout","result":"sent"}', ''].join('\r\n');
   assert.deepEqual(fundedGrants(log).map((g) => [g.agent, g.amount]), [['scout', 18], ['scribe', 100]], 'the amount is read out of an answer cut short');
   const sessions = [settledRow('2026-12-25T00:30:00Z', 'scout', 9, 1), settledRow('2026-12-25T04:00:00Z', 'scout', 7.75, 9.5), settledRow('2026-12-25T06:00:00Z', 'scout', 7.75, 1.57), settledRow('2026-12-25T07:00:00Z', 'scribe', 6, 0.5)].join('\n');

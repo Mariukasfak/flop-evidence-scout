@@ -130,11 +130,13 @@ export function claimGate(prev, now = Date.now(), dayMs = 24 * 3600_000, lastSpe
  * The faucet's home page (read 2026-12-26): a refill is twice the escrow settled since the last
  * grant, at least 10 FLOP, at most 100 per account in a rolling 24 h; "Qualifying refills have no
  * address cooldown"; near the cap it pays what is left of it, down to 2; three grants a day per IP.
+ * perClient sits inside `faucet`: until 2026-12-26 16:00 UTC it was looked for beside it, so no early
+ * claim could ever start.
  */
 export function refillRules(limits) {
   const a = limits?.faucet?.agent ?? {};
   const r = { cap: Number(a.rolling24HourCapFlop), times: Number(a.refillSpendMultiplier), least: Number(a.refillFlop),
-    minPaid: Number(a.minimumRefillSpendFlop), ipDay: Number(limits?.perClient?.ipGrantsPerDay) };
+    minPaid: Number(a.minimumRefillSpendFlop), ipDay: Number(limits?.faucet?.perClient?.ipGrantsPerDay) };
   return Object.values(r).every((x) => Number.isFinite(x) && x > 0) ? r : null;
 }
 
