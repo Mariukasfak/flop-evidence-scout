@@ -928,9 +928,14 @@ test('lanePatience: a session waits for a usual lane while the hours leave room 
   // A full grant and Scout's small one: 10 + 1 sessions of 65 min in 23.8 h leave an hour each.
   const p = ask({}); assert.equal(p.budgetMs, SPEND_POLICY.lanePatienceMs); assert.ok(Math.abs(p.goal - 0.9 * 3.5 * M) < 1);
   assert.ok(Math.abs(ask({ since: now - h }).goal - 0.6 * 3.5 * M) < 1); assert.equal(ask({ since: now - 3 * h }).goal, 0, 'then whatever is best');
-  // Two full grants do not fit into a day with waits; neither does a session just before the claim.
-  assert.equal(ask({ free: { scribe: 102_700n * MILLI, scout: 102_700n * MILLI } }).budgetMs < 10 * 60_000, true);
-  assert.equal(ask({ now: now + 22.8 * h, free: { scribe: 12_700n * MILLI, scout: 0n } }).goal, 0);
+  // Two full grants do not fit into a day with waits: the hours are scarce then, and a lane half as good
+  // takes as many of them, so three quarters of a session are waited for a good one (2026-12-26).
+  const min = 60_000; const both = { free: { scribe: 102_700n * MILLI, scout: 102_700n * MILLI } }; const long = { ...SPEND_POLICY, sessionLaneMs: 115 * min };
+  assert.equal(ask(both).budgetMs, 0.75 * 65 * min); assert.equal(lanePatience({ claimState, agent: 'scribe', ...both, plan, usual: 8.4 * M, now }, long).budgetMs, 0.75 * 115 * min);
+  const after = (waited) => lanePatience({ claimState, agent: 'scout', ...both, plan, usual: 8.4 * M, since: now - waited * min, now }, long).goal;
+  assert.ok(5.2 * M < after(60) && 5.2 * M >= after(100), 'edge-58 at 8.4M a FLOP is waited for, gc-66 at 5.2M is taken after an hour and a half'); assert.equal(after(270), 0);
+  // Just before the claim nothing is waited for: what settles by then comes back twice.
+  assert.equal(ask({ now: now + 22.8 * h, free: { scribe: 12_700n * MILLI, scout: 0n } }).goal, 0); assert.equal(ask({ ...both, now: now + 20.8 * h }).budgetMs, 0);
   assert.equal(ask({ claimState: {} }).goal, 0, 'an unknown grant time: no wait');
   // What is left of a grant still asks for one session.
   assert.ok(ask({ free: { scribe: 11_990n * MILLI } }).budgetMs > 0);
@@ -1127,6 +1132,23 @@ test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 
   assert.equal(sure.miner, M58); assert.equal(sure.via, 'force'); assert.equal(sureLane(every, new Map()), null);
   const goal = (since) => lanePatience({ claimState, agent: 'scout', free: { scout: free }, plan, usual: Math.max(3_250_000, sure.value), since, now }).goal;
   assert.ok(real.value < goal(null) && sure.value > goal(null)); assert.ok(goal(now - 3 * 3600_000) === 0, 'and not for ever');
+});
+
+test('runMinutes, runTimes: a session is as long as the Windows task and the miner allow (2026-12-26)', async () => {
+  const { runMinutes, runTimes, plainTerms, bestLanes, growthPolicy } = await import('../chain/spend-lib.mjs');
+  const xml = (limit) => `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task>\r\n  <Settings>\r\n    <ExecutionTimeLimit>${limit}</ExecutionTimeLimit>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n  </Settings>\r\n</Task>`;
+  assert.deepEqual(['PT1H20M', 'PT80M', 'PT2H15M', 'PT72H', 'P3D', 'PT0S', 'PT45M', 'PT4800S'].map((l) => runMinutes(xml(l))), [78, 78, 133, 133, 133, 133, 43, 78]);
+  assert.equal(runMinutes([...xml('PT2H15M')].join('\0')), 133, 'as UTF-16 looks when it is read as bytes'); for (const none of [null, undefined, '', 'ERROR: The system cannot find the file specified.']) assert.equal(runMinutes(none), 78);
+  // What the task allowed on that day, and what the miners' whole window needs.
+  const min = 60_000; assert.deepEqual(runTimes(78), { runMs: 78 * min, killMs: 75 * min, startMs: 10 * min, lockMs: 90 * min }); assert.deepEqual(runTimes(133), { runMs: 133 * min, killMs: 115 * min, startMs: 10 * min, lockMs: 130 * min });
+  for (const m of [43, 78, 100, 133]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
+  // edge-58 at its listed price: more answers for the same open fee.
+  const row = LIST.data.find((m) => m.miner === M58); const crowded = { ...row, capacity_free_slots: 5, in_progress: 59 }; const at = (kill) => ({ blockSeconds: 1.757, seconds: kill * 60 - 180 });
+  assert.deepEqual([65, 75, 115].map((k) => plainTerms(crowded, at(k)).minEscrowFlop), ['6.820', '6.960', '7.200']);
+  const value = (kill) => bestLanes({ data: [crowded] }, 12_000n, new Set(), { ...at(kill), openMilli: 1230n, forceMilli: 930n, known: new Set([M58]) }).find((l) => l.via === 'force').value; assert.ok(value(115) > 1.6 * value(65), `${value(65)} ${value(115)}`); assert.ok(value(75) > 1.1 * value(65));
+  // Fewer of them fit into the hours left, so what still has to settle for a full refill is shared among fewer.
+  const now = Date.parse('2026-12-26T14:12:00Z'); const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const claimState = { scribe: { result: 'funded', lastFundedAt: '2026-12-26T14:11:26Z' } };
+  const size = (lane) => growthPolicy({ claimState, journal: [], agent: 'scribe', free: 101_644n * MILLI, plan, now }, { ...SPEND_POLICY, sessionLaneMs: lane * min }).sessionMilli; assert.equal(size(65), 50_000n / 22n); assert.equal(size(115), 50_000n / 12n);
 });
 
 test('grantSoon: the last FLOP before the next grant is used, the fee of a refund waits for that grant (2026-12-24)', async () => {

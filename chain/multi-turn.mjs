@@ -44,9 +44,9 @@ export const TURN_POLICY = Object.freeze({
   // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.
   gnPerToken: 31.9,
   gnSlope: 3.35e-4,
-  // The window asked for: as many blocks as pass in sessionSeconds at the chain's pace, inside the
-  // miner's own limit. auto-spend ends a session after 65 minutes, sooner when its run is already
-  // under way, and passes the seconds it leaves; settleMs above guards the end.
+  // The window asked for: as many blocks as pass, at the chain's pace, in the seconds the caller has,
+  // inside the miner's own limit (3,600 blocks, 105 min). auto-spend always names them (spend-lib
+  // runTimes); sessionSeconds is for a caller that does not. settleMs above guards the end.
   sessionSeconds: 3720,
   minWindow: 1200,
   slowBlock: 2.3,              // seconds, when the pace is not known
@@ -92,7 +92,7 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
 export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
-  const pace = Math.max(policy.minWindow, Math.floor(Math.min(seconds ?? Infinity, policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
+  const pace = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
   const window = Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace);
   const usable = Math.max(0, window - Number(policy.closeBlocks + policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);

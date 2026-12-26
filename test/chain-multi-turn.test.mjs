@@ -54,6 +54,9 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
   // Not on the list, or the pace unknown: careful numbers. Little time left: fewer blocks.
   assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), tokens: 48_000 });
   assert.equal(sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { ...at, seconds: 2400 }).window, 1433);
+  // More time than an hour is used, up to the miner's own limit (2026-12-26).
+  const e58 = { maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }; const long = sessionLoad(e58, { blockSeconds: 1.757, seconds: 6720 });
+  assert.equal(long.window, 3600); assert.ok(long.gn > 97e6 && long.gn < 100e6, JSON.stringify(long)); assert.equal(sessionLoad(e58, { blockSeconds: 1.757 }).window, 2117); assert.equal(sessionLoad(e58, { blockSeconds: 1.757, seconds: 4320 }).window, 2458);
   assert.equal(sessionLoad({ maxTurns: '0', maxDurationBlocks: 'x', session_gflops: null, cap_gflops: -5 }, at).turns, 4);
 });
 
@@ -324,6 +327,18 @@ test('a session on the SDK itself: without an offer, 60 turns, twice the listed 
   assert.equal(s.ended, 'turn limit 60'); assert.equal(s.ch.maxTurns, 60); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
   assert.ok(s.r.settlement.aggregateGn > 90_000_000n, `${s.r.settlement.aggregateGn} G_n`); assert.ok(s.clock < 62 * 60_000, `${Math.round(s.clock / 60_000)} min`);
   const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
+});
+
+test('a session on the SDK itself: one place at edge-58 for the whole 3,600 blocks (2026-12-26)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const load = sessionLoad({ maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }, { blockSeconds: 1.757, seconds: 6720 });
+  const long = { texts: 24_000, window: BigInt(load.window), cap: 31_702n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 25_000, slower: 1.757 / 1.9, limit: load.window, endsAt: 115 * 60_000 };
+  const s = await rehearse(long);
+  assert.ok(s.live.turnsVerified() >= 55, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+  assert.ok(s.r.settlement.aggregateGn > 90_000_000n, `${s.r.settlement.aggregateGn} G_n`); assert.ok(s.blocks <= 3480, `closed after ${s.blocks} blocks`); assert.ok(s.clock < 110 * 60_000, `${Math.round(s.clock / 60_000)} min`);
+  const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
+  // Blocks a tenth slower than planned, and an hour in the miner's challenge changes: still settled before we are ended.
+  const slow = await rehearse({ ...long, slower: 1.95 / 1.9, badAcks: [40, 41] });
+  assert.equal(slow.r.settlement.aggregateGn, slow.live.aggregateGn()); assert.ok(slow.clock < 112 * 60_000, `${Math.round(slow.clock / 60_000)} min: ${slow.ended}`); assert.ok(slow.r.settlement.aggregateGn > 85_000_000n, `${slow.r.settlement.aggregateGn} G_n`);
 });
 
 test('a session on the SDK itself: a turn the miner served but we never saw is left out, the rest settles in time', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {

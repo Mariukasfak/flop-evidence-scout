@@ -68,7 +68,8 @@ export const SPEND_POLICY = Object.freeze({
   maxSessionsPerRun: 8,
   // 2026-12-22: a session carries many turns and stays open for most of its 1,200 blocks
   // (multi-turn.mjs), for one open fee and about an hour of the one lane both agents share, so the
-  // hours left before the next claim bound the number of sessions too.
+  // hours left before the next claim bound the number of sessions too. auto-spend puts in what its
+  // run allows (runTimes), here and in inflightMs.
   sessionLaneMs: 65 * 60_000,
   refillEveryMs: 24 * 3600_000,
   maxFailsPerDay: 2,
@@ -102,10 +103,12 @@ export const SPEND_POLICY = Object.freeze({
   laneTries: 15,
   lanePollMs: 12_000,
   // Patience (usualLane, lanePatience): what a lane usually brings before enough hours are known, in
-  // G_n per FLOP; how many hours make the usual; the longest wait for one session.
+  // G_n per FLOP; how many hours make the usual; the longest wait for one session; what a wait is
+  // worth, in session lengths, when the balances hold more sessions than the day.
   laneUsual: 3_000_000,
   laneHours: 6,
   lanePatienceMs: 60 * 60_000,
+  patienceShare: 0.75,
   // worthOpening: the least the faucet gives after a paid settle, and how much of a session's cost it
   // must bring back.
   refillLeastMilli: 10_000n,
@@ -217,6 +220,32 @@ export const SPEND_POLICY = Object.freeze({
   // first turn when no unread text is left (work-queue.mjs).
   maxPromptChars: 30000
 });
+
+/**
+ * Minutes one auto-spend run may take: what its Windows task allows (schtasks /query /xml), less two to
+ * end by itself. most: no limit there, or more than a session can use; usual: nobody could say.
+ */
+export function runMinutes(xml, { most = 133, usual = 78 } = {}) {
+  const m = /<ExecutionTimeLimit>P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?<\/ExecutionTimeLimit>/.exec(String(xml ?? '').replaceAll('\0', ''));
+  if (!m) return usual;
+  const [days, hours, minutes, seconds] = m.slice(1).map((x) => Number(x ?? 0));
+  const all = days * 1440 + hours * 60 + minutes + Math.floor(seconds / 60);
+  return all + seconds === 0 ? most : Math.min(most, all - 2);
+}
+
+/**
+ * How the time of one run is shared (ms). A session is ended after killMs, its settle included; one is
+ * begun while at most startMs of that is missing, so a run that finds its lane late opens a shorter one.
+ * 2026-12-26: the miners sell up to 3,600 blocks (105 min) for the same open fee, and 1,496 sessions of
+ * other buyers that ran 2,800 to 3,650 of them had settled, at 65 edges. Ours were ended after 62
+ * minutes with a sixth of the answers paid for and never asked: 45-54M G_n for 6.8 FLOP at edge-58, whose
+ * place holds 99M in a whole window, for 7.2.
+ */
+export function runTimes(minutes, { full = 115, start = 10 } = {}) {
+  const runMs = minutes * 60_000;
+  const killMs = Math.min(full * 60_000, runMs - 3 * 60_000);
+  return { runMs, killMs, startMs: start * 60_000, lockMs: killMs + 15 * 60_000 };
+}
 
 /**
  * Answer cap for one session: SPEND_POLICY.maxTokens, lowered to the picker's own max_tokens for
@@ -999,6 +1028,11 @@ export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
  * FLOP is what we lack, so a session waits for a lane near the usual, as long as the hours until the
  * next claim leave room for all sessions the balances pay for: that room, shared among them, is the
  * budget. The goal starts at 0.9 of the usual and falls by 0.3 with every budget that passed.
+ * With more FLOP than hours (two full grants, or sessions of 3,600 blocks: 2026-12-26) the hours are what
+ * we lack, and a poor lane takes as many of them as a good one: gc-66 31.9M G_n in 93 min, edge-58 80M in
+ * 115. Taking the first is right only when the second lets us wait longer than about a session, so the
+ * budget is then patienceShare of one. Not in the last hours before the claim: what settles by then
+ * comes back twice.
  * free: planck of the agents whose balance is known; since: when this wait began.
  */
 export function lanePatience({ claimState, agent, free, plan, usual, since = null, now = Date.now() }, policy = SPEND_POLICY) {
@@ -1006,8 +1040,9 @@ export function lanePatience({ claimState, agent, free, plan, usual, since = nul
   if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0 };
   const cost = 8000n + plan.openMilli;
   const sessions = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return n + (left > 0n ? Number(left / cost) : 0); }, 0) || 1;
-  const room = funded + policy.refillEveryMs - now - sessions * policy.sessionLaneMs;
-  const budgetMs = Math.max(0, Math.min(policy.lanePatienceMs, room / sessions));
+  const hours = funded + policy.refillEveryMs - now;
+  const least = hours >= 3 * policy.sessionLaneMs ? policy.patienceShare * policy.sessionLaneMs : 0;
+  const budgetMs = Math.max(least, Math.min(policy.lanePatienceMs, hours / sessions - policy.sessionLaneMs));
   const waited = since === null ? 0 : Math.max(0, now - since);
   return { goal: budgetMs < 60_000 ? 0 : usual * Math.max(0, 0.9 - 0.3 * waited / budgetMs), budgetMs };
 }

@@ -23,8 +23,8 @@
  *
  * Since 2026-12-22 a session carries as many turns as its miner allows (multi-turn.mjs) that
  * read public issue trackers, each text once (work-queue.mjs, fetched here by issue-feed.mjs), and
- * takes up to an hour. FLOP_RUN_MINUTES (auto-spend.ps1) says how long the task may run: no session
- * starts that could not end inside it.
+ * since 2026-12-26 lasts as long as its miner and the Windows task allow (spend-lib runTimes): the
+ * run asks the task for its own time limit, and no session starts that could not end inside it.
  *
  * Offers or not: on 2026-12-23 tensormesh's miners acknowledged none of our 17 force opens of 4 FLOP, and
  * an unanswered one costs 1.57 FLOP and 17 minutes, so offers were the only way. On 12-24 their list
@@ -44,7 +44,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -70,27 +70,31 @@ if (agents.some((a) => !['scout', 'scribe'].includes(a))) { console.log('agent m
 const cfg = networkConfig();
 if (cfg.network !== 'testnet' || cfg.genesis !== GENESIS) { console.log(`network file is ${cfg.network} ${cfg.genesis?.slice(0, 10)}…, not the pinned testnet: set FLOP_NETWORK_FILE; nothing signed`); process.exit(2); }
 
+const RUN_STARTED = Date.now();
+// What a run and a session may take. FLOP_RUN_MINUTES overrides what the task itself says.
+const taskXml = () => spawnSync('schtasks', ['/query', '/tn', 'FLOP-auto-spend', '/xml'], { encoding: 'utf8', timeout: 20_000, windowsHide: true }).stdout;
+const { runMs: RUN_MS, killMs: SESSION_KILL_MS, startMs: START_MS, lockMs: LOCK_MS } = runTimes(Number(process.env.FLOP_RUN_MINUTES) || runMinutes(taskXml()));
 const lockFile = path.join(DATA, 'data/local', 'auto-spend.lock');
 try {
   const held = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-  if (Date.now() - Date.parse(held.at) < 90 * 60_000) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
+  if (Date.now() - Date.parse(held.at) < LOCK_MS) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
 } catch { /* no lock */ }
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
-// 65 min (was 45): a session's window is up to 62 min (multi-turn.mjs sessionSeconds) and holds the
-// settle; the open and what is journaled at the end take the rest, and by the clock the last turn
-// leaves the settle seven minutes (settleMs). A run already under way leaves less: the window follows
-// windowSeconds, and under SHORTEST_SESSION_S the next run goes on.
-const SESSION_KILL_MS = 65 * 60_000;
+// A session's window is SESSION_KILL_MS less three minutes and holds the settle; the open and what is
+// journaled at the end take the rest, and by the clock the last turn leaves the settle seven minutes
+// (settleMs). A run already under way leaves less: the window follows windowSeconds, and under
+// SHORTEST_SESSION_S the next run goes on.
 const AROUND_WINDOW_MS = 3 * 60_000;
 const SHORTEST_SESSION_S = 30 * 60;
-const RUN_STARTED = Date.now();
-const RUN_MS = Math.max(70, Number(process.env.FLOP_RUN_MINUTES) || 78) * 60_000;
-const timeForSession = () => Date.now() - RUN_STARTED + SESSION_KILL_MS <= RUN_MS;
+const runLeft = () => RUN_MS - (Date.now() - RUN_STARTED);
+const timeForSession = () => runLeft() >= SESSION_KILL_MS - START_MS;
+// The day is planned with sessions of this length, and one without a result may still be running that long.
+const POLICY = Object.freeze({ ...SPEND_POLICY, sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS });
 // A run that waits for a better lane ends before the task starts the next one, which goes on looking.
 const LANE_WATCH_MS = 9 * 60_000;
-const sessionLimitMs = () => Math.min(SESSION_KILL_MS, RUN_MS - (Date.now() - RUN_STARTED));
+const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
 const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
@@ -219,7 +223,7 @@ try {
   const full = new Map(); // miners without room on chain: asked again after two minutes, a place frees up soon
   while (queue.length) {
     const a = queue.shift();
-    if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${SESSION_KILL_MS / 60_000}; the next run goes on`); break; }
+    if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${Math.round(SESSION_KILL_MS / 60_000)}; the next run goes on`); break; }
     const now = await read(a);
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
@@ -228,7 +232,7 @@ try {
     // An overdue grant (spend-lib grantOverdue) accepts raised fees and twice the failures
     // (overdueGatePolicy): unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);
-    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy() : (due.overdue ? overdueGatePolicy() : SPEND_POLICY), free[a], closedIds);
+    const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy(POLICY) : (due.overdue ? overdueGatePolicy(POLICY) : POLICY), free[a], closedIds);
     if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}${due.overdue ? ' (grant overdue)' : ''}`); continue; }
     const enter = due.overdue ? (due.late ? SPEND_POLICY.lateEnterMultiplier : SPEND_POLICY.urgentEnterMultiplier) : SPEND_POLICY.enterMultiplier;
     if (due.overdue) console.log(`${a}: ${due.why}; entering at ${enter}x or lower`);
@@ -249,7 +253,7 @@ try {
     if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
     const avoid = new Set([...avoidMiners(j, Date.now(), SPEND_POLICY), ...noOpen]);
     const why = [];
-    const grown = growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan });
+    const grown = growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan }, POLICY);
     // Miners are asked only for sessions up to the ceiling: one that wants more is passed over.
     const ceiling = sessionCeiling(grown, { overdue: due.overdue });
     const reach = escrow < ceiling ? escrow : ceiling;
@@ -260,7 +264,7 @@ try {
     let listed = null;
     // How good a lane must be now. The other agent's sessions need the same lane and the same hours.
     for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
-    const patience = (sure = 0) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: Math.max(usualLane(lanes.hours), sure), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }));
+    const patience = (sure = 0) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: Math.max(usualLane(lanes.hours), sure), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
@@ -415,9 +419,10 @@ try {
     if (r.status === null) {
       const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs });
       // The killed session never printed its channel id: find its open on chain (channel-opened.mjs),
-      // so refundCandidates can take the escrow back after the window.
+      // so refundCandidates can take the escrow back after the window. Its row is written before
+      // Windows ends this task, found or not.
       if (row) {
-        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(began - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 8 * 60_000 });
+        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(began - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: Math.min(8 * 60_000, Math.max(60_000, runLeft() + 60_000)) });
         const id = /CHANNEL (0x[0-9a-f]{64})/i.exec(f.stdout ?? '')?.[1];
         if (id) row.channelId = id.toLowerCase();
       }
