@@ -19,6 +19,9 @@
  *   that lags does not have the block of our open yet. 2026-12-26 18:03 UTC: the SDK gave up a live
  *   6.82 FLOP channel a minute after opening it (0x31c5b141), 2.3 FLOP of fees. A closed channel
  *   stays readable as Closed, so "not there" never means that it ended.
+ *   It also says how long the miner's answer to our open took to land (landing, in blocks): its settle
+ *   goes the same way. 2026-12-26 20:00 UTC, 0x582ee3f5: 525 blocks for the one, 539 for the other, where
+ *   closeBlocks keeps 240 (multi-turn.mjs nextTurn).
  */
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (err) => String(err?.message ?? err);
@@ -28,13 +31,19 @@ export const refusedEarly = (err) => /→ (401|429|503)\b/.test(text(err));
 /** Worth sending again when the content is a signed fact the miner may already hold. */
 export const worthResending = (err) => !/→ (400|404|409|413|422)\b/.test(text(err));
 
+const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString('hex')}`);
+
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
   redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000
 } = {}) {
-  const forceOpen = rt.chain.forceOpen.bind(rt.chain);
-  rt.chain.forceOpen = (open) => forceOpen({ ...open, maxTurns });
+  // The channel is named as soon as it exists: whoever has to end this session knows which one to look
+  // after (spend-lib openedId).
+  const named = (r) => { if (r?.channelId) log(`channel ${hex(r.channelId)} is on the chain`); return r; };
+  const forceOpen = rt.chain.forceOpen.bind(rt.chain); const offerOpen = rt.chain.openChannelWithOffer?.bind(rt.chain);
+  rt.chain.forceOpen = async (open) => named(await forceOpen({ ...open, maxTurns }));
+  if (offerOpen) rt.chain.openChannelWithOffer = async (...a) => named(await offerOpen(...a));
   rt.chain.forceSettle = async () => { throw new Error('force settle is off (it needs evidence only the miner has, or locks the escrow for 12 days); the escrow comes back after the window'); };
   rt.pause = () => sleep(pauseMs);
 
@@ -65,11 +74,13 @@ export function tuneRuntime(rt, {
     return t;
   };
 
-  const snapshot = rt.snapshot.bind(rt);
+  const snapshot = rt.snapshot.bind(rt); let asked = null; // the first block that showed our open waiting for the miner
   rt.snapshot = async (id) => {
     for (const began = now(); ;) {
-      const s = await snapshot(id);
-      const c = s.channel;
+      const seen = await snapshot(id);
+      const c = seen.channel;
+      if (c?.state === 'PendingAck') asked ??= seen.block;
+      const s = { ...seen, landing: asked !== null && c?.openedAt > asked ? c.openedAt - asked : 0n };
       if (!c) {
         if (now() - began > absentMs) return s;
         log('the node that answered does not have the channel yet; asked again');

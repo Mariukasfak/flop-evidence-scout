@@ -736,6 +736,9 @@ export function dearLooks(ids, state = {}, { mult, blocked = false } = {}, now =
   return ids.filter((id) => !rests(id) || again.has(id));
 }
 
+/** The channel a session said it had opened (session-runtime named), from what it had printed when it was ended. */
+export const openedId = (printed) => /channel (0x[0-9a-f]{64}) is on the chain/i.exec(String(printed ?? ''))?.[1].toLowerCase() ?? null;
+
 /**
  * The journal row for a direct session that auto-spend had to kill (spawnSync timeout): the
  * session wrote 'start' but never its result, so without this row the gate forgot the failure

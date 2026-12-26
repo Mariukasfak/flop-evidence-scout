@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, TURN_POLICY } from '../chain/multi-turn.mjs';
+import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, closing, TURN_POLICY } from '../chain/multi-turn.mjs';
+import { openedId } from '../chain/spend-lib.mjs';
 import { tuneRuntime, refusedEarly, worthResending, closeDelivery } from '../chain/session-runtime.mjs';
 import { workQueue, estTokens } from '../chain/work-queue.mjs';
 
@@ -153,7 +154,20 @@ test('tuneRuntime: a fresh channel that a lagging node does not have yet is aske
   assert.equal((await never.snapshot('id')).channel, null); assert.ok(t > 180_000 && t < 200_000);
 });
 
-const closing = (o) => {
+test('a miner whose answer to our open took long to land gets as long for the settle (2026-12-26, 0x582ee3f5)', async () => {
+  const lines = []; let n = 0; const id = '0x582ee3f51a19766d8423697ceaeeffc938b1f0baedaaef34868283de99f3e77e';
+  const states = [{ block: 2_031_060n, channel: null }, { block: 2_031_062n, channel: channel({ state: 'PendingAck', openedAt: 2_031_060n }) }, { block: 2_031_300n, channel: channel({ state: 'PendingAck', openedAt: 2_031_060n }) }, { block: 2_031_594n, channel: channel({ openedAt: 2_031_585n }) }];
+  const rt = tuneRuntime(plainRuntime({ snapshot: async () => states[Math.min(n++, 3)] }), { sleep: async () => {}, log: (l) => lines.push(l) });
+  rt.chain.forceOpen = tuneRuntime(plainRuntime({ chain: { forceOpen: async () => ({ channelId: Buffer.from(id.slice(2), 'hex'), ackDeadline: 9n }), openChannelWithOffer: async (o) => ({ ...o, channelId: id }), forceSettle: async () => 'sent' } }), { log: (l) => lines.push(l) }).chain.forceOpen;
+  await rt.chain.forceOpen({}); assert.ok(lines.includes(`channel ${id} is on the chain`)); assert.equal(openedId(`19:44:58 ${lines[0]}\n20:02:00 turn 0`), id); for (const none of ['', undefined, 'channel null (inspect']) assert.equal(openedId(none), null);
+  for (let i = 0; i < 2; i++) assert.equal((await rt.snapshot(id)).landing, 0n); const s = await rt.snapshot(id); assert.equal(s.landing, 523n);
+  // Kept for the settle: 784 blocks, where the settle then took 539; at most two fifths of the window, never under closeBlocks.
+  assert.equal(closing(523n, 2078n), 784n); assert.equal(closing(2000n, 2078n), 831n); assert.equal(closing(12n, 3600n), TURN_POLICY.closeBlocks); assert.equal(closing(0n, 300n), TURN_POLICY.closeBlocks);
+  const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2078n, snapshotCap: 31_702n, currentCap: 31_702n, escrow: 10n ** 19n }); const ask = (landing, block) => nextTurn({ block, channel: c, aggregateGn: 1_000_000n, turns: 3, estGn: 1_600_000n, maxTurns: 40, landing });
+  assert.ok(ask(523n, 2200n).go); assert.match(ask(523n, 2300n).stop, /the window leaves no room/); assert.ok(ask(0n, 2700n).go); assert.ok(roomLeft({ channel: c, aggregateGn: 0n, landing: 523n }) < roomLeft({ channel: c, aggregateGn: 0n }));
+});
+
+const closingRun = (o) => {
   let t = 0; let block = 2000n;
   const rt = tuneRuntime(plainRuntime({ snapshot: async () => { if (o.blind?.(block)) { block++; throw new Error('RPC HTTP 502'); } const s = o.state(block); return { block: block++, channel: channel({ state: s, openedAt: 1003n }) }; } }),
     { sleep: async (ms) => { t += ms; }, now: () => t, findOutcome: async () => o.found, deliverClose: async (...a) => o.deliver(...a), chainFaultMs: 60_000 });
@@ -162,16 +176,16 @@ const closing = (o) => {
 
 test('close: a settlement the miner did not take is handed over again, and the outcome comes from the chain', async () => {
   let handed = 0;
-  const r = await closing({ state: () => (handed >= 2 ? 'Closed' : 'Open'), found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 85n, burned: 0n, txHash: '0xaa', block: 2050 }, deliver: async () => { handed++; if (handed === 1) throw new Error('https://e/session/close → 502 bad gateway'); return { txHash: '0xaa' }; } });
+  const r = await closingRun({ state: () => (handed >= 2 ? 'Closed' : 'Open'), found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 85n, burned: 0n, txHash: '0xaa', block: 2050 }, deliver: async () => { handed++; if (handed === 1) throw new Error('https://e/session/close → 502 bad gateway'); return { txHash: '0xaa' }; } });
   assert.deepEqual(r, { channelId: 'c', minerPaid: 85n, burned: 0n, aggregateGn: 5n, cooperative: true, txHash: '0xaa' });
   assert.equal(handed, 2);
 });
 
 test('close: ends with the codes the SDK knows when nothing settles, and rides out a chain that does not answer', async () => {
-  await assert.rejects(closing({ state: () => 'Open', deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /not finalized within the channel lifetime/.test(e.message));
-  await assert.rejects(closing({ state: () => 'Closed', found: { method: 'TimedOutRefunded', txHash: '0xbb' }, deliver: async () => null }), (e) => e.code === 'TERMINAL_OUTCOME');
-  await assert.rejects(closing({ state: () => 'Open', blind: () => true, deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /could not be read/.test(e.message));
-  const ok = await closing({ state: (b) => (b > 2010n ? 'Closed' : 'Open'), blind: (b) => b > 2002n && b < 2006n, found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 1n, burned: 0n, txHash: '0xcc' }, deliver: async () => null });
+  await assert.rejects(closingRun({ state: () => 'Open', deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /not finalized within the channel lifetime/.test(e.message));
+  await assert.rejects(closingRun({ state: () => 'Closed', found: { method: 'TimedOutRefunded', txHash: '0xbb' }, deliver: async () => null }), (e) => e.code === 'TERMINAL_OUTCOME');
+  await assert.rejects(closingRun({ state: () => 'Open', blind: () => true, deliver: async () => null }), (e) => e.code === 'RECONCILIATION_UNKNOWN' && /could not be read/.test(e.message));
+  const ok = await closingRun({ state: (b) => (b > 2010n ? 'Closed' : 'Open'), blind: (b) => b > 2002n && b < 2006n, found: { method: 'Settled', cooperative: true, aggregateGn: 5n, minerPaid: 1n, burned: 0n, txHash: '0xcc' }, deliver: async () => null });
   assert.equal(ok.txHash, '0xcc');
 });
 

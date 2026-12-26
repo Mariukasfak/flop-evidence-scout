@@ -26,7 +26,8 @@
  * answer takes 15-60 s whatever was read, and a long text brings more G_n a token.
  */
 export const TURN_POLICY = Object.freeze({
-  // Blocks kept free before the window ends. A settle lands 13-150 blocks after it is allowed.
+  // Blocks kept free before the window ends. A settle lands 13-150 blocks after it is allowed; when the
+  // miner's answer to our open took long to land, so will the settle (closing).
   closeBlocks: 240n,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
@@ -106,12 +107,16 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   return { turns, window, firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
+/** How many blocks the channel lasts for us, and how many of them are kept for the settle: half as many again as the miner's answer to our open took (landing), at most two fifths. */
+const lasting = (channel, window) => (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
+export const closing = (landing, lasts, policy = TURN_POLICY) => { const long = min(landing * 3n / 2n, lasts * 2n / 5n); return long > policy.closeBlocks ? long : policy.closeBlocks; };
+
 /**
  * May one more turn of about estGn start? { go } | { wait: blocks } | { stop: why }.
  * channel: the runtime's snapshot; aggregateGn and turns: what is verified so far; window: the blocks
  * we planned with, when the channel itself lasts longer (an offer brings its own).
  */
-export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns, window = null }, policy = TURN_POLICY) {
+export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns, window = null, landing = 0n }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open') return { stop: `the channel is ${channel?.state ?? 'gone'}` };
   if (turns >= maxTurns) return { stop: `turn limit ${maxTurns}` };
   if (channel.snapshotCap === null || channel.currentCap === null) return { stop: 'the miner has no calibrated capacity' };
@@ -120,9 +125,9 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
   const total = aggregateGn + estGn;
   if (basePerTurn * BigInt(turns + 1) + total * (channel.pricePerGn ?? 0n) > channel.escrow) return { stop: 'the escrow covers no further turn' };
   const allowedAt = channel.authoredOpenedAt + ceilDiv(total, rate);
-  const end = channel.openedAt + (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
+  const lasts = lasting(channel, window); const end = channel.openedAt + lasts;
   const doneAt = block + policy.turnBlocks > allowedAt ? block + policy.turnBlocks : allowedAt;
-  if (doneAt + policy.closeBlocks > end) return { stop: 'the window leaves no room for another turn and the settle' };
+  if (doneAt + closing(landing, lasts, policy) > end) return { stop: 'the window leaves no room for another turn and the settle' };
   const wait = allowedAt - policy.turnBlocks - block;
   return wait > 0n ? { wait: Number(wait) } : { go: true };
 }
@@ -140,10 +145,10 @@ export function turnFault(err) {
 }
 
 /** G_n the channel can still settle by the end of the window, at its own rate. */
-export function roomLeft({ channel, aggregateGn, window = null }, policy = TURN_POLICY) {
+export function roomLeft({ channel, aggregateGn, window = null, landing = 0n }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open' || channel.snapshotCap === null || channel.currentCap === null) return 0;
-  const lasts = window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration;
-  const blocks = channel.openedAt + lasts - policy.closeBlocks - channel.authoredOpenedAt;
+  const lasts = lasting(channel, window);
+  const blocks = channel.openedAt + lasts - closing(landing, lasts, policy) - channel.authoredOpenedAt;
   return Math.max(0, Number(min(channel.snapshotCap, channel.currentCap) * policy.capPct / 100n * blocks - aggregateGn));
 }
 
