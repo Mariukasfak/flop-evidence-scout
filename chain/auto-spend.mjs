@@ -12,7 +12,7 @@
  * For each agent (Scribe, then Scout): when its free balance leaves at least 0.6 FLOP above
  * the 0.3 FLOP fee reserve and spend-lib's gate is clear (no session in flight, under two
  * failures a day, a pause after a failure), take the miner on tensormesh's list
- * (flop.tensormesh.app/api/miners, operator invites outside buyers in flop-labs/network#1884)
+ * (flop.tensornet.app/api/miners, operator invites outside buyers in flop-labs/network#1884)
  * where a FLOP settles the most work (spend-lib bestLanes; not one that failed us in 24 h) and run one
  * direct-session.mjs --scored session there with its smallest escrow: on the offer it signs when asked
  * (laneByOffer), or without one at the price it lists for that (plainTerms, since 2026-12-24).
@@ -44,20 +44,21 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
-const PICK = 'https://flop.tensormesh.app/api/pick';
 // 14b first: about twice the G_n of 8b per session (2026-12-10: 111,021 for 3.947 FLOP vs
 // 55-61k for 2 FLOP on 8b), and under min(escrow, G_n x price) more G_n can only help.
 const MODELS = ['qwen/qwen3-14b', 'qwen/qwen3-8b'];
 const MAILBOX = 'https://mailbox.testnet.flop.network/api/session-offers';
-// tensormesh's own offer index (its homepage: "Connect a buyer client: FLOP_INDEXER_URL=https://flop.tensormesh.app",
+// tensormesh's own offer index (its homepage: "Connect a buyer client: FLOP_INDEXER_URL=https://flop.tensornet.app",
 // "Request a fresh offer only when ready to open one"). 2026-12-17 08:08 UTC edge-06 opened on a
 // mailbox copy of its offer answered /session/ack 401 unauthorized; tensormesh edges open on its own.
-const TM_OFFERS = 'https://flop.tensormesh.app/api/session-offers';
-const MINERS = 'https://flop.tensormesh.app/api/miners';
+const TM_HOME = await operatorHome((u) => getJson(u, 20_000));
+const PICK = `${TM_HOME}/api/pick`;
+const TM_OFFERS = `${TM_HOME}/api/session-offers`;
+const MINERS = `${TM_HOME}/api/miners`;
 const args = process.argv.slice(2);
 const check = args.includes('--check');
 const only = opt(args, 'agent', null);

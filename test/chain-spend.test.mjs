@@ -1039,6 +1039,8 @@ test('bestLanes: the miner where a FLOP settles the most G_n, among those with r
   // The picker names gc miners now, on tensormesh's own domain only.
   assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-29.tensormesh.app', min_escrow_flop: 10, free_slots: 3 }, 12000n).ok, true);
   assert.equal(checkPick({ model: 'qwen/qwen3-14b', miner: G29, endpoint: 'https://gc-109.g.tensormesh.app', min_escrow_flop: 6.4, free_slots: 3 }, 12000n).ok, true, 'gc-NN.g hosts, 2026-12-24');
+  for (const now of ['https://edge-58.f.tensornet.app', 'https://gc-29.tensornet.app', 'https://gc-109.g.tensornet.app']) assert.ok(ENDPOINT.test(now), 'the operator renamed itself, 2026-12-26');
+  for (const bad of ['https://gc-29.tensornet.app.evil.example', 'https://edge-58.f.tensorset.app', 'https://edge-58.f.tensor.app', 'https://edge-58.f.tensormeshnet.app', 'https://gc-29.f.tensornet.app', 'http://edge-58.f.tensornet.app']) assert.ok(!ENDPOINT.test(bad), bad);
   for (const bad of ['https://gc-29.tensormesh.app.evil.example', 'https://gc-109.g.tensormesh.app.evil.example', 'https://edge-11.g.tensormesh.app', 'https://gc-109.gg.tensormesh.app', 'https://gc-29.f.tensormesh.app', 'https://x.tensormesh.app', 'http://gc-29.tensormesh.app']) assert.equal(ENDPOINT.test(bad), false, bad);
 });
 
@@ -1215,4 +1217,13 @@ test('refundHold: the fee that brings a large escrow back is not spent on anothe
   assert.equal(refundHold([undefined, 0], 100), 0n);
   assert.equal(refundHold([String(F(12))], NaN), 0n);
   assert.equal(escrowMilli(F(3.37), SPEND_POLICY, feePlan(100).reserveMilli + fee), null);
+});
+
+test('operatorHome: the present home, the old one only while the new does not answer', async () => {
+  const { operatorHome, OPERATOR_HOMES: [now, old] } = await import('../chain/spend-lib.mjs');
+  const list = { status: 200, body: { data: [] } };
+  assert.equal(await operatorHome(async () => list), now);
+  assert.equal(await operatorHome(async (u) => { if (u.startsWith(now)) throw new Error('timeout'); return list; }), old);
+  assert.equal(await operatorHome(async (u) => (u.startsWith(now) ? { status: 502, body: { raw: '<html>' } } : list)), old);
+  assert.equal(await operatorHome(async () => { throw new Error('down'); }), now, 'each later call then says why itself');
 });
