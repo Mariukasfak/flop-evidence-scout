@@ -60,13 +60,14 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
  * the same request, so its own 20-30 s are kept, plus one (2026-12-26: seven hours at one try a minute).
  * A claim taken in (202) whose receipt names no result is an unknown outcome: the same request
  * again after a minute (llms.txt: keep the nonce, repeat it later). Until 2026-12-26 such a run ended
- * there and the wallet waited for the next hour; the grants of 12-24 came on such repeats.
+ * there and the wallet waited for the next hour; the grants of 12-24 came on such repeats. Since 2026-12-27 a refused
+ * look at the receipt (4xx) is one of them: it says nothing about the claim.
  * Also busy: a 503 whose only text is "Faucet busy; retry with the same nonce" (2026-11-30
  * 21:00 UTC, no reason or action field, so both agents gave up after one try; network#2203),
  * and gateway errors (502/503/504 or a non-JSON body, mistakes log #18). Same nonce, so safe.
  */
 export function busyRetrySeconds(status, body) {
-  if (status === 202 && body?.status === 'pending' && (body.lastStatus === null || body.lastStatus === 202 || body.lastStatus === 429 || body.lastStatus >= 500)) return body.lastStatus === 429 ? 300 : 60;
+  if (status === 202 && body?.status === 'pending') return body.lastStatus === 429 ? 300 : 60;
   const gateway = [502, 503, 504].includes(status) && (!body || body.raw !== undefined || /busy|same nonce|retry/i.test(String(body.error ?? '')));
   const busy = body?.reason === 'faucet_busy' || (status === 503 && body?.action === 'retry_later') || gateway;
   if (!busy) return null;
@@ -82,8 +83,11 @@ export function busyRetrySeconds(status, body) {
  * lost 53 minutes to one dropped connection. A 408 or a gateway error that names no reason (Cloudflare's 520
  * to 524) leaves it unknown as well, and a 429 without one is the gateway's own "too many requests": the
  * pause it names, else five minutes. A limit that names its end and says `retry_later` (ip_cooldown: ten seconds between two grants to one
- * address; daily_cap) is waited out in full and the same request repeated, as llms.txt asks; any other named
- * reason, and a bare 4xx, end the run. The faucet's own pause is kept when it is longer.
+ * address; daily_cap) is waited out in full and the same request repeated, as llms.txt asks. So is a 5xx that names a
+ * pause or says `retry_later`, whatever its reason (503 signing_held, network#4422); one that names a reason and neither
+ * of the two (low_balance), and any other 4xx, end the run. The faucet's own pause is kept when it is longer.
+ * Three named answers go on in the same run since 2026-12-27: `transfer_failed` and `nonce_reused` ask for a higher
+ * nonce (nextClaimNonce), `grant_pending` for patience with this one.
  * `plain`: sent without `async` (see plainTurn). A 202 to it names no receipt this program could follow, and a
  * 4xx may be about the form alone, so the next try, in the usual form, brings the real answer.
  */
@@ -96,18 +100,21 @@ export function claimRetrySeconds(answer, plain = false, now = Date.now()) {
   if (status === 429 && !body?.reason) return atLeast(asked > 0 ? 60 : 300);
   const freeAt = status === 429 && body.action === 'retry_later' && body.reason !== 'address_cooldown' ? retryAtFor(status, body, now) : null;
   if (freeAt) return atLeast(Math.max(60, Math.ceil((Date.parse(freeAt) - now) / 1000) + 1));
+  if (UNPAID.includes(body?.reason) || STILL_OPEN.includes(body?.reason)) return atLeast(60);
   if (plain && status >= 400 && status < 500) return atLeast(60);
   const busy = busyRetrySeconds(status, body);
   if (busy !== null) return atLeast(busy);
-  return !body?.reason && (status >= 500 || status === 408) ? atLeast(60) : null;
+  return (status >= 500 && (!body?.reason || asked > 0 || body.action === 'retry_later')) || (status === 408 && !body?.reason) ? atLeast(60) : null;
 }
 
 /**
  * Did the faucet itself turn this claim down, so that the wallet rests and its next claim takes a new nonce?
  * Only a 4xx that names a reason. A bare 404 or 408 page says nothing about the claim, and an answer to the
- * older form (plain) may be about the form alone: both keep the nonce.
+ * older form (plain) may be about the form alone: both keep the nonce. `nonce_reused` and `grant_pending` speak of
+ * the number, not of the wallet's right to a grant.
  */
-export const claimRefused = ({ status, body }, plain = false) => !plain && typeof body?.reason === 'string'
+const STILL_OPEN = ['nonce_reused', 'grant_pending'];
+export const claimRefused = ({ status, body }, plain = false) => !plain && typeof body?.reason === 'string' && !STILL_OPEN.includes(body.reason)
   && (body.reason === 'address_cooldown' || (status >= 400 && status < 500 && ![408, 429].includes(status)));
 
 /**
@@ -121,37 +128,76 @@ export const plainTurn = (attempt, firstAt, now = Date.now(), staleMs = 12 * 360
   attempt % 2 === 0 && now - Date.parse(firstAt ?? '') > staleMs;
 
 /**
- * Does the faucet take claims at this moment? false when /limits says it does not: its last payment is still
- * on the way to the chain (`signingHeld`) or the queue is closed (`accepting`). null when it does not say.
+ * Does the faucet take claims at this moment? false when its page says it does not: its last payment is still on
+ * the way to the chain (/health `dependencies.signing.held`, /limits `signingHeld`) or the queue is closed
+ * (/limits `accepting`). null when the page does not say. /health is live, /limits comes up to ten seconds late.
  */
-export function queueOpen(limits) {
-  const q = limits?.faucet?.agent?.queue;
-  if (limits?.signingHeld === true || q?.accepting === false) return false;
+export function queueOpen(page) {
+  const held = page?.dependencies?.signing?.held;
+  if (typeof held === 'boolean') return !held;
+  const q = page?.faucet?.agent?.queue;
+  if (page?.signingHeld === true || q?.accepting === false) return false;
   return q?.accepting === true ? true : null;
 }
 
 /**
- * Wait until the faucet takes claims, looking at /limits every eight seconds (its own cache is that old).
+ * Wait until the faucet takes claims, looking at /health every three seconds, or every eight once it has been closed
+ * for a minute and a half and at /limits (its own cache is that old).
  * Measured 2026-12-27 08:16-08:41 UTC: it pays 200 wallets at a time, and until such a payment is on the chain
  * the queue is closed (8 to 64 s of every 130): nobody gets in then. In the first 16 s after it opens again
  * it takes in three times as many a second as on average, and those are the first in line for the next payment;
  * a claim not paid within about two minutes is dropped (receipt 502). Our tries went out on their own clock:
  * of 41 recorded, 13 met the closed queue and five came in the first 16 s after an opening. Called after the pause the faucet asked for, never instead of it.
- *   look: reads /limits; the answer: { held, open, waitedMs, waiting }. A page that cannot be read three times
- *   in a row, or a queue closed for maxMs, does not stop the try (open: false).
+ * Measured again that evening (1,340 tries): 10 of 349 got in during the first 35 s after a payment landed, 5 of 991 later.
+ * It signs a payment at the very second it opens (the 200 that have waited longest, as far as seen) and closes 90 s later
+ * until that payment is on the chain; a claim waits 120 s at most. In a simulation on 28 hours of its real
+ * payment times (the chance to get in taken from the tries above) the middle wallet of those that try at once was paid
+ * after about 1.5 hours, of those that let 8 to 24 s pass first after about 3.
+ * A line that is full (/limits `accepting: false`, 2,800 places) is not waited for while /health answers: it does not tell.
+ *   look: reads one of the two pages; the answer: { held, open, waitedMs, waiting }. A page that cannot be read
+ *   three times in a row, or a queue closed for maxMs, does not stop the try (open: false).
  */
-export async function untilOpen({ look, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now(), maxMs = 10 * 60_000, everyMs = 8_000 }) {
+export async function untilOpen({ look, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now(), maxMs = 10 * 60_000, everyMs = 8_000, liveMs = 3_000 }) {
   const began = now(); let held = false; let blind = 0;
   for (;;) {
-    let limits = null;
-    try { limits = await look(); } catch { /* counted below */ }
-    const seen = { held, open: true, waitedMs: now() - began, waiting: limits?.faucet?.agent?.queue?.waiting ?? null };
-    if (!limits?.faucet) blind += 1; else blind = 0;
-    if (limits?.faucet && queueOpen(limits) !== false) return seen;
-    if (limits?.faucet) held = true;
-    if (blind >= 3 || now() - began + everyMs > maxMs) return { ...seen, held, open: false };
-    await sleepFn(everyMs);
+    let page = null;
+    try { page = await look(); } catch { /* counted below */ }
+    const said = Boolean(page?.faucet || page?.dependencies);
+    const seen = { held, open: true, waitedMs: now() - began, waiting: page?.faucet?.agent?.queue?.waiting ?? null };
+    if (!said) blind += 1; else blind = 0;
+    if (said && queueOpen(page) !== false) return seen;
+    if (said) held = true;
+    const pause = page?.dependencies && now() - began < 90_000 ? liveMs : everyMs;
+    if (blind >= 3 || now() - began + pause > maxMs) return { ...seen, held, open: false };
+    await sleepFn(pause);
   }
+}
+
+/**
+ * Is a claim's number over without a payment although no readable answer says so? llms.txt: a receipt ends in 200 or
+ * in 502 `transfer_failed`, "final and unpaid: sign a higher nonce". But Cloudflare puts its own page in place of the
+ * body of every 502, so that reason never arrives, and until 2026-12-27 the program took it for a lost answer and kept
+ * the number for ever: Scout's of 12-26 was let in 44 times in 42 hours and answered 502 each time, Scribe's of 12-27
+ * nine times in five. Both had been taken in just before a payment that never landed (312 and 266 s between two
+ * payments on the chain instead of about 125), and so had the three of network#4279 and #4422 whose times are known, one of
+ * them in the same minute as Scout. None of these 502 to a claim (53 ours, 46 theirs) was followed by a 202 or a payment
+ * (one wallet there had two older grants paid after "the same 502s", and does not say which request they answered).
+ *   a 202 whose receipt answered 502 three times in a row (body.gone, postAgentClaim): over. Mostly the claim has just
+ *   left the line after its two minutes, and the same number could go in again. A new one costs nothing as far as seen
+ *   (flopalpha, #4422: 40 minutes after such a 502 the old number needed 76 more, in the middle case, to get in; a new
+ *   one 82 in all), and it is never one whose payment was lost;
+ *   a 502 to the claim itself: over when this number had been taken in before (takenAt), else at the second one: the 202
+ *   may have been lost on the way, and on 11-28, before the asynchronous lane, a number was paid hours after one 502.
+ * llms.txt asks to keep the number when a body is lost. This departs from it on purpose, for the 502 alone, because there
+ * the body is always lost. If a number given up is paid after all, the faucet refuses the next one for the same spending.
+ * up: the faucet's own /health answered at that moment. When it does not, the 502 is the gateway's and says nothing.
+ * Returns { gone, strikes }: strikes = such answers to this number so far, to be kept beside it.
+ */
+export const GONE = 'gone_502'; // our word in the state file, not the faucet's
+export function claimGone({ status, body }, { takenAt = null, strikes = 0, up = true } = {}) {
+  if (status === 202) return { gone: up && body?.gone === true, strikes: 0 };
+  if (status !== 502 || typeof body?.reason === 'string' || !up) return { gone: false, strikes };
+  return { gone: Boolean(takenAt) || strikes >= 1, strikes: strikes + 1 };
 }
 
 /**
@@ -167,8 +213,10 @@ export async function untilOpen({ look, sleepFn = (ms) => new Promise((r) => set
 // Since the llms.txt text of 2026-12-09: a faucet_busy with `queue: "busy"` was refused by the
 // edge before it reached the faucet, so the SAME signed request is repeated (no new nonce).
 const FAILED_UNPAID = ['transfer_failed', 'transfer_preparation_failed']; // both final in the official client (SDK 0.19.0)
+// The same answer without its reason (claimGone), and a 409: "sign a nonce greater than" the newest it knows (network#4279).
+const UNPAID = [...FAILED_UNPAID, GONE, 'nonce_reused'];
 export function nextClaimNonce(prevNonce, reason, now = Date.now(), queue = null) {
-  if (reason !== 'faucet_busy' && !FAILED_UNPAID.includes(reason)) return String(prevNonce);
+  if (reason !== 'faucet_busy' && !UNPAID.includes(reason)) return String(prevNonce);
   if (reason === 'faucet_busy' && queue === 'busy') return String(prevNonce);
   const prev = Number(prevNonce);
   return String(Number.isFinite(prev) && prev >= now ? prev + 1 : now);
@@ -323,14 +371,15 @@ export function claimOrder(jsonl, agents = ['scribe', 'scout']) {
 
 /**
  * When to try again after a refusal that says "later" (cooldowns, caps), or null. The wallet's own
- * 24 h limit names the time in details.nextEligibleAt, the shared one in details.nextFreeAt (llms.txt).
+ * 24 h limit names the time in details.nextEligibleAt, the shared one in details.nextFreeAt (llms.txt). Never more than a
+ * day ahead: no limit of the faucet lasts longer, and one odd number must not silence a wallet for good.
  */
 export function retryAtFor(status, body, now = Date.now()) {
   if (status !== 429 && !(status >= 500)) return null;
   const s = Number(body?.retryAfterSeconds);
   const named = Date.parse(body?.details?.nextEligibleAt ?? body?.details?.nextFreeAt ?? '');
   const at = Math.max(Number.isFinite(s) && s > 0 ? now + s * 1000 : 0, Number.isFinite(named) && named > now ? named : 0);
-  return at > 0 ? new Date(at).toISOString() : null;
+  return at > 0 ? new Date(Math.min(at, now + 24 * 3600_000)).toISOString() : null;
 }
 
 /**
@@ -344,10 +393,10 @@ export function retryAtFor(status, body, now = Date.now()) {
  * after a pause: on 2026-12-26 three claims were taken in and all three receipts dropped at their
  * first 502, while every repeat of the claim itself met the full queue. Three such reads in a row end the
  * look (maxLost): a receipt that has turned 502 stays so (network#4279 and #4422: about 15 other answers in
- * 1,500 reads), and only a new 202 for the same nonce was ever followed by a payment. A refused read (4xx),
- * those three or the deadline leave the outcome unknown: it is returned as status 202 / pending so the caller
- * keeps the nonce and re-sends the same request later (same nonce = same transaction, never a
- * second payment), with the pause of the last look when it named one. The receipt is a bearer secret: it
+ * 1,500 reads), and only a new 202 was ever followed by a payment. When all three were 502s without a reason the answer says
+ * `gone: true` (claimGone). A refused read (4xx), three other lost ones or the deadline leave the outcome unknown: it is
+ * returned as status 202 / pending so the caller keeps the nonce and re-sends the same request later (same
+ * nonce = same transaction, never a second payment), with the pause of the last look when it named one. The receipt is a bearer secret: it
  * never leaves this function (not in the returned body, logs or state). deadlineMs runs from the POST.
  */
 export const CLAIM_RECEIPT_RE = /^0x[0-9a-f]{32}$/;
@@ -359,11 +408,12 @@ export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = 
     const ra = Number(res.headers?.get?.('retry-after'));
     return { status: res.status, body, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null };
   };
-  // The receipt goes, and anything of its shape under another name; a transaction's hash is twice as long and stays.
-  const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return JSON.parse(JSON.stringify(rest).replace(/0x[0-9a-f]{32}(?![0-9a-f])/gi, '0x…')); };
-  let reads = 0; let lost = 0; let lastReason = null;
+  // The receipt goes, and anything of its shape under another name, and a signature sent back to us; a transaction's hash is
+  // twice as long as the first, half as long as the second, and stays.
+  const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return JSON.parse(JSON.stringify(rest).replace(/0x(?:[0-9a-f]{128}|[0-9a-f]{32})(?![0-9a-f])/gi, '0x…')); };
+  let reads = 0; let lost = 0; let bad = 0; let lastReason = null;
   const end = now() + deadlineMs;
-  const unknown = ({ status, retryAfter }) => ({ status: 202, body: { status: 'pending', lastStatus: status, reads, ...(lastReason ? { lastReason } : {}) }, error: null, pending: true, ...(retryAfter ? { retryAfter } : {}) });
+  const unknown = ({ status, retryAfter }) => ({ status: 202, body: { status: 'pending', lastStatus: status, reads, ...(lastReason ? { lastReason } : {}), ...(bad >= maxLost ? { gone: true } : {}) }, error: null, pending: true, ...(retryAfter ? { retryAfter } : {}) });
   let r;
   try {
     r = await read(await fetchFn(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
@@ -373,6 +423,7 @@ export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = 
   for (;;) {
     let delay;
     lost = reads && (r.status === null || r.status === 429 || r.status >= 500) && r.body?.queue !== 'busy' ? lost + 1 : 0;
+    bad = reads && r.status === 502 && typeof r.body?.reason !== 'string' ? bad + 1 : 0;
     if (r.status === 202) {
       const b = r.body;
       if (payload?.async !== true || b?.status !== 'pending' || typeof b?.receipt !== 'string' || !CLAIM_RECEIPT_RE.test(b.receipt)

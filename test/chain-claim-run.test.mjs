@@ -20,26 +20,33 @@ const PAID = { success: true, amount: 100, txHash: TX, status: 'finalized' };
 // What the made-up faucet answers to a POST or to a look at the receipt: [status, body, Retry-After].
 const ANSWERS = {
   busy: [503, EDGE, 25], full: [503, FULL], gateway: [524, 'error code: 524'], limited: [429, 'error code: 1015'], paid: [200, PAID],
-  taken: [202, { success: false, status: 'pending', receipt: RECEIPT }, 3], slow: [202, { success: false, status: 'pending', receipt: RECEIPT }, 25], away: [429, 'error code: 1015', 3600], lost: [502, 'error code: 502'], page404: [404, '<html>not here</html>'],
+  taken: [202, { success: false, status: 'pending', receipt: RECEIPT }, 3], slow: [202, { success: false, status: 'pending', receipt: RECEIPT }, 25], away: [429, 'error code: 1015', 3600], lost: [502, 'error code: 502'], failed: [502, { success: false, reason: 'transfer_failed', error: 'Transfer failed' }],
+  reused: [409, { success: false, reason: 'nonce_reused', error: 'sign a nonce greater than 1798320119949' }], pending: [409, { success: false, reason: 'grant_pending', action: 'retry_later', retryAfterSeconds: 90 }], page404: [404, '<html>not here</html>'],
+  lost60: [502, 'error code: 502', 60], later: [409, { success: false, reason: 'grant_pending', action: 'retry_later', retryAfterSeconds: 5400 }], number: [503, { reason: 503, error: 'busy' }], object: [503, { reason: { code: 7 }, action: 'retry_later' }], refused: [404, { success: false, error: 'receipt_unknown' }, 5400],
   form: [400, { success: false, reason: 'async_required', action: 'fix_request', error: 'Use the async lane' }],
   cooldown: [429, { success: false, reason: 'ip_cooldown', action: 'retry_later', retryAfterSeconds: 10, error: 'This IP funded recently' }, 10],
   spend: [403, { success: false, reason: 'agent_spend_missing', action: 'fix_request', error: 'Spend the last grant first' }],
 };
 
 /** One run: a copy of the program with the faucet's address, the clock, the keys and the pauses replaced. */
-async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', posts = [], reads = [], rest = 'busy', capFree = null } = {}) {
+async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', health = 'x', posts = [], reads = [], rest = 'busy', capFree = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-run-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const stateFile = path.join(dir, 'data', 'local', 'flop-testnet-claim-state.json');
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   if (before) fs.writeFileSync(stateFile, JSON.stringify({ [agent]: before }));
   const state = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'))[agent];
-  const sent = []; let chainLooks = 0; let limitLooks = 0; let looks = 0;
+  const sent = []; let chainLooks = 0; let limitLooks = 0; let healthLooks = 0; let looks = 0;
   const server = http.createServer((req, res) => {
     let data = '';
     req.on('data', (d) => { data += d; }).on('end', () => {
       const send = ([status, body, wait]) => { res.writeHead(status, { 'content-type': 'application/json', ...(wait ? { 'retry-after': String(wait) } : {}) }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
       if (req.url === '/chain') return send({ x: [502, 'error code: 502'], l: [429, 'error code: 1015', 3600], m: [429, 'error code: 1015'] }[chain[chainLooks++]] ?? [200, { network: 'testnet', genesisHash: GENESIS, asyncClaims: true, ss58Format: 42 }]);
+      if (req.url === '/health') {
+        // One letter a look, the last one stays: o signs, h held, x not readable, d the gateway's 502, n a page that does not say, l "too many looks".
+        const c = health[Math.min(healthLooks++, health.length - 1)]; if (c === 'x') return send([404, '<html>not here</html>']); if (c === 'd') return send([502, 'error code: 502']); if (c === 'l') return send([429, 'error code: 1015']);
+        return send([200, { live: true, ready: c === 'o', dependencies: { signer: { ok: true }, ...(c === 'n' ? {} : { signing: c === 'h' ? { held: true, reason: 'fence', sinceSeconds: 3 } : { held: false } }) } }]);
+      }
       if (req.url === '/limits') {
         // One letter a look: o open, c closed, x a page that cannot be read, l "too many looks" (h: for an hour), f the daily cap is
         // full until `capFree`; the last letter stays.
@@ -49,7 +56,7 @@ async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits
       }
       if (req.url.endsWith('/status')) { const a = reads[looks++] ?? 'lost'; return send(ANSWERS[a]); }
       const b = JSON.parse(data); const name = posts[sent.length] ?? rest;
-      sent.push({ name, nonce: b.nonce, plain: b.async !== true, saved: state().nonce });
+      sent.push({ name, nonce: b.nonce, plain: b.async !== true, saved: state().nonce, marks: { takenAt: state().takenAt, strikes: state().strikes } });
       return name === 'drop' ? req.socket.destroy() : send(ANSWERS[name]);
     });
   });
@@ -78,7 +85,7 @@ export const logLine = (f, o) => fs.appendFileSync(path.join(DATA, 'data', 'loca
   const all = [out, ...fs.readdirSync(path.dirname(stateFile)).map((f) => fs.readFileSync(path.join(path.dirname(stateFile), f), 'utf8'))].join('\n');
   assert.ok(!all.includes(RECEIPT), 'the receipt is written nowhere');
   for (const p of sent) assert.equal(p.saved, p.nonce, 'the nonce is saved before it is sent');
-  return { code, out, sent, chainLooks, limitLooks, looks, state: fs.existsSync(stateFile) ? state() : null, minutes: Number(/^minutes ([\d.]+)$/m.exec(out)?.[1]), nonces: [...new Set(sent.map((p) => p.nonce))] };
+  return { code, out, sent, chainLooks, limitLooks, healthLooks, looks, state: fs.existsSync(stateFile) ? state() : null, minutes: Number(/^minutes ([\d.]+)$/m.exec(out)?.[1]), nonces: [...new Set(sent.map((p) => p.nonce))] };
 }
 const waitingSince = (hours, extra = {}) => ({ at: new Date(Date.now() - hours * 3600_000).toISOString(), nonce: '1798246869773', address: '5Made-up-scribe', result: 'sent', status: 503, txHash: null, reason: 'faucet_busy', queue: 'busy', doneAt: null, retryAt: null, ...extra });
 const endsInTime = (r) => assert.ok(r.minutes < 58.2, `the run ends before the next one starts, not after ${r.minutes} minutes`);
@@ -88,6 +95,79 @@ test('claim run: busy, a gateway error, a dropped connection, a lost receipt, th
   assert.equal(r.code, 0, r.out); assert.equal(r.state.result, 'funded'); assert.equal(r.state.amount, 100); assert.equal(r.state.txHash, TX);
   assert.deepEqual(r.sent.map((p) => p.name), ['busy', 'gateway', 'drop', 'taken', 'busy', 'taken']); assert.equal(r.nonces.length, 1);
   assert.ok(r.sent.every((p) => !p.plain), 'a new claim always goes in the usual form'); assert.match(r.out, /attempt 1: .*just opened after 16 s/);
+});
+
+const same = (r, ...pairs) => assert.deepEqual(r.sent.slice(1).map((p, i) => p.nonce === r.sent[i].nonce), pairs, r.sent.map((p) => `${p.name} ${p.nonce}`).join(', '));
+const higher = (r) => { const n = [...new Set(r.sent.map((p) => Number(p.nonce)))]; assert.deepEqual(n, [...n].sort((a, b) => a - b), 'never back to an older nonce'); };
+
+test('claim run: a claim whose receipt ended in 502 goes on under a higher nonce in the same run', async (t) => {
+  // Taken in, seen pending once, then nothing but 502: over. The next request is a new one, ten seconds later.
+  let r = await claimRun(t, { health: 'o', posts: ['busy', 'taken', 'busy', 'paid'], reads: ['taken', 'lost', 'lost', 'lost'] });
+  assert.equal(r.state.result, 'funded', r.out); same(r, true, false, true); higher(r); assert.equal(r.looks, 4);
+  assert.match(r.out, /over without a payment, a higher nonce again in 10 s/); assert.equal(r.state.nonce, r.sent[3].nonce); assert.equal(r.state.takenAt, undefined);
+  // The looks that came back with 502 asked for a minute's pause (two wallets of network#4279 report one): it is kept.
+  r = await claimRun(t, { health: 'o', posts: ['taken', 'paid'], reads: ['lost60', 'lost60', 'lost60'] }); same(r, false); assert.match(r.out, /a higher nonce again in 60 s/);
+  // The new nonce starts with a clean sheet: its first bare 502 is not the old one's second.
+  r = await claimRun(t, { health: 'o', posts: ['taken', 'lost', 'busy', 'paid'], reads: ['lost', 'lost', 'lost'] }); same(r, false, true, true); assert.deepEqual(r.sent[1].marks, { takenAt: undefined, strikes: undefined });
+  // The faucet's own page is away as well: an outage. The claim is kept, as before.
+  for (const health of ['od', 'ox']) { r = await claimRun(t, { health, posts: ['taken', 'paid'], reads: ['lost', 'lost', 'lost'] }); same(r, true); assert.equal(r.state.result, 'funded'); }
+});
+
+test('claim run: a bare 502 to a claim that had been taken in ends its nonce, also across the hours', async (t) => {
+  // Scout, 2026-12-26 to 27: taken in at 01:14 UTC, then 44 times a bare 502 under the same nonce.
+  let r = await claimRun(t, { health: 'o', before: waitingSince(2, { takenAt: '2026-12-26T01:14:00.000Z' }), posts: ['busy', 'lost', 'paid'] });
+  assert.equal(r.sent[0].nonce, '1798246869773'); same(r, true, false); assert.equal(r.state.result, 'funded');
+  // Not known to have been taken in: the first 502 may be a lost 202, the second one settles it. Both are counted across runs.
+  r = await claimRun(t, { health: 'o', posts: ['lost', 'busy', 'lost', 'paid'] }); same(r, true, true, false);
+  r = await claimRun(t, { health: 'o', before: waitingSince(2, { strikes: 1 }), posts: ['lost', 'paid'] }); same(r, false);
+  r = await claimRun(t, { health: 'o', posts: ['lost'] }); assert.equal(r.state.strikes, 1); assert.equal(r.nonces.length, 1); assert.equal(r.state.reason, 'faucet_busy'); endsInTime(r);
+  // Taken in, the look at the receipt refused, then busy to the end of the hour: the next run knows it was taken in.
+  r = await claimRun(t, { health: 'o', posts: ['taken'], reads: ['page404'] }); assert.ok(Date.parse(r.state.takenAt) >= Date.parse(r.state.at)); assert.equal(r.nonces.length, 1); assert.ok(r.sent.length > 50); endsInTime(r);
+  // Both are in the file before the next request goes out: a run may be cut off at any time.
+  r = await claimRun(t, { health: 'o', posts: ['lost', 'taken', 'busy', 'paid'], reads: ['page404'] }); same(r, true, true, true);
+  assert.deepEqual(r.sent.map((p) => [p.marks.strikes, Boolean(p.marks.takenAt)]), [[undefined, false], [1, false], [undefined, true], [undefined, true]]);
+  // One silent page more or less does not decide it.
+  r = await claimRun(t, { health: 'oxo', before: waitingSince(2, { takenAt: '2026-12-26T01:14:00.000Z' }), posts: ['lost', 'paid'] }); same(r, false);
+  // Taken in by the older form (no receipt to follow) counts as well, and the new number is not twelve hours old: no older form for it.
+  r = await claimRun(t, { health: 'o', before: waitingSince(14), posts: ['busy', 'taken', 'lost'] }); assert.deepEqual(r.sent.slice(0, 4).map((p) => p.plain), [false, true, false, false]);
+  assert.equal(r.nonces.length, 2); assert.equal(r.sent[2].nonce, r.nonces[0]); assert.equal(r.sent[3].nonce, r.nonces[1]); assert.ok(r.sent.slice(3).every((p) => !p.plain)); endsInTime(r);
+  // An outage says nothing, however often.
+  r = await claimRun(t, { health: 'od', before: waitingSince(2, { takenAt: '2026-12-26T01:14:00.000Z' }), rest: 'lost' }); assert.equal(r.nonces.length, 1); assert.equal(r.state.reason, null); endsInTime(r);
+  // The hour ends on such an answer: the state says so, and the next run signs a higher nonce at once.
+  r = await claimRun(t, { health: 'o', before: waitingSince(2, { takenAt: '2026-12-26T01:14:00.000Z' }), limits: 'fo', capFree: new Date(Date.now() + 55.2 * 60_000).toISOString(), posts: ['lost'] });
+  assert.equal(r.sent.length, 1, r.out); assert.equal(r.state.result, 'sent'); assert.equal(r.state.reason, 'gone_502'); assert.equal(r.state.nonce, '1798246869773'); assert.match(r.out, /the next run signs a higher one/); endsInTime(r);
+  // When the hour is over already, a silent page is not asked a second time: the run has to end.
+  const late = await claimRun(t, { health: 'x', limits: 'fo', capFree: new Date(Date.now() + 55.2 * 60_000).toISOString(), posts: ['taken'], reads: ['slow', 'slow', 'lost', 'lost', 'lost'] });
+  assert.equal(late.sent.length, 1, late.out); assert.equal(late.healthLooks, 2, late.out); assert.equal(late.state.reason, null); endsInTime(late);
+  const next = await claimRun(t, { health: 'o', before: { ...r.state, retryAt: null }, posts: ['paid'] }); assert.ok(Number(next.sent[0].nonce) > 1798246869773); assert.equal(next.state.result, 'funded');
+  assert.deepEqual(next.sent[0].marks, { takenAt: undefined, strikes: undefined }, 'nothing of the old number goes over to the new one'); assert.ok(Date.parse(next.state.at) > Date.parse(r.state.at) + 3600_000);
+});
+
+test('claim run: transfer_failed and nonce_reused sign a higher nonce in the same run, grant_pending keeps it', async (t) => {
+  for (const [name, kept] of [['failed', false], ['reused', false], ['pending', true]]) {
+    const r = await claimRun(t, { health: 'o', posts: ['busy', name, 'paid'] });
+    same(r, true, kept); higher(r); assert.equal(r.state.result, 'funded', `${name}: ${r.out}`);
+    // Even when the hour ends on it nobody rests for a day.
+    const last = await claimRun(t, { health: 'o', rest: name }); assert.equal(last.state.result, 'sent'); assert.equal(last.state.doneAt, null); endsInTime(last);
+  }
+  // A pause longer than the hour goes over into the next run, whoever named it: the claim or a refused look at its receipt.
+  for (const how of [{ posts: ['later'] }, { posts: ['taken'], reads: ['refused'] }]) {
+    const r = await claimRun(t, { health: 'o', ...how }); assert.equal(r.sent.length, 1, r.out); assert.equal(r.state.result, 'sent'); assert.ok(Date.parse(r.state.retryAt) > Date.now() + 5300_000, String(r.state.retryAt));
+    const next = await claimRun(t, { health: 'o', before: r.state }); assert.equal(next.sent.length, 0, next.out);
+  }
+  // A reason that is no text does not stop the program.
+  const odd = await claimRun(t, { health: 'o', posts: ['number', 'object', 'paid'] }); assert.equal(odd.state.result, 'funded', odd.out); assert.equal(odd.nonces.length, 1);
+});
+
+test('claim run: the opening is seen on /health within seconds; /limits only stands in', async (t) => {
+  let r = await claimRun(t, { health: 'ohhhhohho', limits: 'oc', posts: ['busy', 'busy', 'paid'] });
+  assert.equal(r.state.result, 'funded'); assert.match(r.out, /attempt 2: .*just opened after 12 s/); assert.match(r.out, /attempt 1: .*, open\]/); assert.equal(r.limitLooks, 1, 'the late page is not asked');
+  // A page that does not say whether signing is held: the other one is asked, at its own pace.
+  r = await claimRun(t, { health: 'n', limits: 'occo', posts: ['paid'] }); assert.equal(r.state.result, 'funded'); assert.equal(r.healthLooks, 3); assert.equal(r.limitLooks, 4);
+  // Too many looks: neither page is asked for five minutes, the tries go on.
+  r = await claimRun(t, { health: 'l' }); assert.ok(r.healthLooks >= 9 && r.healthLooks <= 12, String(r.healthLooks)); assert.equal(r.limitLooks, 1); assert.ok(r.sent.length > 100); endsInTime(r);
+  // Held for ever: ten minutes a try, looked at every three seconds only for the first minute and a half.
+  r = await claimRun(t, { health: 'h' }); assert.ok(r.sent.length >= 4 && r.sent.length < 8, String(r.sent.length)); assert.ok(r.healthLooks < 100 * r.sent.length, String(r.healthLooks)); endsInTime(r);
 });
 
 test('claim run: a 4xx to the older form neither ends the hour nor turns an old claim down', async (t) => {

@@ -22,11 +22,13 @@
  * the claim answers faucet_busy ("nothing was reserved, retry later"), the same signed
  * claim is re-sent after retryAfterSeconds (busyRetrySeconds), for --max-posts minutes. On 2026-11-27
  * every Scribe run hit the spent cap or the busy queue once and gave up for the hour. Since 2026-12-27
- * that pause ends when /limits says the queue is open (untilOpen): a try that meets the closed queue is wasted.
+ * that pause ends when the faucet says its queue is open (untilOpen): a try that meets the closed queue is wasted.
  *
  * Since 2026-12-02 (llms.txt text of 12-01): a structured `faucet_busy` or `transfer_failed`
  * answer means that nonce is unpaid and may be recorded as failed, so the next POST signs a
- * higher nonce (nextClaimNonce); every unknown outcome still keeps its nonce.
+ * higher nonce (nextClaimNonce); every unknown outcome still keeps its nonce. Since 2026-12-27 a bare 502 is read as that
+ * `transfer_failed`: three in a row to the receipt, one to a claim that had been taken in, two to any other (claimGone
+ * says why). There a new nonce goes out without a readable final result.
  *
  * User consent: official faucet requests for our two agents (2026-11-23, then once a day); since
  * 2026-12-09 the airdrop decisions are ours, inside the faucet's published limits per wallet and per IP.
@@ -34,7 +36,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, claimGate, claimRefused, claimRetrySeconds, earlyRefill, gateWaitMs, plainTurn, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim, untilOpen } from './faucet-lib.mjs';
+import { GONE, capWaitMs, claimGate, claimGone, claimRefused, claimRetrySeconds, earlyRefill, gateWaitMs, plainTurn, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim, untilOpen } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -51,7 +53,8 @@ const check = args.includes('--check');
 if (!['scout', 'scribe'].includes(agent)) { console.log('agent must be scout or scribe'); process.exit(2); }
 
 // The whole run counts, the wait for /chain too: one that is still going at the next :00 makes Windows skip that hour.
-// The last try begins before `until`, and it is over two minutes later at most.
+// The last try begins before `until` (or twelve seconds later, when two pages stayed silent), and the run is over within
+// two and a half minutes after it.
 const began = Date.now();
 const until = began + MAX_POSTS * 60_000;
 const minutesLeft = () => MAX_POSTS - Math.ceil((Date.now() - began) / 60_000);
@@ -131,7 +134,7 @@ if (gate.action === 'wait') {
 }
 const prevFinal = gate.action === 'new';
 // Never a second claim beside an unfinished one: a re-check keeps its nonce unless the faucet's
-// last answer for it was a definite unpaid refusal (faucet_busy, transfer_failed).
+// last answer for it was a definite unpaid refusal (faucet_busy, transfer_failed) or a 502 read as one (gone_502).
 let nonce = gate.action === 'recheck' ? nextClaimNonce(gate.nonce, prev.reason, undefined, prev.queue) : String(Date.now());
 const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 
@@ -177,8 +180,12 @@ function saveMine(entry) {
   fs.writeFileSync(tmp, JSON.stringify(fresh, null, 2));
   try { fs.renameSync(tmp, stateFile); } catch { fs.writeFileSync(stateFile, JSON.stringify(fresh, null, 2)); fs.rmSync(tmp, { force: true }); }
 }
-let firstAt = prev && !prevFinal && nonce === String(prev.nonce) ? prev.at : new Date().toISOString(); // of this nonce
-const saveSent = () => saveMine({ at: firstAt, nonce, address, result: 'sent' });
+const same = prev && !prevFinal && nonce === String(prev.nonce);
+let firstAt = same ? prev.at : new Date().toISOString(); // of this nonce
+// When the faucet last took this nonce in (a 202), and its bare 502s to it since: they outlive the hour (claimGone).
+let takenAt = same ? prev.takenAt ?? null : null; let strikes = same ? Number(prev.strikes) || 0 : 0;
+const marks = () => ({ ...(takenAt ? { takenAt } : {}), ...(strikes ? { strikes } : {}) });
+const saveSent = () => saveMine({ at: firstAt, nonce, address, result: 'sent', ...marks() });
 saveSent();
 
 // llms.txt 2026-12-09: send `async: true` when /chain advertises asyncClaims, then follow the
@@ -189,27 +196,46 @@ const post = (plain) => postAgentClaim({ url: `${FAUCET}${claimPath}`,
   payload: { address, nonce, signature, ...(asyncClaims && !plain ? { async: true } : {}) },
   requestTimeoutMs: plain ? 120_000 : 60_000, // without a receipt the faucet answers on the same connection
   deadlineMs: Math.min(10 * 60_000, Math.max(until + 120_000 - Date.now(), 120_000)) });
-const lookAtQueue = async () => (Date.now() < quietUntil ? null : page(`${FAUCET}/limits`, 6_000));
+// /health is live and small; /limits, up to ten seconds late, only when /health does not say whether signing is held.
+const health = async () => { try { return Date.now() < quietUntil ? null : await page(`${FAUCET}/health`, 6_000); } catch { return null; } };
+// Does the faucet itself live? Asked again when nothing came: without it the number is kept, and a dead one costs hours.
+const alive = async () => Boolean((await health())?.dependencies) || (Date.now() < until && (await sleep(3_000), Boolean((await health())?.dependencies)));
+const lookAtQueue = async () => {
+  const h = await health();
+  if (typeof h?.dependencies?.signing?.held === 'boolean') return h;
+  return Date.now() < quietUntil ? null : page(`${FAUCET}/limits`, 6_000);
+};
 const opening = () => (Date.now() < quietUntil ? { held: false, open: false, waitedMs: 0, waiting: null }
   : untilOpen({ look: lookAtQueue, sleepFn: sleep, maxMs: Math.min(10 * 60_000, until - Date.now()) }));
 
-let answer; let answeredAt; let plain = false;
+let answer; let answeredAt; let plain = false; let gone = false; let openedAt = null;
+const next = () => nextClaimNonce(nonce, answer.body?.reason ?? (gone ? GONE : undefined), undefined, answer.body?.queue);
 let door = await opening();
 for (let attempt = 1; ; attempt++) {
   plain = asyncClaims && plainTurn(attempt, firstAt);
-  const at = `${new Date().toISOString().slice(11, 19)}${plain ? ', plain' : ''}, ${door.waiting ?? '?'} waiting${door.held ? `, ${door.open ? 'just opened' : 'still closed'} after ${Math.round(door.waitedMs / 1000)} s` : ''}`;
+  const sentAt = Date.now();
+  if (door.held && door.open) openedAt = sentAt;
+  const since = door.held ? `${door.open ? 'just opened' : 'still closed'} after ${Math.round(door.waitedMs / 1000)} s` : openedAt ? `${Math.round((sentAt - openedAt) / 1000)} s after an opening` : 'open';
+  const at = `${new Date(sentAt).toISOString().slice(11, 19)}${plain ? ', plain' : ''}, ${since}`;
   answer = await post(plain); answeredAt = Date.now();
-  const wait = claimRetrySeconds(answer, plain);
+  if (answer.status === 202) takenAt = new Date(sentAt).toISOString();
+  // A bare 502 is the faucet's own answer only while its /health answers; looked at then, not after every busy one.
+  const up = (answer.status === 502 || answer.body?.gone === true) && await alive();
+  ({ gone, strikes } = claimGone(answer, { takenAt, strikes, up }));
+  if (answer.status === 202 || answer.status === 502) saveSent();
+  // After a receipt that is over there is nothing to wait for but the pause its last look named: this request was answered minutes ago.
+  const wait = gone && answer.status === 202 ? Math.max(10, Math.ceil(answer.retryAfter ?? 0)) : claimRetrySeconds(answer, plain);
   if (wait === null || Date.now() + wait * 1000 >= until) break;
-  const rotate = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue) !== nonce;
   const taken = answer.status === 202 ? `taken in, ${answer.body?.reads ?? 0} looks at the receipt, the last ${answer.body?.lastStatus ?? 'lost'} ${answer.body?.lastReason ?? ''}` : '';
-  console.log(`attempt ${attempt}: HTTP ${answer.status} ${answer.body?.reason ?? (taken || answer.error || String(answer.body?.error ?? answer.body?.raw ?? '').slice(0, 80))}; ${rotate ? 'a higher nonce' : 'same signed claim'} again in ${wait} s [${at}]`);
+  const said = String(answer.body?.reason ?? (taken || answer.error || String(answer.body?.error ?? answer.body?.raw ?? '').slice(0, 80)));
+  console.log(`attempt ${attempt}: HTTP ${answer.status} ${said.replace(/\s+/g, ' ')}; ${gone ? 'over without a payment, ' : ''}${next() !== nonce ? 'a higher nonce' : 'same signed claim'} again in ${wait} s [${at}]`);
   await sleep(wait * 1000);
   door = await opening();
   if (Date.now() >= until) break;
-  if (rotate) { nonce = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue); signature = sign(nonce); firstAt = new Date().toISOString(); saveSent(); }
+  if (next() !== nonce) { nonce = next(); signature = sign(nonce); firstAt = new Date().toISOString(); takenAt = null; strikes = 0; gone = false; saveSent(); }
 }
 const { status, body, error } = answer;
+const reason = body?.reason ?? (gone ? GONE : null);
 
 const txHash = body?.txHash ?? body?.tx ?? null;
 const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
@@ -217,9 +243,10 @@ const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
 // was already paid in the last 24 h (an earlier claim).
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : claimRefused(answer, plain) ? 'refused' : 'sent';
 const now = new Date().toISOString();
-saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason: body?.reason ?? null, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
-  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(body?.lastStatus ?? status, { ...body, retryAfterSeconds: body?.retryAfterSeconds ?? answer.retryAfter }, answeredAt) : null });
+// 503 for retryAtFor: a claim that stays open keeps whatever pause was named to it, a 409's and a refused look's too.
+saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null, ...(result === 'sent' ? marks() : {}),
+  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(503, { ...body, retryAfterSeconds: body?.retryAfterSeconds ?? answer.retryAfter }, answeredAt) : null });
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, ...(result === 'funded' ? { amount } : {}), body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
 if (result === 'sent' && !plain && !body?.reason && status >= 400 && status < 500 && ![408, 429].includes(status)) console.log('ATTENTION: a 4xx without a reason. The claim is kept; if this line comes back every hour, look at the request itself.');
-console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason, undefined, body?.queue) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
+console.log(`result: ${result === 'sent' ? `pending, not paid (${next() === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid${gone ? ' (a bare 502)' : ''}, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
