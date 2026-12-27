@@ -55,12 +55,16 @@ export const TURN_POLICY = Object.freeze({
   // that speed by the list is what we plan with. In the session itself it is mostSeconds of the best
   // speed among the last three turns: at edge-45 (2026-12-23) every answer took 57 s, of 6,000 tokens
   // as of 30,000, and by the last turn alone the questions shrank until 29.6M G_n had become 7.9M.
-  // Answers of 60-92 s came through; one that does not is asked again smaller (turnFault). The
+  // Answers of 60-92 s came through; one that does not is asked again smaller (turnFault). mostSeconds
+  // was 75 until 2026-12-27: at a full gc miner an answer waits its turn for one to three minutes, 5,000
+  // tokens as long as 37,000 (4,364: 150 s; 36,823: 157 s), so questions shrank to 5,000 and 20 answers
+  // brought 3.8, 5.4 and 5.9M G_n of 30M planned. None of some 1,050 later turns ran out of time, up to 240 s;
+  // the SDK gives up at 255. The allowance of one place lets a full turn go every 100 to 180 s anyway. The
   // context is 40,960 tokens, answer included, and our own count of a text is up to a fifth off; from
   // the second turn on it is corrected by what the miner counted (then 90% are within 2%, the worst
   // of 219 was 9.5% over). The first turn is smaller: when it fails the whole session is lost.
   turnSeconds: 40,
-  mostSeconds: 75,
+  mostSeconds: 170,
   turnFaults: 3,               // failed turns a session may ask again
   turnTokens: 13_000,
   leastTokens: 6_000,

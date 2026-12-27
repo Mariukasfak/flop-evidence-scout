@@ -74,16 +74,37 @@ async function turnsAt(took, { fail = () => {}, turns = 8, first = 16_000, chan 
 }
 
 test('runExtraTurns: a turn is as long as the miner reads in time, and a queue does not shrink it', async () => {
-  // A slow reader, 12,000 G_n a second: 75 s of it are 0.9M G_n, about 23,000 tokens.
-  const slow = await turnsAt((tokens) => promptGn(tokens) / 12_000);
-  assert.equal(slow.ended, 'turn limit 8'); assert.ok(slow.asked.every((t) => t > 22_000 && t < 24_500), `${slow.asked}`);
+  // A slow reader, 5,000 G_n a second: 170 s of it are 0.85M G_n, about 22,000 tokens, well inside the SDK's 255 s.
+  const slow = await turnsAt((tokens) => promptGn(tokens) / 5_000);
+  assert.equal(slow.ended, 'turn limit 8'); assert.ok(slow.asked.every((t) => t > 20_000 && t < 24_500), `${slow.asked}`);
   // edge-45, 2026-12-23 22:22 UTC: every answer took 57 s, whatever was asked. By the last turn alone the
   // questions fell from 23,000 tokens to 6,000 (7.9M G_n in 20 turns); now they grow to the full length.
   const queue = await turnsAt(() => 57, { turns: 20 });
   assert.ok(queue.asked[0] > 19_000 && queue.asked.slice(4).every((t) => t === TURN_POLICY.mostTokens), `${queue.asked}`); assert.ok(queue.gn > 27e6, `${queue.gn}`);
   // One slow answer among quick ones changes nothing; a miner that stays slow gets less.
   const once = await turnsAt((_t, n) => (n === 3 ? 92 : 16)); assert.ok(once.asked.every((t) => t === TURN_POLICY.mostTokens), `${once.asked}`);
-  const tired = await turnsAt((_t, n) => (n > 2 ? 150 : 16), { turns: 10 }); assert.ok(tired.asked.at(-1) < 25_000, `${tired.asked}`);
+  const tired = await turnsAt((_t, n) => (n > 2 ? 230 : 16), { turns: 10 }); assert.ok(tired.asked.at(-1) < 25_000, `${tired.asked}`);
+});
+
+test('runExtraTurns: a miner whose queue takes one to three minutes is still asked full questions (gc-07 and gc-72, 2026-12-26)', async () => {
+  // The seconds of those two sessions as they were, with the reading of a longer text on top (35,000 G_n a second).
+  const gc07 = [190, 174, 168, 163, 175, 106, 121, 91, 112, 105, 121, 89, 101, 60, 67, 78, 129, 152, 150, 162];
+  const gc72 = [144, 157, 151, 150, 60, 57, 160, 146, 144, 160, 153, 82, 113, 111, 54, 95, 83, 46, 13, 64];
+  for (const [waits, was] of [[gc07, 3.79e6], [gc72, 5.44e6]]) {
+    const longest = []; const took = (t, n) => { const s = waits[Math.min(n, 19)] + (n > 0 ? promptGn(t) / 35_000 : 0); longest.push(s); return s; };
+    const r = await turnsAt(took, { turns: 20, first: 14_500 });
+    assert.equal(r.ended, 'turn limit 20'); assert.ok(r.gn > 4 * was, `${r.gn} ${r.asked}`); assert.ok(Math.max(...longest) < 255, `${longest}`);
+  }
+});
+
+test('tuneRuntime: an offer that is gone for a moment is asked for again, a wrong answer is not (2026-12-27)', async () => {
+  const run = async (answers) => { let n = 0; let slept = 0; const rt = tuneRuntime(plainRuntime({ offers: async () => { const a = answers[Math.min(n++, answers.length - 1)]; if (a instanceof Error) throw a; return a; } }), { sleep: async (ms) => { slept += ms; } });
+    const r = await rt.offers({}).catch((e) => e.message); return { r, n, slept }; };
+  const late = await run([[], new Error('session offer discovery HTTP 502; check'), ['o']]); assert.deepEqual([late.r, late.n], [['o'], 3]);
+  const never = await run([[]]); assert.deepEqual(never.r, []); assert.equal(never.n, 8); assert.ok(never.slept < 90_000, `${never.slept}`);
+  assert.deepEqual(await run([['o']]), { r: ['o'], n: 1, slept: 0 });
+  assert.match((await run([new Error('session offer discovery HTTP 502; check')])).r, /502/);
+  const wrong = await run([new Error('offer signature invalid')]); assert.equal(wrong.n, 1); assert.match(wrong.r, /signature/);
 });
 
 test('runExtraTurns: the turns fill what the channel itself may settle, no more', async () => {

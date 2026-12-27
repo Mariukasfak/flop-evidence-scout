@@ -39,7 +39,7 @@ export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
   redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000,
-  notTaken = () => null, landTries = 6, offerRoom = 24
+  notTaken = () => null, landTries = 6, offerRoom = 24, offerTries = 8, offerMs = 12_000
 } = {}) {
   // notTaken: quickSigner's dead, set only when the call was not included and never can be: nothing was
   // paid and there is no second one. until: the last block its content is good for (an offer's expiry);
@@ -76,6 +76,20 @@ export function tuneRuntime(rt, {
   };
   const info = rt.info.bind(rt);
   rt.info = (...a) => { peer = a; return again('session info', () => info(...a), { ok: worthResending, tries: 5 }); };
+  // A miner in demand signs an offer only in the moment a place is free and answers "busy, ask again in 20 s"
+  // otherwise. 2026-12-27: a dozen tries of one night ended because the offer auto-spend had seen was gone ten
+  // seconds later (or the index said 502), and each time the search began anew. Nothing is signed yet here.
+  const offers = rt.offers?.bind(rt);
+  if (offers) rt.offers = async (...a) => {
+    for (let i = 1; ; i++) {
+      let found = []; let fault = null;
+      try { found = await offers(...a); } catch (err) { if (!/HTTP 5\d\d|timeout|fetch failed/i.test(text(err))) throw err; fault = err; }
+      if (found.length > 0) return found;
+      if (i >= offerTries) { if (fault) throw fault; return found; }
+      if (i === 1) log(`the miner has no offer at this moment${fault ? ` (${text(fault).slice(0, 100)})` : ''}; asked again for up to ${Math.round((offerTries - 1) * offerMs / 1000)} s`);
+      await sleep(offerMs);
+    }
+  };
   const open = rt.open.bind(rt);
   rt.open = (...a) => again('session open', () => open(...a), { ok: worthResending, tries: 5 });
 

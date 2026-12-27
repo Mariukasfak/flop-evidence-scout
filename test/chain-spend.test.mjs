@@ -719,6 +719,20 @@ test('avoidMiners and minerRecords: a refunded failure at 100x benches its miner
   assert.deepEqual([r.settled, r.failed, r.failingNow], [5, 1, false]);
 });
 
+test('minerRecords: opens no block took cost nothing and make no miner "failing" (edge-58, 2026-12-26)', () => {
+  const now = Date.parse('2026-12-27T07:47:00Z'); const t = (h) => new Date(now - h * 3600_000).toISOString();
+  const row = (event, h, o = {}) => ({ at: t(h), agent: 'scribe', event, miner: 'E58', ...o });
+  const paid = [20, 19, 18, 17].map((h) => row('settled', h, { minerPaid: '1', channelId: `0xok${h}` }));
+  const real = row('failed', 14, { error: 'turn 0 timed out after 255000ms', channelId: '0xbad', freeAfter: '7' });
+  const free = (h) => [row('start', h + 0.02, { freeBefore: '5' }), row('failed', h, { error: 'the opening was not included before block 2033645 and no longer can be. No channel was submitted', channelId: null, freeAfter: '5' })];
+  const j = [...paid, row('start', 14.5, { freeBefore: '9' }), real, ...free(10.7), ...free(10.6)];
+  const r = minerRecords(j, now).get('E58'); assert.deepEqual([r.settled, r.failed, r.failingNow], [4, 1, false]);
+  assert.equal(avoidMiners(j, now).size, 0);
+  assert.equal(avoidMiners([...j, row('start', 9.5, { freeBefore: '5' }), { ...real, at: t(9), channelId: '0xbad2' }], now).has('E58'), true, 'two that cost something bench it');
+  const lag = { ...real, channelId: '0x31c5', error: 'direct session failed; on-chain recovery failed (channel 0x31c5)', causes: ['opened channel missing from finalized state'] };
+  assert.equal(avoidMiners([lag], now).size, 0, 'a lagging node is not the miner');
+});
+
 test('listCandidates: ready tensormesh edges we do not avoid, cheapest floor first (2026-12-17)', () => {
   const m = (n, o = {}) => ({ miner: `5${String(n).replace(/0/g, 'z').padStart(47, 'A')}`, endpoint: `https://edge-${n}.f.tensormesh.app`, model: 'qwen/qwen3-14b', ready: true, acceptingNow: true, minEscrowFlop: '0.46', ...o });
   const body = { data: [m(11, { minEscrowFlop: '0.39' }), m(40), m(41, { ready: false }), m(42, { acceptingNow: false }), m(53, { minEscrowFlop: '0.41' }), m(54, { minEscrowFlop: '0.7' }), m(60, { endpoint: 'https://evil.example' }), m(61, { model: 'other/model' }), m(62, { minEscrowFlop: 'x' })] };
