@@ -120,6 +120,8 @@ export const SPEND_POLICY = Object.freeze({
   // session settled since: the terms on the list do not hold for us, so offers only for that long.
   plainRestMs: 6 * 3600_000,
   plainStrikes: 2,
+  // So many paid sessions of that kind per lost open make a miner proven there: it rests plainRestMs, not a day.
+  plainProven: 4,
   // Unread text kept waiting for the turns: a session of 60 reads 2.2 million tokens and a grant of 100
   // FLOP pays for a dozen in a row, 27 million. Between two sessions 40 pages come in, 1 to 2 million
   // (issue-feed.mjs), so the store takes in a whole night's reading while there is nothing to spend.
@@ -993,13 +995,19 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
 /**
  * Miners that left an open at their listed price (plainTerms) unacknowledged in the last day; all: so
  * many of them lately, with no such session settled since, that the list's terms do not hold for us.
+ * A miner that took and paid out plainProven times as many of them within 72 h is asked again after
+ * plainRestMs. 2026-12-27 08:22 UTC: one open lost on a crowded chain, after 12 paid ones, shut edge-58's
+ * 7 FLOP way (50M G_n) until the next morning, the day its offers rose from 4 to 19 FLOP.
  */
 export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) {
   const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0);
   const since = Math.max(0, ...ours.filter(isPaidSettle).map((e) => Date.parse(e.at)));
+  const recent = (t) => now - t < 72 * 3600_000;
   const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test(String(e.error))).map((e) => ({ miner: e.miner, t: Date.parse(e.failedAt ?? e.at) }));
+  const paid = (miner) => ours.filter((e) => e.miner === miner && isPaidSettle(e) && recent(Date.parse(e.at))).length;
+  const proven = (miner) => paid(miner) >= policy.plainProven * lost.filter((x) => x.miner === miner && recent(x.t)).length;
   return {
-    miners: new Set(lost.filter((x) => now - x.t < policy.avoidMinerMs).map((x) => x.miner)),
+    miners: new Set(lost.filter((x) => now - x.t < (proven(x.miner) ? policy.plainRestMs : policy.avoidMinerMs)).map((x) => x.miner)),
     all: lost.filter((x) => x.t > since && now - x.t < policy.plainRestMs).length >= policy.plainStrikes
   };
 }

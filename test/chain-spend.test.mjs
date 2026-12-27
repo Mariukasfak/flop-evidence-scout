@@ -1125,6 +1125,18 @@ test('bestLanes: an open without an offer is weighed beside the offers, by what 
   assert.deepEqual(plainRefusals([lost('X', '2026-12-24T19:00:00Z', { operator: undefined }), lost(M58, '2026-12-24T19:00:00Z', { planGn: undefined }), lost(M58, '2026-12-24T19:00:00Z', { error: 'turn 0 timed out' })], now), { miners: new Set(), all: false }, 'other miners, the 4 FLOP opens of 12-23, other failures');
 });
 
+test('plainRefusals: one lost open does not shut out for a day a miner that keeps paying out that way (edge-58, 2026-12-27 08:22 UTC)', async () => {
+  const { plainRefusals } = await import('../chain/spend-lib.mjs'); const H = 3600_000; const t = Date.parse('2026-12-27T08:22:12Z');
+  const row = (event, ms, o = {}) => ({ event, miner: M58, via: 'force', operator: 'tensormesh', planGn: 5e7, at: new Date(ms).toISOString(), ...(event === 'settled' ? { minerPaid: '5780000000000000000' } : { error: 'miner acknowledgement timed out (channel 0x8cd7)' }), ...o });
+  const paid = (n, from = t - 20 * H) => Array.from({ length: n }, (_, i) => row('settled', from - i * H)); const shut = (j, ms) => plainRefusals(j, ms).miners.has(M58);
+  const j = [...paid(12), row('failed', t)];
+  assert.equal(shut(j, t + 5.9 * H), true, 'it rests first'); assert.equal(shut(j, t + 6 * H), false, 'then it is asked again');
+  assert.equal(shut([...paid(3), row('failed', t)], t + 6 * H), true, 'three paid ones are too few'); assert.equal(shut([...paid(4), row('failed', t)], t + 6 * H), false);
+  assert.equal(shut([...paid(4), row('failed', t - H), row('failed', t)], t + 6 * H), true, 'two lost ones need eight'); assert.equal(shut([...paid(12, t - 72 * H), row('failed', t)], t + 6 * H), true, 'paid too long ago');
+  assert.equal(shut([...paid(12).map((e) => ({ ...e, via: 'offer' })), row('failed', t)], t + 6 * H), true, 'sessions on an offer prove nothing here');
+  assert.equal(shut([...paid(12).map((e) => ({ ...e, miner: M16 })), row('failed', t)], t + 6 * H), true, 'nor do those of another miner');
+});
+
 test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 2026-12-25 01:01 UTC)', async () => {
   const { bestLanes, laneByOffer, sureLane, lanePatience, sizeSession, growthPolicy } = await import('../chain/spend-lib.mjs');
   const body = { data: [...LIST.data.map((m) => (m.miner === M58 ? { ...m, capacity_free_slots: 0 } : m)), edge(77, 'M77', { session_gflops: 31702, places: 12, minEscrowFlop: '4', withoutSignedOffer: undefined })] };
