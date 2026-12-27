@@ -49,11 +49,11 @@ test('capWaitMs: waits for a near reset of the daily cap, not for a far one or a
   assert.equal(capWaitMs({ faucet: { status: 'open' } }, now), null);
 });
 
-test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds within 60..300 s', async () => {
+test('busyRetrySeconds: only faucet_busy retries, never sooner than retryAfterSeconds', async () => {
   const { busyRetrySeconds } = await import('../chain/faucet-lib.mjs');
   assert.equal(busyRetrySeconds(503, { reason: 'faucet_busy', action: 'retry_later', retryAfterSeconds: 60 }), 60);
   assert.equal(busyRetrySeconds(503, { action: 'retry_later', retryAfterSeconds: 5 }), 60);
-  assert.equal(busyRetrySeconds(503, { reason: 'faucet_busy', retryAfterSeconds: 9999 }), 300);
+  assert.equal(busyRetrySeconds(503, { reason: 'faucet_busy', retryAfterSeconds: 9999 }), 9999, 'a long pause is kept in full');
   assert.equal(busyRetrySeconds(429, { reason: 'address_cooldown', retryAfterSeconds: 86289 }), null);
   assert.equal(busyRetrySeconds(200, { txHash: '0x1' }), null);
   assert.equal(busyRetrySeconds(503, null), 60);
@@ -72,7 +72,7 @@ test('busyRetrySeconds: only faucet_busy retries, honouring retryAfterSeconds wi
   // 2026-12-26 08:06 UTC, Scribe: taken in, then the receipt's page answered 502. Same nonce, in a minute.
   const { nextClaimNonce } = await import('../chain/faucet-lib.mjs'); const lost = { status: 'pending', lastStatus: 502 };
   assert.equal(busyRetrySeconds(202, lost), 60); assert.equal(nextClaimNonce('5', lost.reason, 10, lost.queue), '5');
-  assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus: 401 }), null);
+  assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus: 401 }), null); assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus: 429 }), 300, 'too many looks: five minutes');
   for (const lastStatus of [202, 520, null]) assert.equal(busyRetrySeconds(202, { status: 'pending', lastStatus }), 60, `the last look at the receipt: ${lastStatus}`);
   assert.equal(busyRetrySeconds(502, { reason: 'transfer_failed' }), null, 'final, not repeated');
 });
@@ -87,6 +87,7 @@ test('nextClaimNonce: a definite unpaid refusal signs a higher nonce, an unknown
   assert.equal(nextClaimNonce('1796072406699', 'transfer_failed', now), String(now));
   assert.equal(nextClaimNonce(String(now + 5), 'faucet_busy', now), String(now + 6), 'always above the previous nonce');
   // Unknown outcomes keep the nonce: bare 503 text (no reason), gateway error, held signing, caps.
+  assert.equal(nextClaimNonce('1796072406699', 'transfer_preparation_failed', now), String(now), 'final in the official client as well');
   for (const reason of [undefined, null, 'signing_held', 'indexer_unavailable', 'daily_cap', 'ip_cooldown']) {
     assert.equal(nextClaimNonce('1796072406699', reason, now), '1796072406699', String(reason));
   }
@@ -107,11 +108,12 @@ test('claimGate: the 24 h rest counts from the answer, cooldowns are waited out,
   assert.deepEqual(claimGate(undefined, now), { action: 'new' });
 });
 
-test('retryAtFor: a 429 cooldown sets the next try; other answers do not', async () => {
+test('retryAtFor: a cooldown or the pause of a 5xx sets the next try; other answers do not', async () => {
   const { retryAtFor } = await import('../chain/faucet-lib.mjs');
   const now = Date.parse('2026-11-29T06:01:33Z');
   assert.equal(retryAtFor(429, { reason: 'ip_cooldown', retryAfterSeconds: 43488 }, now), '2026-11-29T18:06:21.000Z');
-  assert.equal(retryAtFor(503, { reason: 'faucet_busy', retryAfterSeconds: 60 }, now), null);
+  assert.equal(retryAtFor(503, { reason: 'faucet_busy', retryAfterSeconds: 900 }, now), '2026-11-29T06:16:33.000Z', 'a pause longer than the run goes on in the next one');
+  assert.equal(retryAtFor(503, { reason: 'faucet_busy' }, now), null); assert.equal(retryAtFor(403, { reason: 'agent_spend_missing', retryAfterSeconds: 900 }, now), null); assert.equal(retryAtFor(null, {}, now), null);
   assert.equal(retryAtFor(429, {}, now), null);
   // llms.txt: the wallet's own limit names its time in details.nextEligibleAt, the shared one in nextFreeAt.
   assert.equal(retryAtFor(429, { reason: 'agent_daily_cap', details: { nextEligibleAt: '2026-11-29T20:00:00Z' } }, now), '2026-11-29T20:00:00.000Z');
@@ -291,6 +293,32 @@ test('postAgentClaim: 502 transfer_failed is final; a refused read and the deadl
   f = fakeFaucet([pend, pend, ...Array(9).fill({ status: 502, body: 'error code: 502' })]);
   r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t });
   assert.equal(r.pending, true); assert.equal(r.body.reads, 4); assert.equal(t, 50_000, 'under a minute, not the ten of the deadline');
+  // A failure named at the third such read is still read, and is final.
+  f = fakeFaucet([pend, { status: 502, body: '' }, { status: 502, body: '' }, { status: 502, body: { reason: 'transfer_failed', error: 'Transfer failed' } }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t });
+  assert.equal(r.status, 502); assert.equal(r.body.reason, 'transfer_failed'); assert.equal(r.pending, false);
+  // Too many looks at the receipt: the grant stands, so it is read again after a pause.
+  f = fakeFaucet([pend, { status: 429, body: 'error code: 1015' }, { status: 200, body: { success: true, txHash: '0x34', status: 'finalized' } }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} }); assert.equal(r.body.txHash, '0x34');
+  // A body that is no JSON may hold the receipt too; the gateway's pause comes in the header alone.
+  f = fakeFaucet([{ status: 202, body: `{"status":"pending","receipt":"${RECEIPT}"` }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.error, 'invalid claim receipt'); assert.ok(!JSON.stringify(r).includes(RECEIPT), 'receipt kept out of a broken body');
+  f = fakeFaucet([{ status: 202, body: { status: 'pending', claim: { id: RECEIPT }, txHash: `0x${'12'.repeat(32)}` } }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.ok(!JSON.stringify(r).includes(RECEIPT), 'nor under another name'); assert.equal(r.body.txHash, `0x${'12'.repeat(32)}`);
+  // A look told to stay away for an hour ends the looks, and the pause goes along: no new try before it either.
+  const { claimRetrySeconds } = await import('../chain/faucet-lib.mjs');
+  f = fakeFaucet([pend, { status: 429, retryAfter: 3600, body: 'error code: 1015' }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.body.reads, 1); assert.equal(r.body.lastStatus, 429); assert.equal(claimRetrySeconds(r), 3600);
+  // The time for the POST and its looks is one: a slow POST leaves less for the looks.
+  t = 0; f = fakeFaucet(Array(99).fill(pend));
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: async (u, i) => { if (i.method === 'POST') t += 50_000; return f.fetchFn(u, i); }, sleepFn: async (ms) => { t += ms; }, now: () => t, deadlineMs: 120_000 });
+  assert.equal(r.pending, true); assert.ok(t <= 120_000, String(t));
+  f = fakeFaucet([{ status: 429, retryAfter: 700, body: 'error code: 1015' }]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async () => {} });
+  assert.equal(r.retryAfter, 700);
   assert.equal(nextClaimNonce('5', r.body.reason, 10, r.body.queue), '5');
 
   t = 0;
@@ -320,18 +348,19 @@ const HELD = { ...OPEN, faucet: { ...OPEN.faucet, agent: { ...OPEN.faucet.agent,
 test('untilOpen: a try waits for the queue to open, but never for long and never for a page that says nothing', async () => {
   const { queueOpen, untilOpen } = await import('../chain/faucet-lib.mjs');
   assert.equal(queueOpen(OPEN), true); assert.equal(queueOpen(HELD), false);
-  assert.equal(queueOpen({ ...OPEN, signingHeld: true }), false, 'one of the two signs is enough');
+  assert.equal(queueOpen({ ...OPEN, signingHeld: true }), false, 'one of the two signs is enough'); assert.equal(queueOpen({ ...HELD, signingHeld: false }), false);
   assert.equal(queueOpen({ faucet: { status: 'open' } }), null); assert.equal(queueOpen(null), null);
   const run = async (pages, maxMs) => {
     let t = 0; let looks = 0;
     const r = await untilOpen({ look: async () => { const p = pages[Math.min(looks, pages.length - 1)]; looks += 1; if (p instanceof Error) throw p; return p; }, sleepFn: async (ms) => { t += ms; }, now: () => t, ...(maxMs ? { maxMs } : {}) });
     return { ...r, looks };
   };
-  assert.deepEqual(await run([OPEN]), { held: false, waitedMs: 0, waiting: 759, looks: 1 }, 'open: the try goes out at once');
-  assert.deepEqual(await run([HELD, HELD, HELD, OPEN]), { held: true, waitedMs: 24_000, waiting: 759, looks: 4 }, 'right after it opens');
-  assert.deepEqual(await run([HELD, new Error('timeout'), OPEN]), { held: true, waitedMs: 16_000, waiting: 759, looks: 3 });
-  assert.equal((await run([HELD], 60_000)).waitedMs, 56_000, 'closed for too long: the try goes out anyway');
-  assert.deepEqual(await run([new Error('timeout')]), { held: false, waitedMs: 16_000, waiting: null, looks: 3 }, 'a page that cannot be read does not stop the run');
+  assert.deepEqual(await run([OPEN]), { held: false, open: true, waitedMs: 0, waiting: 759, looks: 1 }, 'open: the try goes out at once');
+  assert.deepEqual(await run([HELD, HELD, HELD, OPEN]), { held: true, open: true, waitedMs: 24_000, waiting: 759, looks: 4 }, 'right after it opens');
+  assert.deepEqual(await run([HELD, new Error('timeout'), OPEN]), { held: true, open: true, waitedMs: 16_000, waiting: 759, looks: 3 });
+  const bad = new Error('timeout'); assert.equal((await run([HELD, bad, bad, HELD, bad, bad, HELD, OPEN])).looks, 8, 'only three unreadable pages in a row end the wait');
+  assert.deepEqual(await run([HELD], 60_000), { held: true, open: false, waitedMs: 56_000, waiting: 916, looks: 8 }, 'closed for too long: the try goes out anyway');
+  assert.deepEqual(await run([bad]), { held: false, open: false, waitedMs: 16_000, waiting: null, looks: 3 }, 'a page that cannot be read does not stop the run');
   assert.equal((await run([{ raw: '<html>1015</html>' }])).looks, 3);
   assert.equal((await run([{ faucet: { status: 'open' } }])).looks, 1, 'a page without the queue fields: as before');
 });
@@ -348,10 +377,29 @@ test('claimRetrySeconds: a dropped connection repeats the same claim in a minute
   assert.equal(claimRetrySeconds({ status: 524, body: { raw: 'error code: 524' }, error: null }), 60, 'the gateway gave up waiting: unknown, asked again');
   assert.equal(claimRetrySeconds({ status: 503, body: { reason: 'low_balance', error: 'Faucet is empty' }, error: null }), null, 'a named reason ends the run as before');
   assert.equal(claimRetrySeconds({ status: 429, body: { reason: 'address_cooldown' }, error: null }), null);
+  assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null }), 300, "the gateway's own limit: five minutes, then on");
+  assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null, retryAfter: 900 }), 900);
+  assert.equal(claimRetrySeconds({ status: 500, body: { error: 'boom', retryAfterSeconds: 300 }, error: null }), 300, 'its own pause is kept');
+  assert.equal(claimRetrySeconds({ status: 524, body: { raw: '' }, error: null, retryAfter: 120 }), 120); assert.equal(claimRetrySeconds({ status: 408, body: { raw: '' }, error: null }), 60);
+  assert.equal(claimRetrySeconds({ status: 404, body: { raw: '<html>not here</html>' }, error: null }), null, 'a bare 4xx is not repeated every minute');
+  assert.equal(claimRetrySeconds({ status: 502, body: { reason: 'transfer_failed', error: 'Transfer failed' }, error: null }), null);
+  // A limit that names its end is waited out in full, the later of its two times; the wallet's own is final.
+  const ten = Date.parse('2026-12-27T10:00:00Z'); const limited = (reason, retryAfterSeconds, details, action = 'retry_later') => claimRetrySeconds({ status: 429, body: { success: false, reason, action, retryAfterSeconds, details }, error: null }, false, ten);
+  assert.equal(limited('ip_cooldown', 10), 60); assert.equal(limited('ip_cooldown', 200), 201); assert.equal(limited('daily_cap', 60, { nextFreeAt: '2026-12-27T13:00:00Z' }), 10_801, 'not every minute for three hours');
+  assert.equal(limited('address_cooldown', 60), null); assert.equal(limited('ip_cooldown', undefined), null, 'no end named'); assert.equal(limited('ip_cooldown', 10, undefined, 'report_to_operator'), null);
+  // A 4xx to the older form may be about the form: the next try, in the usual form, brings the real answer.
+  for (const status of [400, 403, 404, 426]) assert.equal(claimRetrySeconds({ status, body: { reason: 'async_required' }, error: null }, true), 60);
+  assert.equal(claimRetrySeconds({ status: 429, body: { reason: 'daily_cap', retryAfterSeconds: 600 }, error: null }, true), 600);
+  assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null }, true), 300, "the gateway's limit is no matter of form");
+  assert.equal(claimRetrySeconds({ status: 429, body: { reason: 'daily_cap', action: 'retry_later', details: { nextFreeAt: '2026-12-27T13:00:00Z' } }, error: null }, true, ten), 10_801);
+  const { claimRefused } = await import('../chain/faucet-lib.mjs');
+  assert.equal(claimRefused({ status: 403, body: { reason: 'agent_spend_missing' } }), true); assert.equal(claimRefused({ status: 429, body: { reason: 'address_cooldown' } }), true);
+  assert.equal(claimRefused({ status: 403, body: { reason: 'agent_spend_missing' } }, true), false, 'an answer to the older form decides nothing');
+  for (const a of [{ status: 404, body: { raw: '<html>' } }, { status: 408, body: { reason: 'timeout' } }, { status: 429, body: { reason: 'daily_cap' } }, { status: 503, body: { reason: 'faucet_busy' } }, { status: 403, body: null }]) assert.equal(claimRefused(a), false, JSON.stringify(a));
   // The older form, without async: every other try, and only for a claim that has been open for half a day.
   const first = '2026-12-26T01:01:09.773Z'; const at = (h) => Date.parse(first) + h * 3600_000;
   assert.deepEqual([1, 2, 3, 4].map((n) => plainTurn(n, first, at(31))), [false, true, false, true]);
-  assert.equal(plainTurn(2, first, at(11)), false); assert.equal(plainTurn(2, undefined, at(31)), false);
+  assert.equal(plainTurn(2, first, at(11)), false); assert.equal(plainTurn(2, first, at(13)), true); assert.equal(plainTurn(2, undefined, at(31)), false);
 });
 
 test('nextClaimNonce: faucet_busy with queue "busy" (edge refusal) repeats the same signed nonce', async () => {

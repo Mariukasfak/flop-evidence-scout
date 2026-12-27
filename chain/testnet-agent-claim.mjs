@@ -33,8 +33,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { getJson, agentSigner, logLine, DATA, opt } from './net.mjs';
-import { capWaitMs, claimGate, claimRetrySeconds, earlyRefill, gateWaitMs, plainTurn, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim, untilOpen } from './faucet-lib.mjs';
+import { agentSigner, logLine, DATA, opt } from './net.mjs';
+import { capWaitMs, claimGate, claimRefused, claimRetrySeconds, earlyRefill, gateWaitMs, plainTurn, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim, untilOpen } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -50,12 +50,29 @@ const agent = opt(args, 'agent', 'scout');
 const check = args.includes('--check');
 if (!['scout', 'scribe'].includes(agent)) { console.log('agent must be scout or scribe'); process.exit(2); }
 
-// The faucet sometimes answers an error body (RPC overload); ask up to 5 times, 30 s apart.
+// The whole run counts, the wait for /chain too: one that is still going at the next :00 makes Windows skip that hour.
+const began = Date.now();
+const minutesLeft = () => MAX_POSTS - Math.ceil((Date.now() - began) / 60_000);
+
+// One of the faucet's public pages: its JSON, { raw } when it is none. After a 429 neither page is looked at
+// again before the pause it names, five minutes at least.
+let quietUntil = 0;
+async function page(u, ms) {
+  const res = await fetch(u, { signal: AbortSignal.timeout(ms) });
+  if (res.status === 429) quietUntil = Date.now() + Math.max(Number(res.headers.get('retry-after')) || 0, 300) * 1000;
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { return { raw: text.slice(0, 300) }; }
+}
+
+// The faucet sometimes answers an error body (RPC overload): asked every 30 s, five times at least and as
+// long as ten minutes of the run are left (three silent minutes at :00 used to cost the hour).
 async function get(u, ok) {
   let last = null;
-  for (let i = 0; i < 5; i++) {
-    try { const r = await getJson(u, 30_000); last = r.body; if (ok(last)) return last; } catch (err) { last = { error: err.message }; }
-    await sleep(30_000);
+  for (let i = 0; i < 5 || (!check && minutesLeft() > 10); i++) {
+    const quiet = Math.max(quietUntil - Date.now(), 0);
+    if (quiet && (check || quiet > (minutesLeft() - 10) * 60_000)) return last;
+    await sleep(Math.max(quiet, i ? 30_000 : 0));
+    try { last = await page(u, 30_000); if (ok(last)) return last; } catch (err) { last = { error: err.message }; }
   }
   return last;
 }
@@ -85,8 +102,6 @@ async function decide() {
   early = earlyRefill({ log: localText('flop-testnet-claim.jsonl'), sessions, agent, rules });
   return claimGate(prev, Date.now(), DAY_MS, lastSettledAt(sessions, agent), early);
 }
-const began = Date.now();
-const minutesLeft = () => MAX_POSTS - Math.ceil((Date.now() - began) / 60_000);
 let gate = await decide();
 // A rest or cooldown that ends before the next hourly run is waited out here (2026-12-03: the
 // grant otherwise slid up to an hour later every day); the time to POST shrinks by the wait, so the
@@ -121,8 +136,8 @@ const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 // /chain `asyncClaims: true` (2026-12-09): claims go to the async receipt lane.
 const asyncClaims = chain?.asyncClaims === true;
 let limits = await readLimits();
-for (let i = 0; i < 6 && !check; i++) {
-  const wait = capWaitMs(limits);
+for (let i = 0; i < 6 && !check && minutesLeft() > 0; i++) {
+  const wait = capWaitMs(limits, Date.now(), minutesLeft() * 60_000);
   if (wait === null) break;
   console.log(`daily cap reached; waiting ${Math.round(wait / 1000)} s for nextFreeAt ${limits.faucet.dailyCap.nextFreeAt}`);
   await sleep(wait);
@@ -136,6 +151,9 @@ if (limits?.faucet?.status !== 'open' || claimPath !== '/v1/testnet/agent-claims
 
 console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open${asyncClaims ? ' async' : ''} (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${rechecked ? ' (re-check)' : gate.action === 'recheck' ? ` (higher nonce: ${gate.nonce} was refused ${prev.reason})` : ''}`);
 if (check) { console.log('check only: nothing sent'); process.exit(0); }
+// The last try begins before `until`, and it is over two minutes later at most.
+const until = began + MAX_POSTS * 60_000;
+if (Date.now() >= until) { console.log('the hour is over before the first try; nothing sent, the next run goes on'); process.exit(2); }
 
 const { u8aToHex, stringToU8a } = await import('@polkadot/util');
 const sign = (n) => u8aToHex(signer.sign(stringToU8a(`flop-faucet-agent/v1|${GENESIS}|${address}|${n}`)));
@@ -167,20 +185,19 @@ saveSent();
 // 202 receipt (postAgentClaim keeps the receipt out of logs and state).
 // The budget is minutes, not tries: the faucet's own pause for a busy queue is under a minute.
 // A receipt is followed for up to ten minutes, but never into the next hourly run.
-const until = Math.max(began + MAX_POSTS * 60_000, Date.now() + 5 * 60_000);
 const post = (plain) => postAgentClaim({ url: `${FAUCET}${claimPath}`,
   payload: { address, nonce, signature, ...(asyncClaims && !plain ? { async: true } : {}) },
   requestTimeoutMs: plain ? 120_000 : 60_000, // without a receipt the faucet answers on the same connection
-  deadlineMs: Math.min(10 * 60_000, Math.max(until + 90_000 - Date.now(), 60_000)) });
-const lookAtQueue = async () => (await getJson(`${FAUCET}/limits`, 6_000)).body;
-
-let answer;
+  deadlineMs: Math.min(10 * 60_000, Math.max(until + 120_000 - Date.now(), 120_000)) });
+const lookAtQueue = async () => (Date.now() < quietUntil ? null : page(`${FAUCET}/limits`, 6_000));
 const opening = () => untilOpen({ look: lookAtQueue, sleepFn: sleep, maxMs: Math.min(10 * 60_000, until - Date.now()) });
+
+let answer; let answeredAt; let plain = false;
 let door = await opening();
 for (let attempt = 1; ; attempt++) {
-  const plain = asyncClaims && plainTurn(attempt, firstAt);
-  const at = `${new Date().toISOString().slice(11, 19)}${plain ? ', plain' : ''}, ${door.waiting ?? '?'} waiting${door.held ? `, just opened after ${Math.round(door.waitedMs / 1000)} s` : ''}`;
-  answer = await post(plain);
+  plain = asyncClaims && plainTurn(attempt, firstAt);
+  const at = `${new Date().toISOString().slice(11, 19)}${plain ? ', plain' : ''}, ${door.waiting ?? '?'} waiting${door.held ? `, ${door.open ? 'just opened' : 'still closed'} after ${Math.round(door.waitedMs / 1000)} s` : ''}`;
+  answer = await post(plain); answeredAt = Date.now();
   const wait = claimRetrySeconds(answer, plain);
   if (wait === null || Date.now() + wait * 1000 >= until) break;
   const rotate = nextClaimNonce(nonce, answer.body?.reason, undefined, answer.body?.queue) !== nonce;
@@ -195,11 +212,13 @@ const { status, body, error } = answer;
 
 const txHash = body?.txHash ?? body?.tx ?? null;
 const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
-// address_cooldown: this wallet was already paid in the last 24 h (an earlier claim), a final answer.
-const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : body?.reason === 'address_cooldown' ? 'refused' : status >= 400 && status < 500 && status !== 429 ? 'refused' : 'sent';
+// Turned down only when the faucet itself names a reason (claimRefused); address_cooldown among them: this wallet
+// was already paid in the last 24 h (an earlier claim).
+const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : claimRefused(answer, plain) ? 'refused' : 'sent';
 const now = new Date().toISOString();
 saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason: body?.reason ?? null, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null,
-  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(status, body) : null });
+  doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(body?.lastStatus ?? status, { ...body, retryAfterSeconds: body?.retryAfterSeconds ?? answer.retryAfter }, answeredAt) : null });
 logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, ...(result === 'funded' ? { amount } : {}), body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
+if (result === 'sent' && !plain && !body?.reason && status >= 400 && status < 500 && ![408, 429].includes(status)) console.log('ATTENTION: a 4xx without a reason. The claim is kept; if this line comes back every hour, look at the request itself.');
 console.log(`result: ${result === 'sent' ? `pending, not paid (${nextClaimNonce(nonce, body?.reason, undefined, body?.queue) === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);

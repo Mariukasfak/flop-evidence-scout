@@ -55,7 +55,7 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
 /**
  * Seconds before re-sending the same signed claim (same nonce, so it can never pay twice),
  * or null when the answer is not the faucet's "busy, retry later". The faucet says
- * nothing was reserved in that case; we honour retryAfterSeconds, never less than 60 s, except for
+ * nothing was reserved in that case; we honour retryAfterSeconds in full, never less than 60 s, except for
  * `queue: "busy"` (the claim never reached the faucet): llms.txt says to wait Retry-After and repeat
  * the same request, so its own 20-30 s are kept, plus one (2026-12-26: seven hours at one try a minute).
  * A claim taken in (202) whose receipt names no result is an unknown outcome: the same request
@@ -66,28 +66,49 @@ export function capWaitMs(limits, now = Date.now(), maxWaitMs = 65 * 60_000) {
  * and gateway errors (502/503/504 or a non-JSON body, mistakes log #18). Same nonce, so safe.
  */
 export function busyRetrySeconds(status, body) {
-  if (status === 202 && body?.status === 'pending' && (body.lastStatus === null || body.lastStatus === 202 || body.lastStatus >= 500)) return 60;
+  if (status === 202 && body?.status === 'pending' && (body.lastStatus === null || body.lastStatus === 202 || body.lastStatus === 429 || body.lastStatus >= 500)) return body.lastStatus === 429 ? 300 : 60;
   const gateway = [502, 503, 504].includes(status) && (!body || body.raw !== undefined || /busy|same nonce|retry/i.test(String(body.error ?? '')));
   const busy = body?.reason === 'faucet_busy' || (status === 503 && body?.action === 'retry_later') || gateway;
   if (!busy) return null;
   const s = Number(body?.retryAfterSeconds);
-  if (body?.reason === 'faucet_busy' && body.queue === 'busy' && Number.isFinite(s) && s > 0) return Math.min(Math.max(Math.ceil(s) + 1, 20), 300);
-  return Math.min(Math.max(Number.isFinite(s) ? s : 60, 60), 300);
+  if (body?.reason === 'faucet_busy' && body.queue === 'busy' && Number.isFinite(s) && s > 0) return Math.max(Math.ceil(s) + 1, 20);
+  return Math.max(Number.isFinite(s) ? Math.ceil(s) : 60, 60);
 }
 
 /**
  * Seconds before the same request goes out again after this answer of postAgentClaim, or null when the run is
  * over. An answer that never came (status null: a dropped connection, a timeout) leaves the outcome unknown,
  * and llms.txt says to repeat the same request later: until 2026-12-27 it ended the run, and Scribe's claim
- * lost 53 minutes to one dropped connection. A gateway error that names no reason (Cloudflare's 520 to 524)
- * leaves it unknown as well; any other named reason still ends the run. `plain`: sent without `async` (see plainTurn), where a 202 names
- * no receipt this program could follow.
+ * lost 53 minutes to one dropped connection. A 408 or a gateway error that names no reason (Cloudflare's 520
+ * to 524) leaves it unknown as well, and a 429 without one is the gateway's own "too many requests": five
+ * minutes. A limit that names its end and says `retry_later` (ip_cooldown: ten seconds between two grants to one
+ * address; daily_cap) is waited out in full and the same request repeated, as llms.txt asks; any other named
+ * reason, and a bare 4xx, end the run. The faucet's own pause is kept when it is longer.
+ * `plain`: sent without `async` (see plainTurn). A 202 to it names no receipt this program could follow, and a
+ * 4xx may be about the form alone, so the next try, in the usual form, brings the real answer.
  */
-export function claimRetrySeconds(answer, plain = false) {
-  if (answer.status === null || (plain && answer.status === 202)) return 60;
+export function claimRetrySeconds(answer, plain = false, now = Date.now()) {
+  const { status, body } = answer;
+  if (status === null || (plain && status === 202)) return 60;
   if (answer.error) return null;
-  return busyRetrySeconds(answer.status, answer.body) ?? (answer.status >= 500 && !answer.body?.reason ? 60 : null);
+  const asked = Number(body?.retryAfterSeconds ?? answer.retryAfter);
+  const atLeast = (s) => Math.max(Number.isFinite(asked) ? Math.ceil(asked) : 0, s);
+  if (status === 429 && !body?.reason) return atLeast(300);
+  const freeAt = status === 429 && body.action === 'retry_later' && body.reason !== 'address_cooldown' ? retryAtFor(status, body, now) : null;
+  if (freeAt) return atLeast(Math.max(60, Math.ceil((Date.parse(freeAt) - now) / 1000) + 1));
+  if (plain && status >= 400 && status < 500) return atLeast(60);
+  const busy = busyRetrySeconds(status, body);
+  if (busy !== null) return atLeast(busy);
+  return !body?.reason && (status >= 500 || status === 408) ? atLeast(60) : null;
 }
+
+/**
+ * Did the faucet itself turn this claim down, so that the wallet rests and its next claim takes a new nonce?
+ * Only a 4xx that names a reason. A bare 404 or 408 page says nothing about the claim, and an answer to the
+ * older form (plain) may be about the form alone: both keep the nonce.
+ */
+export const claimRefused = ({ status, body }, plain = false) => !plain && typeof body?.reason === 'string'
+  && (body.reason === 'address_cooldown' || (status >= 400 && status < 500 && ![408, 429].includes(status)));
 
 /**
  * Send this try in the older form, without `async`? Same nonce, same signature, so it can never pay twice;
@@ -116,19 +137,19 @@ export function queueOpen(limits) {
  * it takes in three times as many a second as on average, and those are the first in line for the next payment;
  * a claim not paid within about two minutes is dropped (receipt 502). Our tries went out on their own clock:
  * of 41 recorded, 13 met the closed queue and five came in the first 16 s after an opening. Called after the pause the faucet asked for, never instead of it.
- *   look: reads /limits; the answer: { held, waitedMs, waiting }. A page that cannot be read three times in a
- *   row, or a queue closed for maxMs, does not stop the try.
+ *   look: reads /limits; the answer: { held, open, waitedMs, waiting }. A page that cannot be read three times
+ *   in a row, or a queue closed for maxMs, does not stop the try (open: false).
  */
 export async function untilOpen({ look, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => Date.now(), maxMs = 10 * 60_000, everyMs = 8_000 }) {
   const began = now(); let held = false; let blind = 0;
   for (;;) {
     let limits = null;
     try { limits = await look(); } catch { /* counted below */ }
-    const seen = { held, waitedMs: now() - began, waiting: limits?.faucet?.agent?.queue?.waiting ?? null };
+    const seen = { held, open: true, waitedMs: now() - began, waiting: limits?.faucet?.agent?.queue?.waiting ?? null };
     if (!limits?.faucet) blind += 1; else blind = 0;
     if (limits?.faucet && queueOpen(limits) !== false) return seen;
     if (limits?.faucet) held = true;
-    if (blind >= 3 || now() - began + everyMs > maxMs) return { ...seen, held };
+    if (blind >= 3 || now() - began + everyMs > maxMs) return { ...seen, held, open: false };
     await sleepFn(everyMs);
   }
 }
@@ -145,8 +166,9 @@ export async function untilOpen({ look, sleepFn = (ms) => new Promise((r) => set
  */
 // Since the llms.txt text of 2026-12-09: a faucet_busy with `queue: "busy"` was refused by the
 // edge before it reached the faucet, so the SAME signed request is repeated (no new nonce).
+const FAILED_UNPAID = ['transfer_failed', 'transfer_preparation_failed']; // both final in the official client (SDK 0.19.0)
 export function nextClaimNonce(prevNonce, reason, now = Date.now(), queue = null) {
-  if (!['faucet_busy', 'transfer_failed'].includes(reason)) return String(prevNonce);
+  if (reason !== 'faucet_busy' && !FAILED_UNPAID.includes(reason)) return String(prevNonce);
   if (reason === 'faucet_busy' && queue === 'busy') return String(prevNonce);
   const prev = Number(prevNonce);
   return String(Number.isFinite(prev) && prev >= now ? prev + 1 : now);
@@ -304,7 +326,7 @@ export function claimOrder(jsonl, agents = ['scribe', 'scout']) {
  * 24 h limit names the time in details.nextEligibleAt, the shared one in details.nextFreeAt (llms.txt).
  */
 export function retryAtFor(status, body, now = Date.now()) {
-  if (status !== 429) return null;
+  if (status !== 429 && !(status >= 500)) return null;
   const s = Number(body?.retryAfterSeconds);
   const named = Date.parse(body?.details?.nextEligibleAt ?? body?.details?.nextFreeAt ?? '');
   const at = Math.max(Number.isFinite(s) && s > 0 ? now + s * 1000 : 0, Number.isFinite(named) && named > now ? named : 0);
@@ -317,7 +339,7 @@ export function retryAtFor(status, body, now = Date.now()) {
  * postFunding). A 202 `{status:"pending", receipt}` means the ledger reserved the grant: wait
  * Retry-After, then GET <claimPath>/status with `Authorization: Bearer <receipt>` until 200
  * (included/finalized, with txHash) or 502 transfer_failed. A 503 `queue:"busy"` while polling is
- * waited out too. llms.txt names two final answers, so a gateway error (5xx without transfer_failed)
+ * waited out too. llms.txt names two final answers, so a gateway error (5xx without transfer_failed, 429)
  * or a lost answer to a status read says nothing about the grant, and the receipt is read again
  * after a pause: on 2026-12-26 three claims were taken in and all three receipts dropped at their
  * first 502, while every repeat of the claim itself met the full queue. Three such reads in a row end the
@@ -325,51 +347,52 @@ export function retryAtFor(status, body, now = Date.now()) {
  * 1,500 reads), and only a new 202 for the same nonce was ever followed by a payment. A refused read (4xx),
  * those three or the deadline leave the outcome unknown: it is returned as status 202 / pending so the caller
  * keeps the nonce and re-sends the same request later (same nonce = same transaction, never a
- * second payment). The receipt is a bearer secret: it never leaves this function (not in the
- * returned body, logs or state).
+ * second payment), with the pause of the last look when it named one. The receipt is a bearer secret: it
+ * never leaves this function (not in the returned body, logs or state). deadlineMs runs from the POST.
  */
 export const CLAIM_RECEIPT_RE = /^0x[0-9a-f]{32}$/;
 export async function postAgentClaim({ url, payload, fetchFn = fetch, sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   deadlineMs = 10 * 60_000, requestTimeoutMs = 60_000, maxLost = 3, now = () => Date.now() } = {}) {
   const read = async (res) => {
     const text = await res.text();
-    let body; try { body = JSON.parse(text); } catch { body = { raw: text.slice(0, 400) }; }
+    let body; try { body = JSON.parse(text); } catch { body = { raw: text.replace(/0x[0-9a-f]{32,}/gi, '0x…').slice(0, 400) }; }
     const ra = Number(res.headers?.get?.('retry-after'));
     return { status: res.status, body, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null };
   };
-  const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return rest; };
+  // The receipt goes, and anything of its shape under another name; a transaction's hash is twice as long and stays.
+  const scrub = (b) => { if (!b || typeof b !== 'object') return b; const { receipt, ...rest } = b; return JSON.parse(JSON.stringify(rest).replace(/0x[0-9a-f]{32}(?![0-9a-f])/gi, '0x…')); };
   let reads = 0; let lost = 0; let lastReason = null;
-  const unknown = (lastStatus, error = null) => ({ status: 202, body: { status: 'pending', lastStatus, reads, ...(lastReason ? { lastReason } : {}) }, error, pending: true });
+  const end = now() + deadlineMs;
+  const unknown = ({ status, retryAfter }) => ({ status: 202, body: { status: 'pending', lastStatus: status, reads, ...(lastReason ? { lastReason } : {}) }, error: null, pending: true, ...(retryAfter ? { retryAfter } : {}) });
   let r;
   try {
     r = await read(await fetchFn(url, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), signal: AbortSignal.timeout(requestTimeoutMs) }));
   } catch (err) { return { status: null, body: null, error: err.message, pending: false }; }
-  const end = now() + deadlineMs;
   let receipt = null;
   for (;;) {
     let delay;
-    lost = reads && (r.status === null || r.status >= 500) && r.body?.queue !== 'busy' ? lost + 1 : 0;
+    lost = reads && (r.status === null || r.status === 429 || r.status >= 500) && r.body?.queue !== 'busy' ? lost + 1 : 0;
     if (r.status === 202) {
       const b = r.body;
       if (payload?.async !== true || b?.status !== 'pending' || typeof b?.receipt !== 'string' || !CLAIM_RECEIPT_RE.test(b.receipt)
         || (receipt && b.receipt !== receipt)) return { status: 202, body: scrub(b), error: 'invalid claim receipt', pending: true };
       receipt = b.receipt;
-      delay = r.retryAfter ? Math.min(r.retryAfter, 60) : 3;
+      delay = r.retryAfter ?? 3;
     } else if (receipt && r.status === 503 && r.body?.queue === 'busy') {
-      delay = r.retryAfter ? Math.min(r.retryAfter, 30) : 3;
-    } else if (receipt && (r.status === null || r.status >= 500) && r.body?.reason !== 'transfer_failed') {
-      delay = r.retryAfter ? Math.min(r.retryAfter, 60) : 20;
+      delay = r.retryAfter ?? 3;
+    } else if (receipt && (r.status === null || r.status === 429 || r.status >= 500) && !FAILED_UNPAID.includes(r.body?.reason)) {
+      delay = r.retryAfter ?? (r.status === 429 ? 60 : 20);
     } else break;
-    if (lost >= maxLost || now() + delay * 1000 >= end) return unknown(r.status);
+    if (lost >= maxLost || now() + delay * 1000 >= end) return unknown(r);
     await sleepFn(delay * 1000);
     reads += 1;
     try {
       r = await read(await fetchFn(`${url}/status`, { method: 'GET', redirect: 'error', cache: 'no-store',
-        headers: { Authorization: `Bearer ${receipt}` }, signal: AbortSignal.timeout(requestTimeoutMs) }));
+        headers: { Authorization: `Bearer ${receipt}` }, signal: AbortSignal.timeout(Math.min(requestTimeoutMs, Math.max(Math.ceil(end - now()), 5_000))) }));
       if (r.status !== 202) lastReason = String(r.body?.reason ?? r.body?.error ?? r.body?.raw ?? '').replace(/0x[0-9a-f]{32,}/gi, '0x…').slice(0, 80) || null;
     } catch (err) { r = { status: null, body: null, retryAfter: null }; lastReason = `status read: ${err.message}`.slice(0, 80); }
   }
-  if (receipt && !(r.status === 200 || (r.status === 502 && r.body?.reason === 'transfer_failed'))) return unknown(r.status);
-  return { status: r.status, body: scrub(r.body), error: null, pending: false };
+  if (receipt && !(r.status === 200 || (r.status === 502 && FAILED_UNPAID.includes(r.body?.reason)))) return unknown(r);
+  return { status: r.status, body: scrub(r.body), error: null, pending: false, ...(r.retryAfter ? { retryAfter: r.retryAfter } : {}) };
 }
