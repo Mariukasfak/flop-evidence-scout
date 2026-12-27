@@ -274,10 +274,10 @@ test('postAgentClaim: 502 transfer_failed is final; a refused read and the deadl
   assert.equal(nextClaimNonce('5', r.body.reason, 10), '5', 'unknown outcome keeps the nonce');
 
   // 2026-12-26: three claims were taken in and each receipt was dropped at its first 502.
-  f = fakeFaucet([pend, { status: 502, body: '<html>Bad gateway</html>' }, { throw: 'socket hang up' }, { status: 502, retryAfter: 7, body: { error: `no row for ${RECEIPT}` } }, { status: 200, body: { success: true, amount: 31, txHash: TX } }]);
+  f = fakeFaucet([pend, { status: 502, body: '<html>Bad gateway</html>' }, { throw: 'socket hang up' }, { status: 503, retryAfter: 7, body: { reason: 'faucet_busy', queue: 'busy' } }, { status: 502, body: '' }, { status: 200, body: { success: true, amount: 31, txHash: TX } }]);
   const slept = [];
   r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => slept.push(ms) });
-  assert.equal(r.status, 200); assert.equal(r.body.amount, 31); assert.deepEqual(slept, [5000, 20000, 20000, 7000]);
+  assert.equal(r.status, 200); assert.equal(r.body.amount, 31); assert.deepEqual(slept, [5000, 20000, 20000, 7000, 20000]);
   assert.equal(f.calls.filter((c) => c.init.method === 'POST').length, 1, 'the claim itself is sent once');
 
   let t = 0;
@@ -285,6 +285,13 @@ test('postAgentClaim: 502 transfer_failed is final; a refused read and the deadl
   r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t, deadlineMs: 60_000 });
   assert.equal(r.pending, true); assert.equal(r.body.lastStatus, 502); assert.equal(r.body.reads, 3);
   assert.equal(r.body.lastReason, 'no row for 0x…'); assert.ok(!JSON.stringify(r).includes(RECEIPT), 'receipt kept out of the reason');
+
+  // A receipt that has turned 502 stays so: three such reads in a row, then back to the queue with the same nonce.
+  t = 0;
+  f = fakeFaucet([pend, pend, ...Array(9).fill({ status: 502, body: 'error code: 502' })]);
+  r = await postAgentClaim({ url: URL_, payload: { async: true }, fetchFn: f.fetchFn, sleepFn: async (ms) => { t += ms; }, now: () => t });
+  assert.equal(r.pending, true); assert.equal(r.body.reads, 4); assert.equal(t, 50_000, 'under a minute, not the ten of the deadline');
+  assert.equal(nextClaimNonce('5', r.body.reason, 10, r.body.queue), '5');
 
   t = 0;
   f = fakeFaucet([pend, pend, pend, pend]);
@@ -303,6 +310,48 @@ test('postAgentClaim: a 202 without async or with a malformed receipt is not fol
   f = fakeFaucet([{ throw: 'timeout' }]);
   r = await postAgentClaim({ url: URL_, payload: {}, fetchFn: f.fetchFn });
   assert.equal(r.status, null); assert.equal(r.error, 'timeout');
+});
+
+// GET /limits word for word, 2026-12-27 08:24:28 UTC, only the fields the claim run reads; two minutes later the same page
+// said accepting false and signingHeld true for 40 s.
+const OPEN = { network: 'testnet', faucet: { status: 'open', pendingGrants: 927, agent: { claimPath: '/v1/testnet/agent-claims', queue: { waiting: 759, capacity: 2800, accepting: true } } }, signingHeld: false };
+const HELD = { ...OPEN, faucet: { ...OPEN.faucet, agent: { ...OPEN.faucet.agent, queue: { waiting: 916, capacity: 2800, accepting: false } } }, signingHeld: true };
+
+test('untilOpen: a try waits for the queue to open, but never for long and never for a page that says nothing', async () => {
+  const { queueOpen, untilOpen } = await import('../chain/faucet-lib.mjs');
+  assert.equal(queueOpen(OPEN), true); assert.equal(queueOpen(HELD), false);
+  assert.equal(queueOpen({ ...OPEN, signingHeld: true }), false, 'one of the two signs is enough');
+  assert.equal(queueOpen({ faucet: { status: 'open' } }), null); assert.equal(queueOpen(null), null);
+  const run = async (pages, maxMs) => {
+    let t = 0; let looks = 0;
+    const r = await untilOpen({ look: async () => { const p = pages[Math.min(looks, pages.length - 1)]; looks += 1; if (p instanceof Error) throw p; return p; }, sleepFn: async (ms) => { t += ms; }, now: () => t, ...(maxMs ? { maxMs } : {}) });
+    return { ...r, looks };
+  };
+  assert.deepEqual(await run([OPEN]), { held: false, waitedMs: 0, waiting: 759, looks: 1 }, 'open: the try goes out at once');
+  assert.deepEqual(await run([HELD, HELD, HELD, OPEN]), { held: true, waitedMs: 24_000, waiting: 759, looks: 4 }, 'right after it opens');
+  assert.deepEqual(await run([HELD, new Error('timeout'), OPEN]), { held: true, waitedMs: 16_000, waiting: 759, looks: 3 });
+  assert.equal((await run([HELD], 60_000)).waitedMs, 56_000, 'closed for too long: the try goes out anyway');
+  assert.deepEqual(await run([new Error('timeout')]), { held: false, waitedMs: 16_000, waiting: null, looks: 3 }, 'a page that cannot be read does not stop the run');
+  assert.equal((await run([{ raw: '<html>1015</html>' }])).looks, 3);
+  assert.equal((await run([{ faucet: { status: 'open' } }])).looks, 1, 'a page without the queue fields: as before');
+});
+
+test('claimRetrySeconds: a dropped connection repeats the same claim in a minute instead of ending the run', async () => {
+  const { claimRetrySeconds, plainTurn } = await import('../chain/faucet-lib.mjs');
+  // Scribe, 2026-12-26 13:07:18 UTC: "no answer (fetch failed)", then nothing until 14:00.
+  assert.equal(claimRetrySeconds({ status: null, body: null, error: 'fetch failed', pending: false }), 60);
+  assert.equal(claimRetrySeconds({ status: 202, body: {}, error: 'invalid claim receipt', pending: true }), null, 'an answer of another shape needs a look');
+  assert.equal(claimRetrySeconds({ status: 202, body: {}, error: 'invalid claim receipt', pending: true }, true), 60, 'a claim sent without async: taken in, asked again');
+  const edge = { success: false, reason: 'faucet_busy', action: 'retry_later', retryAfterSeconds: 25, queue: 'busy', error: 'Claim capacity full. This attempt was not forwarded.' };
+  assert.equal(claimRetrySeconds({ status: 503, body: edge, error: null }), 26);
+  assert.equal(claimRetrySeconds({ status: 200, body: { txHash: TX }, error: null }), null);
+  assert.equal(claimRetrySeconds({ status: 524, body: { raw: 'error code: 524' }, error: null }), 60, 'the gateway gave up waiting: unknown, asked again');
+  assert.equal(claimRetrySeconds({ status: 503, body: { reason: 'low_balance', error: 'Faucet is empty' }, error: null }), null, 'a named reason ends the run as before');
+  assert.equal(claimRetrySeconds({ status: 429, body: { reason: 'address_cooldown' }, error: null }), null);
+  // The older form, without async: every other try, and only for a claim that has been open for half a day.
+  const first = '2026-12-26T01:01:09.773Z'; const at = (h) => Date.parse(first) + h * 3600_000;
+  assert.deepEqual([1, 2, 3, 4].map((n) => plainTurn(n, first, at(31))), [false, true, false, true]);
+  assert.equal(plainTurn(2, first, at(11)), false); assert.equal(plainTurn(2, undefined, at(31)), false);
 });
 
 test('nextClaimNonce: faucet_busy with queue "busy" (edge refusal) repeats the same signed nonce', async () => {
