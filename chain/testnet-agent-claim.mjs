@@ -51,24 +51,26 @@ const check = args.includes('--check');
 if (!['scout', 'scribe'].includes(agent)) { console.log('agent must be scout or scribe'); process.exit(2); }
 
 // The whole run counts, the wait for /chain too: one that is still going at the next :00 makes Windows skip that hour.
+// The last try begins before `until`, and it is over two minutes later at most.
 const began = Date.now();
+const until = began + MAX_POSTS * 60_000;
 const minutesLeft = () => MAX_POSTS - Math.ceil((Date.now() - began) / 60_000);
 
 // One of the faucet's public pages: its JSON, { raw } when it is none. After a 429 neither page is looked at
-// again before the pause it names, five minutes at least.
+// again before the pause it names, five minutes when it names none.
 let quietUntil = 0;
 async function page(u, ms) {
   const res = await fetch(u, { signal: AbortSignal.timeout(ms) });
-  if (res.status === 429) quietUntil = Date.now() + Math.max(Number(res.headers.get('retry-after')) || 0, 300) * 1000;
+  if (res.status === 429) quietUntil = Date.now() + (Number(res.headers.get('retry-after')) || 300) * 1000;
   const text = await res.text();
   try { return JSON.parse(text); } catch { return { raw: text.slice(0, 300) }; }
 }
 
-// The faucet sometimes answers an error body (RPC overload): asked every 30 s, five times at least and as
-// long as ten minutes of the run are left (three silent minutes at :00 used to cost the hour).
+// The faucet sometimes answers an error body (RPC overload): asked every 30 s, as long as ten minutes of the
+// run are left (three silent minutes at :00 used to cost the hour), later five times while there is time.
 async function get(u, ok) {
   let last = null;
-  for (let i = 0; i < 5 || (!check && minutesLeft() > 10); i++) {
+  for (let i = 0; (i < 5 && Date.now() < until) || (!check && minutesLeft() > 10); i++) {
     const quiet = Math.max(quietUntil - Date.now(), 0);
     if (quiet && (check || quiet > (minutesLeft() - 10) * 60_000)) return last;
     await sleep(Math.max(quiet, i ? 30_000 : 0));
@@ -137,7 +139,7 @@ const rechecked = gate.action === 'recheck' && nonce === gate.nonce;
 const asyncClaims = chain?.asyncClaims === true;
 let limits = await readLimits();
 for (let i = 0; i < 6 && !check && minutesLeft() > 0; i++) {
-  const wait = capWaitMs(limits, Date.now(), minutesLeft() * 60_000);
+  const wait = capWaitMs(limits, Date.now(), until - Date.now());
   if (wait === null) break;
   console.log(`daily cap reached; waiting ${Math.round(wait / 1000)} s for nextFreeAt ${limits.faucet.dailyCap.nextFreeAt}`);
   await sleep(wait);
@@ -151,8 +153,6 @@ if (limits?.faucet?.status !== 'open' || claimPath !== '/v1/testnet/agent-claims
 
 console.log(`testnet ${GENESIS.slice(0, 10)}… faucet open${asyncClaims ? ' async' : ''} (balance ${limits.faucet.balanceFlop} FLOP, pending ${limits.faucet.pendingGrants}) | ${agent} ${address} | nonce ${nonce}${rechecked ? ' (re-check)' : gate.action === 'recheck' ? ` (higher nonce: ${gate.nonce} was refused ${prev.reason})` : ''}`);
 if (check) { console.log('check only: nothing sent'); process.exit(0); }
-// The last try begins before `until`, and it is over two minutes later at most.
-const until = began + MAX_POSTS * 60_000;
 if (Date.now() >= until) { console.log('the hour is over before the first try; nothing sent, the next run goes on'); process.exit(2); }
 
 const { u8aToHex, stringToU8a } = await import('@polkadot/util');
@@ -190,7 +190,8 @@ const post = (plain) => postAgentClaim({ url: `${FAUCET}${claimPath}`,
   requestTimeoutMs: plain ? 120_000 : 60_000, // without a receipt the faucet answers on the same connection
   deadlineMs: Math.min(10 * 60_000, Math.max(until + 120_000 - Date.now(), 120_000)) });
 const lookAtQueue = async () => (Date.now() < quietUntil ? null : page(`${FAUCET}/limits`, 6_000));
-const opening = () => untilOpen({ look: lookAtQueue, sleepFn: sleep, maxMs: Math.min(10 * 60_000, until - Date.now()) });
+const opening = () => (Date.now() < quietUntil ? { held: false, open: false, waitedMs: 0, waiting: null }
+  : untilOpen({ look: lookAtQueue, sleepFn: sleep, maxMs: Math.min(10 * 60_000, until - Date.now()) }));
 
 let answer; let answeredAt; let plain = false;
 let door = await opening();

@@ -378,7 +378,7 @@ test('claimRetrySeconds: a dropped connection repeats the same claim in a minute
   assert.equal(claimRetrySeconds({ status: 503, body: { reason: 'low_balance', error: 'Faucet is empty' }, error: null }), null, 'a named reason ends the run as before');
   assert.equal(claimRetrySeconds({ status: 429, body: { reason: 'address_cooldown' }, error: null }), null);
   assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null }), 300, "the gateway's own limit: five minutes, then on");
-  assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null, retryAfter: 900 }), 900);
+  assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null, retryAfter: 900 }), 900); assert.equal(claimRetrySeconds({ status: 429, body: { raw: 'error code: 1015' }, error: null, retryAfter: 30 }), 60);
   assert.equal(claimRetrySeconds({ status: 500, body: { error: 'boom', retryAfterSeconds: 300 }, error: null }), 300, 'its own pause is kept');
   assert.equal(claimRetrySeconds({ status: 524, body: { raw: '' }, error: null, retryAfter: 120 }), 120); assert.equal(claimRetrySeconds({ status: 408, body: { raw: '' }, error: null }), 60);
   assert.equal(claimRetrySeconds({ status: 404, body: { raw: '<html>not here</html>' }, error: null }), null, 'a bare 4xx is not repeated every minute');

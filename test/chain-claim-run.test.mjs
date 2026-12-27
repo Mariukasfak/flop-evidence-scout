@@ -144,14 +144,14 @@ test('claim run: a page or a receipt that asks for an hour of peace gets it, now
   r = await claimRun(t, { limits: 'h', posts: ['paid'] }); assert.equal(r.code, 2); assert.equal(r.limitLooks, 1); assert.equal(r.sent.length, 0);
   r = await claimRun(t, { chain: ['m', 'm'], posts: ['paid'] }); // without a time: five minutes each
   assert.equal(r.state.result, 'funded'); assert.ok(r.minutes >= 10 && r.minutes < 11, String(r.minutes));
-  r = await claimRun(t, { limits: 'ol' }); // /limits: the tries go on, the page is asked every five minutes
-  assert.ok(r.sent.length > 30 && r.limitLooks < 15, `${r.sent.length} tries, ${r.limitLooks} looks`); endsInTime(r);
+  r = await claimRun(t, { limits: 'ol' }); // /limits: the tries go on at their own pace, the page is asked every five minutes
+  assert.ok(r.sent.length > 100 && r.limitLooks < 15, `${r.sent.length} tries, ${r.limitLooks} looks`); endsInTime(r);
   r = await claimRun(t, { posts: ['taken'], reads: ['away'] });
   assert.equal(r.sent.length, 1); assert.equal(r.looks, 1); assert.equal(r.state.result, 'sent'); const left = (Date.parse(r.state.retryAt) - Date.now()) / 60_000; assert.ok(left > 58 && left < 61, String(left));
 });
 
 test('claim run: late in the hour a freed daily cap is still used, and a claim taken in is watched to the end', async (t) => {
-  for (const minute of [50, 54.5]) {
+  for (const minute of [50, 54.95, 55.7]) {
     const r = await claimRun(t, { limits: 'fo', capFree: new Date(Date.now() + minute * 60_000).toISOString(), posts: ['paid'] });
     assert.equal(r.state?.result, 'funded', r.out); assert.ok(r.minutes > minute); endsInTime(r);
   }

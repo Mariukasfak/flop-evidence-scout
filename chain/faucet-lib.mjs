@@ -80,8 +80,8 @@ export function busyRetrySeconds(status, body) {
  * over. An answer that never came (status null: a dropped connection, a timeout) leaves the outcome unknown,
  * and llms.txt says to repeat the same request later: until 2026-12-27 it ended the run, and Scribe's claim
  * lost 53 minutes to one dropped connection. A 408 or a gateway error that names no reason (Cloudflare's 520
- * to 524) leaves it unknown as well, and a 429 without one is the gateway's own "too many requests": five
- * minutes. A limit that names its end and says `retry_later` (ip_cooldown: ten seconds between two grants to one
+ * to 524) leaves it unknown as well, and a 429 without one is the gateway's own "too many requests": the
+ * pause it names, else five minutes. A limit that names its end and says `retry_later` (ip_cooldown: ten seconds between two grants to one
  * address; daily_cap) is waited out in full and the same request repeated, as llms.txt asks; any other named
  * reason, and a bare 4xx, end the run. The faucet's own pause is kept when it is longer.
  * `plain`: sent without `async` (see plainTurn). A 202 to it names no receipt this program could follow, and a
@@ -93,7 +93,7 @@ export function claimRetrySeconds(answer, plain = false, now = Date.now()) {
   if (answer.error) return null;
   const asked = Number(body?.retryAfterSeconds ?? answer.retryAfter);
   const atLeast = (s) => Math.max(Number.isFinite(asked) ? Math.ceil(asked) : 0, s);
-  if (status === 429 && !body?.reason) return atLeast(300);
+  if (status === 429 && !body?.reason) return atLeast(asked > 0 ? 60 : 300);
   const freeAt = status === 429 && body.action === 'retry_later' && body.reason !== 'address_cooldown' ? retryAtFor(status, body, now) : null;
   if (freeAt) return atLeast(Math.max(60, Math.ceil((Date.parse(freeAt) - now) / 1000) + 1));
   if (plain && status >= 400 && status < 500) return atLeast(60);
