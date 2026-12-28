@@ -76,7 +76,7 @@ export const TURN_POLICY = Object.freeze({
   // tokens). The first turn is smaller: when it fails the whole session is lost.
   turnSeconds: 55,             // 40 until 2026-12-28: 29 full questions at edge-36 took 51 s in the mean, 33,000 G_n a second where the list's figures gave 24,700
   mostSeconds: 170,
-  turnFaults: 3,               // failed turns a session may ask again
+  turnFaults: 3,               // failed turns in a row a session asks again; in all of it until 2026-12-28, too few for 100 answers
   turnTokens: 13_000,
   leastTokens: 6_000,
   mostTokens: 38_500,          // was 37,500 until 2026-12-28
@@ -221,19 +221,19 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       if (!fault || ++faults > policy.turnFaults) return why;
       // A turn that ran into the miner's own deadline was too long for it, for good; one that took over
       // twice the time such a turn takes there met a stall, and the same length may go again. So may one its engine
-      // broke down on, unless the next one fails too: 2026-12-28 edge-36 answered 31 questions of 37,600 tokens, one
-      // with "Inference (openai) error 500", and got only half as long ones from then on; edge-58 answered the same
-      // length right after each of its three.
-      const broke = !/deadline/i.test(String(err.message)) && failedAt !== turns; failedAt = turns;
+      // broke down on, unless that happens twice in a row: 2026-12-28 edge-36 answered 31 questions of 37,600 tokens,
+      // one with "Inference (openai) error 500", and got only half as long ones from then on; edge-58 answered the same
+      // length right after each of its three. How long such an error took says nothing of the miner's own deadline.
+      const deadline = /deadline/i.test(String(err.message)); const broke = !deadline && failedAt !== turns; failedAt = turns;
       const stall = broke || took < 20 || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
       if (fault === 'size') top = job.tokens * scale * 0.85;
-      else if (!stall) { top = job.tokens * scale * 0.75; limit = Math.min(limit, took * 0.85); }
+      else if (!stall) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
       log(`${why}; asked again`);
       await pause(6);
       continue;
     }
     const seconds = (now() - began) / 1000;
-    learn(receipt, job.tokens, seconds);
+    learn(receipt, job.tokens, seconds); faults = 0;
     try { work.done(job, receipt, turns, seconds); } catch (err) { log(`answer not stored: ${err.message}`); }
   }
 }

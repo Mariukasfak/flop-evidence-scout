@@ -144,8 +144,9 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   // Its engine broke down on one of many (edge-36, 2026-12-28 09:07 UTC): the same length goes again, and a shorter one only when that fails too.
   const broke = () => { throw new Error('https://edge-36/session/turn → 500 {"error":"Error: Inference (openai) error 500: Internal Server Error"}'); }; const full = (r) => r.asked.map((t) => t === TURN_POLICY.mostTokens);
   const once = await turnsAt(() => 50, { fail: (_t, n) => { if (n === 3) broke(); } }); assert.equal(once.ended, 'turn limit 8'); assert.deepEqual(once.strikes, [true]); assert.ok(full(once).every(Boolean), `${once.asked}`);
-  const twice = await turnsAt(() => 50, { fail: (_t, n) => { if (n === 3 || n === 4) broke(); } }); assert.equal(twice.ended, 'turn limit 8'); assert.deepEqual(full(twice), [true, true, true, true, ...Array(twice.asked.length - 4).fill(false)], `${twice.asked}`);
-  const apart = await turnsAt(() => 50, { fail: (_t, n) => { if (n === 2 || n === 5 || n === 8) broke(); } }); assert.equal(apart.ended, 'turn limit 8'); assert.ok(full(apart).every(Boolean), `${apart.asked}`);
+  const twice = await turnsAt(() => 50, { fail: (_t, n) => { if (n === 3 || n === 4) broke(); } }); assert.equal(twice.ended, 'turn limit 8'); assert.deepEqual(full(twice), [true, true, true, true, ...Array(twice.asked.length - 4).fill(false)], `${twice.asked}`); assert.ok(twice.asked.slice(4).every((t) => Math.abs(t / TURN_POLICY.mostTokens - 0.75) < 0.01), `a quarter shorter, no more: ${twice.asked}`);
+  // Every third one breaks down: a long session goes on all the same.
+  const apart = await turnsAt(() => 50, { turns: 24, fail: (_t, n) => { if (n % 3 === 2) broke(); } }); assert.equal(apart.ended, 'turn limit 24'); assert.ok(apart.strikes.length > 8); assert.ok(full(apart).every(Boolean), `${apart.asked}`);
   // Our count of a text was too low and the prompt too long: not the text's fault.
   const long = await turnsAt(() => 16, { fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } });
   assert.equal(long.ended, 'turn limit 8'); assert.deepEqual(long.strikes, [false]); assert.ok(long.asked.at(-1) > 31_000 && long.asked.at(-1) < 33_000, `${long.asked}`);
