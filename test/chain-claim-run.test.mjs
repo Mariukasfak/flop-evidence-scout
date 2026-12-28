@@ -29,7 +29,7 @@ const ANSWERS = {
 };
 
 /** One run: a copy of the program with the faucet's address, the clock, the keys and the pauses replaced. */
-async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', health = 'x', posts = [], reads = [], rest = 'busy', capFree = null } = {}) {
+async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', health = 'x', posts = [], reads = [], rest = 'busy', capFree = null, paid = null, paidLater = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-run-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const stateFile = path.join(dir, 'data', 'local', 'flop-testnet-claim-state.json');
@@ -79,13 +79,16 @@ export const DATA = ${JSON.stringify(dir)}; export const opt = (a, n, d) => { co
 export async function getJson(url) { const r = await fetch(url); const text = await r.text(); let body; try { body = JSON.parse(text); } catch { body = { raw: text.slice(0, 300) }; } return { status: r.status, body }; }
 export const agentSigner = async (a) => ({ address: '5Made-up-' + a, sign: (m) => Uint8Array.from(m.slice(0, 64)) });
 export const logLine = (f, o) => fs.appendFileSync(path.join(DATA, 'data', 'local', f), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\\n');\n`);
+  // What the look at the chain finds; every look is counted.
+  fs.writeFileSync(path.join(dir, 'grant-find.mjs'), `export const paidOnChain = async (address, fromMs) => { console.log('chain asked for ' + address + ' from ' + new Date(fromMs).toISOString()); const later = ${JSON.stringify(paidLater)}; globalThis.asked = (globalThis.asked ?? 0) + 1; if (later && Date.now() - fromMs < 9.9 * 60_000) return null; return later ? { ...later, at: new Date(fromMs + 284_000).toISOString() } : ${JSON.stringify(paid)}; };\n// A look given up that still waits: the program must end all the same.\nsetTimeout(() => {}, 60_000);\n`);
   const child = spawn(process.execPath, [path.join(dir, 'program.mjs'), '--agent', agent, '--max-posts', '56'], { cwd: dir });
   let out = ''; child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
   const code = await new Promise((ok) => child.on('close', ok));
   const all = [out, ...fs.readdirSync(path.dirname(stateFile)).map((f) => fs.readFileSync(path.join(path.dirname(stateFile), f), 'utf8'))].join('\n');
   assert.ok(!all.includes(RECEIPT), 'the receipt is written nowhere');
   for (const p of sent) assert.equal(p.saved, p.nonce, 'the nonce is saved before it is sent');
-  return { code, out, sent, chainLooks, limitLooks, healthLooks, looks, state: fs.existsSync(stateFile) ? state() : null, minutes: Number(/^minutes ([\d.]+)$/m.exec(out)?.[1]), nonces: [...new Set(sent.map((p) => p.nonce))] };
+  const journal = path.join(dir, 'data', 'local', 'flop-testnet-claim.jsonl'); const grants = fs.existsSync(journal) ? fs.readFileSync(journal, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.result === 'funded') : [];
+  return { code, out, grants, sent, chainLooks, limitLooks, healthLooks, looks, state: fs.existsSync(stateFile) ? state() : null, minutes: Number(/^minutes ([\d.]+)$/m.exec(out)?.[1]), nonces: [...new Set(sent.map((p) => p.nonce))] };
 }
 const waitingSince = (hours, extra = {}) => ({ at: new Date(Date.now() - hours * 3600_000).toISOString(), nonce: '1798246869773', address: '5Made-up-scribe', result: 'sent', status: 503, txHash: null, reason: 'faucet_busy', queue: 'busy', doneAt: null, retryAt: null, ...extra });
 const endsInTime = (r) => assert.ok(r.minutes < 58.2, `the run ends before the next one starts, not after ${r.minutes} minutes`);
@@ -243,4 +246,45 @@ test('claim run: late in the hour a freed daily cap is still used, and a claim t
   // Taken in at the end and paid two and a half minutes later, past the 56th minute: a last look still sees it.
   const r = await claimRun(t, { limits: 'fo', capFree: new Date(Date.now() + 54.5 * 60_000).toISOString(), posts: ['taken'], reads: [...Array(6).fill('slow'), 'paid'] });
   assert.equal(r.state?.result, 'funded', r.out); assert.ok(r.minutes > 57, String(r.minutes)); endsInTime(r);
+});
+
+test('claim run: a claim that was paid after its run had ended is found on the chain, with the time of the payment (2026-12-28)', async (t) => {
+  // Scribe: taken in at 04:52:51, the run over while the receipt said "pending", 100 FLOP at 04:57:35, then asked for again for hours.
+  const paidAt = new Date(Date.now() - 3 * 3600_000).toISOString(); const takenAt = new Date(Date.now() - 3 * 3600_000 - 284_000).toISOString();
+  const before = waitingSince(3.1, { takenAt, status: 202, reason: null, queue: null, lastFundedAt: '2026-12-26T14:11:26.589Z' });
+  const paid = { block: 2092544, at: paidAt, amount: 100, txHash: TX };
+  let r = await claimRun(t, { before, paid });
+  assert.equal(r.code, 0, r.out); assert.equal(r.sent.length, 0, 'a paid number is not sent again'); assert.match(r.out, /was paid: 100 FLOP/); assert.match(r.out, new RegExp(`from ${takenAt}`));
+  assert.equal(r.state.result, 'funded'); assert.equal(r.state.doneAt, paidAt); assert.equal(r.state.lastFundedAt, paidAt); assert.equal(r.state.amount, 100); assert.equal(r.state.takenAt, undefined);
+  assert.equal(r.grants.length, 1); assert.equal(r.grants[0].at, paidAt, 'the refill counts from the payment, not from the look'); assert.equal(r.grants[0].amount, 100);
+  // No payment, or a chain that cannot be asked: the claim goes on as before.
+  for (const none of [null, { error: 'no answer in 240 s' }]) { r = await claimRun(t, { before, paid: none, posts: ['busy', 'paid'] }); assert.equal(r.nonces[0], before.nonce); assert.equal(r.nonces.length, 1); assert.equal(r.sent.length, 2); assert.equal(r.state.result, 'funded'); }
+  // Taken in a moment ago: the payment has its ten minutes first.
+  r = await claimRun(t, { before: { ...before, takenAt: new Date().toISOString() } }); assert.ok(r.out.indexOf('chain asked') > r.out.indexOf('attempt 15:'), r.out);
+  // Never taken in, or already paid: the chain is not asked.
+  for (const b of [waitingSince(2), { ...before, result: 'funded', doneAt: paidAt }]) { r = await claimRun(t, { before: b, paid }); assert.doesNotMatch(r.out, /chain asked/); }
+});
+
+test('claim run: ten minutes after a 202 the chain is asked in the same run, also when a higher nonce is out (2026-12-28)', async (t) => {
+  const later = { block: 9, amount: 100, txHash: TX };
+  // The receipt ended in 502, a higher nonce went out, and the first claim was paid after all.
+  let r = await claimRun(t, { health: 'o', posts: ['taken'], reads: ['lost', 'lost', 'lost'], paidLater: later });
+  assert.equal(r.state.result, 'funded', r.out); assert.equal(r.grants.length, 1); assert.equal(r.grants[0].at, r.state.doneAt); assert.ok(r.minutes < 20, `${r.minutes} minutes`); assert.equal((r.out.match(/chain asked/g) ?? []).length, 1);
+  // Not paid: asked once, and the claim goes on to the end of the hour.
+  r = await claimRun(t, { health: 'o', posts: ['taken'], reads: ['lost', 'lost', 'lost'] });
+  assert.equal(r.state.result, 'sent'); assert.equal((r.out.match(/chain asked/g) ?? []).length, 1); assert.equal(r.state.look, undefined); endsInTime(r);
+  // A chain that cannot be asked: again every ten minutes, and the next run knows of it.
+  r = await claimRun(t, { health: 'o', posts: ['taken'], reads: ['lost', 'lost', 'lost'], paid: { error: 'away' } });
+  const looks = (r.out.match(/chain asked/g) ?? []).length; assert.ok(looks >= 3 && looks <= 6, `${looks} looks`); assert.ok(r.state.look.from); endsInTime(r);
+  // The higher nonce is refused because the first one was paid: the next run finds the payment behind the refusal.
+  r = await claimRun(t, { health: 'o', posts: ['taken', 'spend'], reads: ['lost', 'lost', 'lost'] }); assert.equal(r.state.result, 'refused'); assert.ok(r.state.look.from);
+  const from = new Date(Date.now() - 3600_000).toISOString();
+  r = await claimRun(t, { before: { ...r.state, look: { from, to: from } }, paidLater: later }); assert.equal(r.state.result, 'funded', r.out); assert.equal(r.sent.length, 0);
+  // No payment behind it: looked up once, and the refusal stands. A long trouble with the nodes: only its last half hour is read.
+  const refused = { ...waitingSince(1), result: 'refused', reason: 'agent_spend_missing', doneAt: from, lastFundedAt: '2026-12-26T14:11:26.589Z', look: { from: '2026-12-20T00:00:00.000Z', to: from } };
+  r = await claimRun(t, { before: refused }); assert.equal(r.state.result, 'refused'); assert.equal(r.state.look, undefined); assert.equal(r.state.lastFundedAt, refused.lastFundedAt); assert.equal(r.sent.length, 0);
+  assert.match(r.out, new RegExp(`from ${new Date(Date.parse(from) - 20 * 60_000).toISOString()}`));
+  // The faucet's own 200 comes hours after the payment: the time of the payment counts.
+  const paidAt = new Date(Date.now() - 2 * 3600_000).toISOString(); const takenAt = new Date(Date.now() - 2 * 3600_000 - 284_000).toISOString();
+  r = await claimRun(t, { before: waitingSince(2.2, { takenAt }), paid: { error: 'away' }, posts: ['paid'] }); assert.equal(r.state.result, 'funded'); assert.notEqual(r.state.doneAt, paidAt); assert.equal(r.state.look, undefined);
 });

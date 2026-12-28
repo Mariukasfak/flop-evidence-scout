@@ -30,12 +30,16 @@
  * `transfer_failed`: three in a row to the receipt, one to a claim that had been taken in, two to any other (claimGone
  * says why). There a new nonce goes out without a readable final result.
  *
+ * Since 2026-12-28 a claim that was taken in and whose end nobody read is first looked for on the chain (paidOnChain), at the start of a run and ten minutes after every 202: a
+ * payment found there is written down with its own time, and no paid number is sent again.
+ *
  * User consent: official faucet requests for our two agents (2026-11-23, then once a day); since
  * 2026-12-09 the airdrop decisions are ours, inside the faucet's published limits per wallet and per IP.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { agentSigner, logLine, DATA, opt } from './net.mjs';
+import { paidOnChain } from './grant-find.mjs';
 import { GONE, capWaitMs, claimGate, claimGone, claimRefused, claimRetrySeconds, earlyRefill, gateWaitMs, plainTurn, refillRules, retryAtFor, lastSettledAt, nextClaimNonce, postAgentClaim, untilOpen } from './faucet-lib.mjs';
 
 const FAUCET = 'https://faucet.flop.network';
@@ -93,7 +97,38 @@ const address = signer.address;
 const stateFile = path.join(DATA, 'data/local', 'flop-testnet-claim-state.json');
 let state = {};
 try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { /* first claim */ }
-const prev = state[agent];
+let prev = state[agent];
+// Every 202 is looked up on the chain once its payment must have landed: whatever its receipt said, and also when a higher
+// nonce is out by now. look: from the first 202 not looked up yet to the last one, kept in the state file.
+const LANDED_MS = 10 * 60_000;
+let look = ['sent', 'refused'].includes(prev?.result) ? prev.look ?? (prev.takenAt ? { from: prev.takenAt, to: prev.takenAt } : null) : null;
+let lookAgain = 0;
+/** The payment found, or null. A chain that cannot be asked changes nothing; it is asked again ten minutes later. */
+async function payment(endMs, mostMs = 2 * 60_000) {
+  const now = Date.now(); const maxMs = Math.min(mostMs, endMs - now);
+  if (!look || maxMs < 60_000) return null;
+  // At most half an hour of blocks: after a long trouble with the nodes a look at all of it would never end in time.
+  const last = Date.parse(look.to) + LANDED_MS; const from = Math.max(Date.parse(look.from), last - 3 * LANDED_MS);
+  const paid = await paidOnChain(address, from, { spanMs: Math.min(now, last) - from, maxMs });
+  if (paid?.at) return paid;
+  lookAgain = Date.now() + LANDED_MS;
+  console.log(`${agent} ${address}: taken in at ${look.from}; ${paid?.error ? `the chain could not be asked (${paid.error})` : 'no payment on the chain'}`);
+  if (!paid?.error && now >= last) look = null;
+  return null;
+}
+/** Writes a payment down with its own time: the next refill counts what settled since then. */
+function savePaid(paid, of) {
+  console.log(`${agent} ${address}: the claim taken in at ${look.from} was paid: ${paid.amount} FLOP at ${paid.at}, block ${paid.block} (read from the chain, no receipt said so)`);
+  const entry = { at: of.at, nonce: of.nonce, address, result: 'funded', status: null, txHash: paid.txHash, amount: paid.amount, reason: null, queue: null, retryAfterSeconds: null, doneAt: paid.at, retryAt: null };
+  look = null;
+  if (!check) { saveMine(entry); logLine('flop-testnet-claim.jsonl', { at: paid.at, agent, address, nonce: of.nonce, status: null, result: 'funded', txHash: paid.txHash, amount: paid.amount, from: 'chain' }); }
+  return entry;
+}
+if (look && Date.now() - Date.parse(look.from) > 3 * 60_000) {
+  const paid = await payment(until, 4 * 60_000);
+  if (paid) prev = savePaid(paid, prev);
+  else if (!look && !check && prev.result === 'refused') { prev = { ...prev, look: undefined }; saveMine(prev); } // looked up for good
+}
 const localText = (name) => { try { return fs.readFileSync(path.join(DATA, 'data/local', name), 'utf8'); } catch { return ''; } };
 // Any real status is an answer (daily_cap_reached included); only error bodies are re-asked.
 const readLimits = () => get(`${FAUCET}/limits`, (b) => b?.faucet?.status);
@@ -184,7 +219,7 @@ const same = prev && !prevFinal && nonce === String(prev.nonce);
 let firstAt = same ? prev.at : new Date().toISOString(); // of this nonce
 // When the faucet last took this nonce in (a 202), and its bare 502s to it since: they outlive the hour (claimGone).
 let takenAt = same ? prev.takenAt ?? null : null; let strikes = same ? Number(prev.strikes) || 0 : 0;
-const marks = () => ({ ...(takenAt ? { takenAt } : {}), ...(strikes ? { strikes } : {}) });
+const marks = () => ({ ...(takenAt ? { takenAt } : {}), ...(strikes ? { strikes } : {}), ...(look ? { look } : {}) });
 const saveSent = () => saveMine({ at: firstAt, nonce, address, result: 'sent', ...marks() });
 saveSent();
 
@@ -208,6 +243,8 @@ const lookAtQueue = async () => {
 const opening = () => (Date.now() < quietUntil ? { held: false, open: false, waitedMs: 0, waiting: null }
   : untilOpen({ look: lookAtQueue, sleepFn: sleep, maxMs: Math.min(10 * 60_000, until - Date.now()) }));
 
+// A look at the chain that was given up may still be waiting for its node: it must not keep this run alive into the next hour.
+const flushed = () => new Promise((ok) => process.stdout.write('', ok));
 let answer; let answeredAt; let plain = false; let gone = false; let openedAt = null;
 const next = () => nextClaimNonce(nonce, answer.body?.reason ?? (gone ? GONE : undefined), undefined, answer.body?.queue);
 let door = await opening();
@@ -218,7 +255,7 @@ for (let attempt = 1; ; attempt++) {
   const since = door.held ? `${door.open ? 'just opened' : 'still closed'} after ${Math.round(door.waitedMs / 1000)} s` : openedAt ? `${Math.round((sentAt - openedAt) / 1000)} s after an opening` : 'open';
   const at = `${new Date(sentAt).toISOString().slice(11, 19)}${plain ? ', plain' : ''}, ${since}`;
   answer = await post(plain); answeredAt = Date.now();
-  if (answer.status === 202) takenAt = new Date(sentAt).toISOString();
+  if (answer.status === 202) { takenAt = new Date(sentAt).toISOString(); look = { from: look?.from ?? takenAt, to: takenAt }; }
   // A bare 502 is the faucet's own answer only while its /health answers; looked at then, not after every busy one.
   const up = (answer.status === 502 || answer.body?.gone === true) && await alive();
   ({ gone, strikes } = claimGone(answer, { takenAt, strikes, up }));
@@ -230,6 +267,10 @@ for (let attempt = 1; ; attempt++) {
   const said = String(answer.body?.reason ?? (taken || answer.error || String(answer.body?.error ?? answer.body?.raw ?? '').slice(0, 80)));
   console.log(`attempt ${attempt}: HTTP ${answer.status} ${said.replace(/\s+/g, ' ')}; ${gone ? 'over without a payment, ' : ''}${next() !== nonce ? 'a higher nonce' : 'same signed claim'} again in ${wait} s [${at}]`);
   await sleep(wait * 1000);
+  if (look && Date.now() >= Math.max(Date.parse(look.to) + LANDED_MS, lookAgain)) {
+    const paid = await payment(until); if (paid) { savePaid(paid, { at: firstAt, nonce }); await flushed(); process.exit(0); }
+    saveSent();
+  }
   door = await opening();
   if (Date.now() >= until) break;
   if (next() !== nonce) { nonce = next(); signature = sign(nonce); firstAt = new Date().toISOString(); takenAt = null; strikes = 0; gone = false; saveSent(); }
@@ -242,11 +283,16 @@ const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
 // Turned down only when the faucet itself names a reason (claimRefused); address_cooldown among them: this wallet
 // was already paid in the last 24 h (an earlier claim).
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : claimRefused(answer, plain) ? 'refused' : 'sent';
-const now = new Date().toISOString();
+// A 200 may come hours after the payment (the same nonce let in once more): the refill counts from the payment.
+const late = result === 'funded' && look && Date.now() - Date.parse(look.from) > 3 * 60_000 ? await payment(until + 120_000) : null;
+if (result === 'funded') look = null;
+const now = late?.txHash === txHash ? late.at : new Date().toISOString();
 // 503 for retryAtFor: a claim that stays open keeps whatever pause was named to it, a 409's and a refused look's too.
-saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null, ...(result === 'sent' ? marks() : {}),
+saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null, ...(result === 'sent' ? marks() : look ? { look } : {}),
   doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(503, { ...body, retryAfterSeconds: body?.retryAfterSeconds ?? answer.retryAfter }, answeredAt) : null });
-logLine('flop-testnet-claim.jsonl', { agent, address, nonce, status, result, txHash, ...(result === 'funded' ? { amount } : {}), body: body && JSON.stringify(body).slice(0, 600), error });
+logLine('flop-testnet-claim.jsonl', { ...(late ? { at: now } : {}), agent, address, nonce, status, result, txHash, ...(result === 'funded' ? { amount } : {}), body: body && JSON.stringify(body).slice(0, 600), error });
 console.log(error ? `no answer (${error}); re-run later re-checks nonce ${nonce}` : `HTTP ${status}: ${JSON.stringify(body).slice(0, 500)}`);
 if (result === 'sent' && !plain && !body?.reason && status >= 400 && status < 500 && ![408, 429].includes(status)) console.log('ATTENTION: a 4xx without a reason. The claim is kept; if this line comes back every hour, look at the request itself.');
 console.log(`result: ${result === 'sent' ? `pending, not paid (${next() === nonce ? `the next run re-sends nonce ${nonce}` : `nonce ${nonce} was refused unpaid${gone ? ' (a bare 502)' : ''}, the next run signs a higher one`})` : result}${txHash ? `, tx ${txHash} (spendable once finalized)` : ''}`);
+await flushed();
+process.exit(0);
