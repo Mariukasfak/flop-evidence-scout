@@ -99,7 +99,8 @@ export const TURN_POLICY = Object.freeze({
   turnSeconds: 55,             // 40 until 2026-12-28: 29 full questions at edge-36 took 51 s in the mean, 33,000 G_n a second where the list's figures gave 24,700
   mostSeconds: 170,
   turnFaults: 3,               // failed turns in a row a session asks again; in all of it until 2026-12-28, too few for 100 answers
-  quickSeconds: 10,            // an answer takes 17 to 90 s
+  quickSeconds: 10,            // an answer takes 17 to 90 s: an error that is there sooner did not come from the reading
+  patienceMs: 10 * 60_000,     // so long such errors, a shut door or a line that is down are asked again, 6 to 20 s apart: an engine that starts again takes minutes, and the session is paid
   turnTokens: 13_000,
   leastTokens: 6_000,
   mostTokens: 38_500,          // was 37,500 until 2026-12-28
@@ -203,13 +204,16 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
 
 /**
  * May a failed turn be asked again? 'size': the miner refused the prompt before serving it; 'slow': it
- * did not finish the answer. Either way its count of turns has not moved, and a miner that did count
+ * did not finish the answer; 'refused': it did not take the question, for another reason; 'away': its door or our own line
+ * was shut. Its count of turns has not moved then, and a miner that did count
  * the turn refuses the next one. null: the session ends with what is verified.
  */
 export function turnFault(err) {
   const s = String(err?.message ?? err);
   if (/rejected the turn before serving|→ (?:400|413)\b/.test(s)) return 'size';
+  if (/→ (?:502|503|52[123])\b|fetch failed|^terminated$|other side closed|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT/.test(s)) return 'away';
   if (/→ 5\d\d\b|deadline exceeded|miner turn failed/.test(s)) return 'slow';
+  if (/\/session\/turn → 4\d\d\b/.test(s) && !/turn index/i.test(s)) return 'refused';
   return null;
 }
 
@@ -231,11 +235,12 @@ export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, co
  * endsAt: when the caller ends us, on now()'s clock; the last turn leaves settleMs before it, and the allowance holds its work
  * coverMs before it, at the pace of the blocks since the first turn.
  * A failed turn is asked again, smaller, while turnFault allows; then what is verified gets settled. One that was ahead of the
- * allowance when the miner refused it, or failed twice in a row, is asked again when it is covered, and so are all after it.
+ * allowance when the miner refused it, or failed twice in a row (three times when within seconds), is asked again when it is covered,
+ * and so are all after it.
  * refusals: how many questions the miner sent back unread so far; the runtime sends those again by itself (session-runtime.mjs).
  */
 export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, refusals = () => 0, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
-  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; let shorter = Infinity; const marks = [];
+  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; let shorter = Infinity; let slows = 0; let down = 0; let cured = 0; let longest = 0; const marks = [];
   const coverBy = ({ block, channel }) => {
     if (endsAt === null) return null;
     if (!marks.length || block - marks.at(-1).block >= 100n) marks.push({ block, at: now() });
@@ -283,31 +288,41 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       const quick = fault === 'slow' && !deadline && took < policy.quickSeconds; if (quick) shorter = job.tokens * scale * 0.85;
       // Refused ahead of the allowance: for that alone, unless it names the question's length. Taken for it wrongly, a refusal costs one wait; the other way round, the session.
       // An error that says neither is laid to it when it is the second in a row, one within seconds when it is the third: a shorter question had it too.
-      const early = fault ? faults > (quick ? 1 : 0) || (fault === 'size' && (/allowance|ahead|cover|elapsed/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
+      const early = fault === 'slow' || fault === 'size' ? faults > (quick ? 1 : 0) || /allowance|ahead|not covered|elapsed/i.test(said) || (fault === 'size' && (/cover/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
       if (!paced && same && v.ahead > 0 && early) {
-        paced = true; faults = 0; work.release(job, err.message, false);
+        paced = true; faults = 0; slows = 0; work.release(job, err.message, false);
         log(`turn ${turns} failed ${v.ahead} blocks ahead of the allowance: ${String(err.message).slice(0, 200)}; from here on each waits for it`);
-        await pause(6);
+        await pause(6); down += now() - began;
         continue;
       }
-      work.release(job, err.message, fault !== 'size');
+      work.release(job, err.message, fault === 'slow' || !fault);
       const why = `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
-      if (!fault || ++faults > policy.turnFaults) return why;
+      const soon = quick || fault === 'away' || fault === 'refused'; faults++; if (!soon) slows++;
+      if (!fault || slows > policy.turnFaults || (soon && down > policy.patienceMs)) return why;
       // A turn that ran into the miner's own deadline was too long for it, for good; one that took over
       // twice the time such a turn takes there met a stall, and the same length may go again. So may one its engine
       // broke down on, unless that happens twice in a row: 2026-12-28 edge-36 answered 31 questions of 37,600 tokens,
       // one with "Inference (openai) error 500", and got only half as long ones from then on; edge-58 answered the same
       // length right after each of its three. How long such an error took says nothing of the miner's own deadline.
       const broke = !deadline && failedAt !== turns; failedAt = turns;
-      const stall = broke || took < 20 || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
+      // What broke down after a quick error was short already, and that for this once.
+      const stall = broke || took < 20 || (!deadline && shorter < Infinity) || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
       if (fault === 'size') top = job.tokens * scale * 0.85;
-      else if (!stall) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
+      else if (fault === 'slow' && !stall) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
       log(`${why}; asked again`);
-      await pause(6);
+      await pause(soon ? Math.min(20, 6 * (faults - slows)) : 6); down += now() - began; // without the wait for the allowance before the next one
       continue;
     }
     const seconds = (now() - began) / 1000;
-    learn(receipt, job.tokens, seconds); faults = 0; shorter = Infinity;
+    learn(receipt, job.tokens, seconds); faults = 0; slows = 0; down = 0;
+    // Three in a row that were answered only after a quick error, made shorter: it takes none that long, or, when it has answered a longer one, no lead.
+    const size = job.tokens * scale; cured = shorter < Infinity ? cured + 1 : 0; shorter = Infinity;
+    if (cured > 2) {
+      cured = 0; const how = 'three questions in a row were answered only when shorter; from here on';
+      if (longest <= 1.05 * size) { top = Math.min(top, size); log(`${how} none is longer than ${Math.round(size)} tokens`); }
+      else if (!paced) { paced = true; top = Infinity; log(`${how} each waits for the allowance`); }
+    }
+    longest = Math.max(longest, size);
     if (!paced && v.ahead > 0 && refusals() - sentBack > 1) { paced = true; log(`turn ${turns} was sent back ${refusals() - sentBack} times ${v.ahead} blocks ahead of the allowance; from here on each waits for it`); }
     try { work.done(job, receipt, turns, seconds); } catch (err) { log(`answer not stored: ${err.message}`); }
   }
