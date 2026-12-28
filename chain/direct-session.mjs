@@ -142,7 +142,8 @@ log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, fr
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
 const turns = []; let ended = null; let firstDone = false; let rate = null; // G_n a block the channel may settle
-const turnFields = () => (turns.length ? { turns: turns.length, ...(rate ? { rate } : {}), turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
+let close = null; // blocks: handed (the settlement given to the miner), covered (the allowance holds the work), settled
+const turnFields = () => (turns.length ? { turns: turns.length, ...(rate ? { rate } : {}), ...(close ? { close } : {}), turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
 let startBlock = null; let quick = null;
 try { startBlock = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber(); } catch { /* no lookup then */ }
@@ -176,7 +177,7 @@ try {
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
     maxTurns, log: say, notTaken: () => quick?.dead ?? null, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
-    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
+    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = blocks; }
   });
   // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
   quick = quickSigner(api, signer, { era: 2 * CALL_LIFE, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
@@ -194,14 +195,14 @@ try {
     if (channel?.snapshotCap) { rate = Number(channel.snapshotCap); say(`the channel may settle ${rate} G_n a block`); }
     // An offer carries its own turn limit; a force open the one we asked for.
     const limit = Math.min(maxTurns, (await api.query.computeChannel.channels(channelId)).unwrap().sla.maxTurns.toNumber());
-    ended = await runExtraTurns({
-      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, firstSeconds: seconds, basePerTurn: rt.basePerTurn, maxTurns: limit, window, endsAt, log: say,
+    try { ended = await runExtraTurns({
+      session: live, chatTurn, request, first, firstTokens: firstJob?.tokens ?? 0, firstSeconds: seconds, basePerTurn: rt.basePerTurn, maxTurns: limit, window, endsAt, refusals: () => rt.refusals, log: say,
       snapshot: () => rt.snapshot(channelId), pause: (blocks) => new Promise((r) => setTimeout(r, pauseMs(blocks))),
       work: {
         next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
         done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
       }
-    }, closeShare === null ? TURN_POLICY : { ...TURN_POLICY, closeShare: BigInt(closeShare) });
+    }, closeShare === null ? TURN_POLICY : { ...TURN_POLICY, closeShare: BigInt(closeShare) }); } finally { rt.closeNow(); }
     say(`${live.turnsVerified()} turns, ${live.aggregateGn()} G_n: ${ended}`);
   }, say);
   const session = runDirectSession(options, rt);

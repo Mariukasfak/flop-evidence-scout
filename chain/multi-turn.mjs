@@ -9,9 +9,9 @@
  * 2026-12-24 the miners say what they ask for one (spend-lib plainTerms).
  *
  * What bounds a session is the pallet's allowance: a settle passes only when G_n <= capacity x
- * blocks since the open, inside the channel's window. So turns are paced to the allowance. Each one
- * starts when its work will be settleable by the time it is done: the session can be closed after
- * any turn, and one that fails costs only itself.
+ * blocks since the open, inside the channel's window. Only the settle has to wait for it, the answers need not
+ * (aheadBlocks): what is answered and handed over early is proved by the time the allowance holds it. One turn that fails
+ * costs only itself.
  *
  * Every turn carries reading nobody here has read yet (work-queue.mjs). No unread text, no turn.
  *
@@ -40,6 +40,12 @@ export const TURN_POLICY = Object.freeze({
   crowd: 40,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
+  // How far the questions may run ahead of the allowance. Until 2026-12-28 each one waited until its work could be settled when it
+  // was done. A miner proves a session only after its end, in 3 to 35 minutes at the edges, and settles then: 10 to 20% of what the
+  // channel allows went unused. The SDK's own long sessions never wait (long-session.js planLive), and others here had whole sessions
+  // of 20 turns answered in 175 to 580 blocks, up to 1,000 before the allowance held them; 18 of 18 that were closed so early settled
+  // 6 to 41 blocks after it did at two small edges, 42 to 387 at edge-58. A miner that refuses is asked at the old pace (paced).
+  aheadBlocks: 900n,
   // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
   // 14 of 193 cases the next hour's blocks came over 1.19 times slower than the 300 we planned with,
   // and a session planned in blocks alone would have been ended before its settle. 2026-12-28: of 34 long
@@ -47,6 +53,9 @@ export const TURN_POLICY = Object.freeze({
   // Until then we go on handing the settlement over: a proof that dies in full blocks is sent again for that. They are
   // counted from the start of the last turn, which takes one to three of them (7 before).
   settleMs: 20 * 60_000,
+  // The same for the work itself: so long before the caller ends us the allowance holds it. As long as before for now: first the
+  // sessions have to show that a close handed over early settles as soon as that (direct-session journals handed, covered, settled).
+  coverMs: 19 * 60_000,
   // Share of the capacity we plan with: a recalibration may lower it before the settle, and the
   // blocks that pass until then make up for that. Was 88, then 95; at edge-58 the busiest buyer had 98% of what
   // its channel may settle when the miner's first proof came (the middle one of 271 settled sessions, one in ten
@@ -136,11 +145,12 @@ const lasting = (channel, window) => (window !== null && BigInt(window) < channe
 export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), lasts / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
 
 /**
- * May one more turn of about estGn start? { go } | { wait: blocks } | { stop: why }.
+ * May one more turn of about estGn start? { go, ahead: blocks until the allowance holds it } | { wait: blocks } | { stop: why }.
  * channel: the runtime's snapshot; aggregateGn and turns: what is verified so far; window: the blocks
- * we planned with, when the channel itself lasts longer (an offer brings its own).
+ * we planned with, when the channel itself lasts longer (an offer brings its own); coverBy: the last block at which the
+ * allowance may come to hold the work, by the caller's clock; paced: this miner answers nothing ahead of it.
  */
-export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns, window = null, landing = 0n }, policy = TURN_POLICY) {
+export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTurn = 0n, maxTurns, window = null, landing = 0n, coverBy = null, paced = false }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open') return { stop: `the channel is ${channel?.state ?? 'gone'}` };
   if (turns >= maxTurns) return { stop: `turn limit ${maxTurns}` };
   if (channel.snapshotCap === null || channel.currentCap === null) return { stop: 'the miner has no calibrated capacity' };
@@ -152,8 +162,9 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
   const lasts = lasting(channel, window); const end = channel.openedAt + lasts;
   const doneAt = block + policy.turnBlocks > allowedAt ? block + policy.turnBlocks : allowedAt;
   if (doneAt + closing(landing, lasts, policy) > end) return { stop: 'the window leaves no room for another turn and the settle' };
-  const wait = allowedAt - policy.turnBlocks - block;
-  return wait > 0n ? { wait: Number(wait) } : { go: true };
+  if (coverBy !== null && allowedAt > coverBy) return { stop: 'the clock leaves no room for another turn and the settle' };
+  const early = allowedAt - policy.turnBlocks - block; const wait = early - (paced ? 0n : policy.aheadBlocks);
+  return wait > 0n ? { wait: Number(wait) } : { go: true, ahead: early > 0n ? Number(early) : 0 };
 }
 
 /**
@@ -168,11 +179,11 @@ export function turnFault(err) {
   return null;
 }
 
-/** G_n the channel can still settle by the end of the window, at its own rate. */
-export function roomLeft({ channel, aggregateGn, window = null, landing = 0n }, policy = TURN_POLICY) {
+/** G_n the channel can still settle by the end of the window, or by coverBy, at its own rate. */
+export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, coverBy = null }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open' || channel.snapshotCap === null || channel.currentCap === null) return 0;
-  const lasts = lasting(channel, window);
-  const blocks = channel.openedAt + lasts - closing(landing, lasts, policy) - channel.authoredOpenedAt;
+  const lasts = lasting(channel, window); const last = channel.openedAt + lasts - closing(landing, lasts, policy);
+  const blocks = (coverBy !== null && coverBy < last ? coverBy : last) - channel.authoredOpenedAt;
   return Math.max(0, Number(min(channel.snapshotCap, channel.currentCap) * policy.capPct / 100n * blocks - aggregateGn));
 }
 
@@ -183,11 +194,21 @@ export function roomLeft({ channel, aggregateGn, window = null, landing = 0n }, 
  * work: { next(scale, most) -> job | null, done(job, receipt, turn, seconds), release(job, why, failed) }, job =
  * { prompt, tokens }; scale is how many real tokens an estimated one turned out to be, most the
  * real tokens this miner reads in mostSeconds and the channel's allowance still holds.
- * endsAt: when the caller ends us, on now()'s clock; the last turn leaves settleMs before it.
- * A failed turn is asked again, smaller, while turnFault allows; then what is verified gets settled.
+ * endsAt: when the caller ends us, on now()'s clock; the last turn leaves settleMs before it, and the allowance holds its work
+ * coverMs before it, at the pace of the blocks since the first turn.
+ * A failed turn is asked again, smaller, while turnFault allows; then what is verified gets settled. One that was ahead of the
+ * allowance when the miner refused it, or let it run out of time twice in a row, is asked again when it is covered, and so are all after it.
+ * refusals: how many questions the miner sent back unread so far; the runtime sends those again by itself (session-runtime.mjs).
  */
-export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
-  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null;
+export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, refusals = () => 0, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
+  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; let start = null;
+  // The pace counts from 100 blocks on, and a chain that stands still for a while is not taken for a slow one.
+  const coverBy = ({ block }) => {
+    if (endsAt === null) return null;
+    start ??= { block, at: now() }; const passed = Number(block - start.block); const usual = policy.slowBlock * 1000;
+    const pace = passed >= 100 ? Math.min((now() - start.at) / passed, 1.15 * usual) : usual;
+    return block + BigInt(Math.max(0, Math.floor((endsAt - policy.coverMs - now()) / pace)));
+  };
   const learn = (receipt, tokens, seconds) => {
     const real = Number(receipt.promptTokens ?? 0n);
     if (!(real > 0)) return;
@@ -202,20 +223,22 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     const turns = session.turnsVerified();
     if (turns >= maxTurns) return `turn limit ${maxTurns}`;
     const most = Math.min(top, speeds.length ? tokensFor(Math.max(...speeds) * limit, policy) : Infinity);
-    const room = tokensFor(roomLeft({ ...(await snapshot()), aggregateGn: session.aggregateGn(), window }, policy), { ...policy, gnPerToken: base });
+    const here = await snapshot(); const room = tokensFor(roomLeft({ ...here, aggregateGn: session.aggregateGn(), window, coverBy: coverBy(here) }, policy), { ...policy, gnPerToken: base });
     const job = await work.next(scale, Math.max(policy.leastTokens, Math.min(most, room)));
     if (!job) return 'nothing unread is left';
     const estGn = BigInt(promptGn(job.tokens * scale, { ...policy, gnPerToken: base }));
     let seen; let v;
     for (;;) {
       seen = await snapshot();
+      // The question was cut to the room there was: the same pace, a little later, must not send it back.
+      const by = coverBy(seen);
       v = endsAt !== null && now() + policy.settleMs > endsAt ? { stop: 'the clock leaves no room for another turn and the settle' }
-        : nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window }, policy);
+        : nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window, coverBy: by === null ? null : by + policy.turnBlocks, paced }, policy);
       if (!v.wait) break;
       await pause(v.wait);
     }
     if (v.stop) { work.release(job, v.stop, false); return v.stop; }
-    let receipt; const began = now();
+    let receipt; const began = now(); const sentBack = refusals();
     try {
       const { escrow } = seen.channel; const price = seen.channel.pricePerGn ?? 0n;
       receipt = await chatTurn({ ...request, messages: [{ role: 'user', content: job.prompt }] }, (r) => {
@@ -223,7 +246,13 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
         if (basePerTurn * BigInt(turns + 1) + (session.aggregateGn() + r.gN) * price > escrow) throw new Error('turn tariff exceeds escrow');
       });
     } catch (err) {
-      const fault = session.turnsVerified() === turns ? turnFault(err) : null; const took = (now() - began) / 1000;
+      const same = session.turnsVerified() === turns; const fault = same ? turnFault(err) : null; const took = (now() - began) / 1000;
+      if (!paced && same && v.ahead > 0 && (fault === 'slow' ? faults > 0 : !fault && /→ 4\d\d\b|rejected the turn/.test(String(err.message)))) {
+        paced = true; faults = 0; work.release(job, err.message, false);
+        log(`turn ${turns} failed ${v.ahead} blocks ahead of the allowance: ${String(err.message).slice(0, 200)}; from here on each waits for it`);
+        await pause(6);
+        continue;
+      }
       work.release(job, err.message, fault !== 'size');
       const why = `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
       if (!fault || ++faults > policy.turnFaults) return why;
@@ -242,6 +271,7 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     }
     const seconds = (now() - began) / 1000;
     learn(receipt, job.tokens, seconds); faults = 0;
+    if (!paced && v.ahead > 0 && refusals() - sentBack > 1) { paced = true; log(`turn ${turns} was sent back ${refusals() - sentBack} times ${v.ahead} blocks ahead of the allowance; from here on each waits for it`); }
     try { work.done(job, receipt, turns, seconds); } catch (err) { log(`answer not stored: ${err.message}`); }
   }
 }

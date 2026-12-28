@@ -19,6 +19,9 @@
  *   still from 03:56:37 to the next hand-over at 03:58:25, and the settle came 16 minutes after the last turn. The outcome
  *   is read from the Settled event: the SDK reads the outer utility.forceBatch call and always lost
  *   it ("isSome"), and with it the answer we had paid for.
+ * - closeNow: the SDK hands the settlement over only when the allowance holds the work. The miner begins to prove it then, so
+ *   the settle came 3 to 35 minutes later. Once the turns are over the SDK is told that it may, and the miner has it at once,
+ *   again every minute (earlyMs) and in the block that covers it (multi-turn.mjs aheadBlocks).
  * - snapshot: a miner between two calibrations has no capacity for a moment; the SDK then refunded
  *   verified work. A null capacity is asked again for a while.
  *   A channel that is not there at all is asked again too: the public RPC is several nodes, and one
@@ -44,7 +47,7 @@ const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
-  redeliverMs = 60_000, redeliverSlowMs = 15_000, redeliverErrorMs = 10_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000,
+  redeliverMs = 60_000, redeliverSlowMs = 15_000, redeliverErrorMs = 10_000, earlyMs = 60_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000, onClose = () => {},
   notTaken = () => null, landTries = 6, offerRoom = 24, offerTries = 8, offerMs = 12_000
 } = {}) {
   // notTaken: quickSigner's dead, set only when the call was not included and never can be: nothing was
@@ -69,12 +72,13 @@ export function tuneRuntime(rt, {
   rt.chain.forceSettle = async () => { throw new Error('force settle is off (it needs evidence only the miner has, or locks the escrow for 12 days); the escrow comes back after the window'); };
   rt.pause = () => sleep(pauseMs);
 
+  rt.refusals = 0; // questions the miner sent back unread, for multi-turn.mjs
   let peer = null; // what info() was called with: the way to a fresh challenge
   const again = async (what, fn, { ok, tries = resends }) => {
     for (let i = 1; ; i++) {
       try { return await fn(); } catch (err) {
         if (i >= tries || !ok(err)) throw err;
-        log(`${what}: ${text(err).slice(0, 140)}; try ${i + 1} of ${tries}`);
+        log(`${what}: ${text(err).slice(0, 140)}; try ${i + 1} of ${tries}`); if (what === 'turn') rt.refusals++;
         await sleep(resendMs * Math.min(i, 4));
         if (/→ 401\b/.test(text(err)) && peer) await info(...peer).catch(() => { /* the next try tells */ });
       }
@@ -111,7 +115,7 @@ export function tuneRuntime(rt, {
   };
 
   const snapshot = rt.snapshot.bind(rt); let asked = null; // the first block that showed our open waiting for the miner
-  rt.snapshot = async (id) => {
+  const look = async (id) => {
     for (const began = now(); ;) {
       const seen = await snapshot(id);
       const c = seen.channel;
@@ -127,16 +131,21 @@ export function tuneRuntime(rt, {
       await sleep(6000);
     }
   };
+  // The SDK counts the allowance from authoredOpenedAt: from the first block on it holds all that the whole window may settle.
+  // Only until the close has begun: a forced settle after it is still not sent before its time.
+  let over = false; rt.closeNow = () => { over = true; };
+  rt.snapshot = async (id) => { const s = await look(id); return over && s.channel ? { ...s, channel: { ...s.channel, authoredOpenedAt: 0n } } : s; };
 
   if (deliverClose && findOutcome) {
     rt.close = async (claim, key, fromBlock) => {
-      const faults = []; let busy = false; let due = 0; let deliveries = 0; let blindSince = null; let said = null;
+      over = false; let from = fromBlock; // the last block that showed the channel open: the event lies behind it
+      const faults = []; let busy = false; let due = 0; let deliveries = 0; let blindSince = null; let said = null; let early = false; let handed = null;
       // The same answer again is told only every tenth time.
       const tell = (m) => { const kind = m.replace(/0x[0-9a-f]+/gi, '0x'); if (kind !== said || deliveries % 10 === 0) log(`settlement handed over (${deliveries}): ${m.slice(0, 160)}`); said = kind; };
       const lost = (message, code) => Object.assign(new Error(message, { cause: faults.length ? new Error(faults.slice(-3).join(' | ')) : undefined }), { code });
       for (;;) {
         let seen;
-        try { seen = await rt.snapshot(claim.channelId); blindSince = null; } catch (err) {
+        try { seen = await look(claim.channelId); blindSince = null; } catch (err) {
           // The settle goes on without us: only a chain nobody can read for long ends the watch.
           blindSince ??= now();
           if (now() - blindSince > chainFaultMs) { faults.push(text(err)); throw lost('the chain could not be read while the settlement was awaited', 'RECONCILIATION_UNKNOWN'); }
@@ -144,26 +153,30 @@ export function tuneRuntime(rt, {
         }
         const { block, channel } = seen;
         if (!channel) throw lost('the channel left finalized state', 'RECONCILIATION_UNKNOWN');
+        const rate = channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap; const covered = rate > 0n ? channel.authoredOpenedAt + (claim.aggregateGn + rate - 1n) / rate : null;
         if (channel.state !== 'Open') {
-          const found = await findOutcome(claim.channelId, fromBlock);
+          const found = await findOutcome(claim.channelId, from);
           if (!found) throw lost(`the channel is ${channel.state} and its terminal event was not found`, 'RECONCILIATION_UNKNOWN');
           if (found.method !== 'Settled' || !found.cooperative) throw lost(`channel terminal outcome: ${found.method} (transaction ${found.txHash})`, 'TERMINAL_OUTCOME');
           if (found.aggregateGn !== claim.aggregateGn) log(`settled for ${found.aggregateGn} G_n, we had verified ${claim.aggregateGn}`);
-          log(`settled at block ${found.block} after ${deliveries} hand-over${deliveries === 1 ? '' : 's'}`);
+          log(`settled at block ${found.block} after ${deliveries} hand-over${deliveries === 1 ? '' : 's'}`); if (handed) onClose({ ...handed, settled: Number(found.block) });
           return { channelId: claim.channelId, minerPaid: found.minerPaid, burned: found.burned, aggregateGn: found.aggregateGn, cooperative: true, txHash: found.txHash };
         }
-        const end = channel.openedAt + channel.maxDuration;
+        from = block; const end = channel.openedAt + channel.maxDuration;
         if (block > end + graceBlocks) throw lost('cooperative settlement was not finalized within the channel lifetime and finality grace', 'RECONCILIATION_UNKNOWN');
+        // The block that covers the work: whatever the miner said before, it may settle now.
+        const wait = covered !== null && covered > block; if (early && !wait) { due = 0; log(`the allowance holds the work since block ${covered ?? block}`); } early = wait;
+        if (handed === null) { handed = { handed: Number(block), covered: Number(covered ?? block) }; onClose(handed); if (wait) log(`the settlement goes to the miner ${covered - block} blocks before the allowance holds the work`); }
         if (!busy && now() >= due && block <= end) {
           busy = true; deliveries++;
           // Not awaited: the miner may answer only after its settle is final, or never.
           deliverClose(claim, key, peer?.[2]).then(
             // Settled by its word: the chain shows it in a moment. null: it has nobody to submit it just now.
-            (r) => { due = now() + (r === null ? redeliverSlowMs : redeliverMs); if (r === null) faults.push('miner has no cooperative chain submitter'); },
-            (err) => { const m = text(err); faults.push(m); const slow = /accepted retirement|timeout|timed out|aborted|in progress/i.test(m); due = now() + (slow ? redeliverSlowMs : redeliverErrorMs); tell(m); }
+            (r) => { due = now() + (early ? earlyMs : r === null ? redeliverSlowMs : redeliverMs); if (r === null) faults.push('miner has no cooperative chain submitter'); },
+            (err) => { const m = text(err); faults.push(m); const slow = /accepted retirement|timeout|timed out|aborted|in progress/i.test(m); due = now() + (early ? earlyMs : slow ? redeliverSlowMs : redeliverErrorMs); tell(m); }
           ).finally(() => { busy = false; });
         }
-        await rt.pause();
+        await (early && covered - block > 10n ? sleep(10_000) : rt.pause());
       }
     };
   }
