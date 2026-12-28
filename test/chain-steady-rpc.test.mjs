@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SteadyHttpProvider, rpcError, isPassing, isBehind } from '../chain/steady-rpc.mjs';
+import { SteadyHttpProvider, rpcError, isPassing, isBehind, isHeld } from '../chain/steady-rpc.mjs';
 
 /** A node behind fetch: blocks grow by one per finalized-head question once a transaction is known. */
 function fakeNode({ onSubmit = () => ({ result: '0xhash' }), includeAt = 12, fail = () => null } = {}) {
@@ -90,6 +90,10 @@ test('a node a block behind the one a call was signed on refuses it; the same by
   const lost = fakeNode({ fail: (_i, list) => (list[0].method === 'author_submitExtrinsic' && !lost.gone ? (lost.gone = true, lost.submitted.push(list[0].params[0]), new TypeError('fetch failed')) : null), onSubmit: () => behind, includeAt: 14 });
   assert.deepEqual(await watch(make(lost)), [{ finalized: '0xh14' }]);
   for (const m of ['1010: Invalid Transaction: Transaction is outdated', '1010: Invalid Transaction: Inability to pay some fees', '1012: Transaction is temporarily banned', '1002: Verification Error: bad signature']) assert.equal(isBehind(new Error(m)), false, m);
+  // A node that has not seen the block yet in which our call before this one died holds that one (worded as in Substrate's source): it takes the new one a little later, or another node does.
+  const held = { error: { code: 1014, message: 'Priority is too low: (80000000000000000 vs 80000000000000000)', data: 'The transaction has too low priority to replace another transaction already in the pool.' } };
+  const soon = fakeNode({ onSubmit: (i) => (i < 3 ? held : i === 3 ? ban : { result: '0xhash' }), includeAt: 15 }); assert.equal((await watch(make(soon))).at(-1).finalized !== undefined, true);
+  const never = fakeNode({ onSubmit: () => held }); await assert.rejects(watch(make(never)), (e) => isHeld(e) && !isBehind(e) && /Priority is too low/.test(e.message)); assert.equal(isHeld(new Error('1010: Invalid Transaction')), false);
 });
 
 test('a transaction nobody includes is handed over again', async () => {
@@ -97,6 +101,12 @@ test('a transaction nobody includes is handed over again', async () => {
   const n = fakeNode({ includeAt: 16, onSubmit: (i) => (i === 1 ? { result: '0xhash' } : { error: { code: 1013, message: 'already imported' } }) });
   await watch(make(n, { now: () => (t += 10_000), rebroadcastMs: 25_000 }));
   assert.ok(n.submitted.length >= 2);
+});
+
+test('a call nobody waits for any more is not searched for any longer (2026-12-28)', async () => {
+  const n = fakeNode({ includeAt: 1e9 }); const said = []; const pause = () => new Promise((ok) => setTimeout(ok, 40)); const p = make(n, { sleep: () => new Promise((ok) => setTimeout(ok, 1)) });
+  await p.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); await pause(); const first = n.posts.length; assert.ok(first > 5, 'it searches');
+  p.forget('0xffff'); await pause(); const second = n.posts.length; await pause(); assert.ok(n.posts.length > second + 3, 'another call ended'); p.forget('0xabCD'); await pause(); const last = n.posts.length; await pause(); assert.equal(n.posts.length, last); assert.deepEqual(said, []);
 });
 
 test('the subscriptions @polkadot/api makes itself are polled and report changes only', async () => {

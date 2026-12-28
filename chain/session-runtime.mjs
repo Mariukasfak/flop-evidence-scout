@@ -29,7 +29,7 @@
  *   goes the same way. 2026-12-26 20:00 UTC, 0x582ee3f5: 525 blocks for the one, 539 for the other, where
  *   closeBlocks keeps 240 (multi-turn.mjs nextTurn).
  */
-import { isBehind } from './steady-rpc.mjs';
+import { isBehind, isHeld } from './steady-rpc.mjs';
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (err) => String(err?.message ?? err);
@@ -178,11 +178,13 @@ const FLOP = 10n ** 18n;
  * whose life ends first goes first, whatever it pays. 2026-12-26 21:15 UTC, full blocks, 3,397 calls whose
  * life ended within a minute: 84% got in of those that offered 0.05 to 0.1 FLOP, 83% of those above 0.3, all
  * of them in the last three blocks of their life. Until then we offered up to 0.15 and lived 32 blocks.
+ * 2026-12-28 11:20 UTC, blocks fuller still: 48% of the 837 calls that were their account's only one got in, all in
+ * the last block of their life, the same share from 0.045 FLOP of tip to 0.4.
  */
 const TOP_TIP = (8n * FLOP) / 100n;
 
-/** The block a call is signed on (its life starts there): the freshest that several looks find. */
-export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
+/** The block a call is signed on (its life starts there): the freshest that several looks find, or the one so many blocks before it. */
+export async function signingBlock(api, { looks = 3, maxLag = 5, back = 0 } = {}) {
   let best = null;
   // One after another: calls of the same tick share a request and so a node.
   for (let i = 0; i < looks; i++) {
@@ -190,6 +192,7 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
     if (!best || h.number.toNumber() > best.number.toNumber()) best = h;
   }
   const top = best.number.toNumber();
+  if (back > 0) return { number: top - back, hash: await api.rpc.chain.getBlockHash(top - back) };
   // As @polkadot/api chooses: the finalized block while it is near, else the parent of the best one.
   const hash = await api.rpc.chain.getFinalizedHead();
   const number = (await api.rpc.chain.getHeader(hash)).number.toNumber();
@@ -204,7 +207,11 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
  * those without after 25 (54). An offer lives 50 blocks, the call 32 or fewer (era), so it cannot outlive
  * the offer, and one that was not included costs nothing. In full blocks a call goes in at the end of its
  * life (TOP_TIP), so a shorter one is in sooner and far from the SDK's own limit of two minutes, after
- * which it gives up a channel that did open (2026-12-26 14:22 UTC, 0x61e83b7c, 2.4 FLOP).
+ * which it gives up a channel that did open (2026-12-26 14:22 UTC, 0x61e83b7c, 2.4 FLOP). Meanwhile others
+ * take the places that were free when we chose. 2026-12-28 11:20 UTC: of the calls first seen with 5 to 8 blocks to
+ * live 123 of 175 got in, with 3 or 4 of them 24 of 56, with one or two none of 11. So a session's call has 8 to live
+ * (direct-session): as good a try as with 16, in half of the time. life: how many blocks after the best one it is over; it is
+ * signed on an older one then, era before its end, which a node up to era - life blocks behind knows too.
  *
  * The result is the SDK submitter's prepareSigned hook; .dead is set when a call was not included in
  * its life: the finalized chain is past it and the account's nonce is unused.
@@ -214,26 +221,27 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
  * after the signature. The open was called dead, then included 43 blocks later: 6.66 FLOP in a channel
  * nobody knew of (0xbeb5fff4).
  *
- * A call every node refuses because it does not know that block (steady-rpc.mjs isBehind has sent it six times by
- * then) lies in no pool: .dead at once, and no reason to offer more.
+ * A call every node refuses because it does not know that block, or still holds the one before it (steady-rpc.mjs
+ * isBehind and isHeld: sent six times by then), lies in no pool: .dead at once, and no reason to offer more.
  */
-export function quickSigner(api, signer, { era = 32, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
+export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
   let missed = 0;
   const prepare = async (tx) => {
-    // The top moves with a runtime's weights: after two calls that were not taken the next offers twice as much.
-    const last = prepare.dead; prepare.dead = null; if (last && !last.behind) missed++;
-    const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.length, () => 'unknown');
-    const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - 1, 0), 2));
-    const born = await signingBlock(api);
+    // The top moves with a runtime's weights: after sameTip calls that were not taken the next offers twice as much.
+    const last = prepare.dead;
+    const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - sameTip + 1, 0), 2));
+    const born = await signingBlock(api, { back: era - life });
     await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip, ...(last ? { nonce: last.nonce } : {}) });
+    // Not earlier: when the node gives no answer above, nothing new was signed and the old call is as dead as before.
+    prepare.dead = null;
     const death = tx.era.asMortalEra.death(born.number); const nonce = tx.nonce.toNumber();
-    log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP (${waiting} transactions waiting), good until block ${death}`);
+    log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP, good until block ${death}`);
     const send = tx.send.bind(tx);
     tx.send = async (report) => {
       let over = false;
       // @polkadot/api answers a send only with the first status, which over HTTPS is the final one.
-      const sent = send((r) => { if (r.status?.isFinalized) over = true; report(r); });
-      sent.catch((err) => { if (!over && isBehind(err)) prepare.dead = { death, tip, nonce, behind: true }; over = true; });
+      const sent = send((r) => { if (r.status?.isFinalized) { over = true; missed = 0; } report(r); });
+      sent.catch((err) => { if (!over && (isBehind(err) || isHeld(err))) prepare.dead = { death, tip, nonce, refused: true }; over = true; });
       (async () => {
         while (!over) {
           await sleep(everyMs);
@@ -242,8 +250,10 @@ export function quickSigner(api, signer, { era = 32, everyMs = 3000, sleep = sle
             if (over || (await api.rpc.chain.getHeader(head)).number.toNumber() < death) continue;
             const used = (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
             if (over || used) return; // included: the watch above brings its outcome
-            over = true; prepare.dead = { death, tip, nonce };
+            over = true; missed++; prepare.dead = { death, tip, nonce };
             report({ status: { isInvalid: true, type: 'Invalid' }, txHash: tx.hash });
+            // Else the provider reads every block for it as long as the session lasts, one search beside the other.
+            api._rpcCore?.provider?.forget?.(tx.toHex());
           } catch { /* asked again */ }
         }
       })();

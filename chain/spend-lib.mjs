@@ -95,20 +95,33 @@ export const SPEND_POLICY = Object.freeze({
   // counts still stop the agent. 2026-12-18 16:50 - 12-19 08:11 UTC: a failed session took ~33 min
   // and the pause another 45-50, so Scribe made 9 settles in 16 h with 62 FLOP idle.
   failPauseMs: 10 * 60_000,
-  // bestLanes: a miner we have not settled with yet counts at this share of its value, and a lane
+  // bestLanes: a miner we have not settled with yet counts at this share of its value (0.8 until 2026-12-28; all of
+  // them are tensormesh's own, and 530 of 542 long sessions at its smaller edges settled), and a lane
   // worth less than laneShare of the best one on the list (busy ones included) is taken only after
-  // laneTries looks: escrow is what we lack, not minutes.
-  unknownShare: 0.8,
+  // laneTries looks when there are no hours to wait for a better one.
+  unknownShare: 0.97,
+  // What the promise of a miner with TURN_POLICY.crowd places or more (edge-58 alone, 64) counts for: one account of it
+  // sends one call after another, and in full blocks three a minute get in, too few for the evidence and the settles of
+  // 60 sessions. The busiest buyer's there on 2026-12-28: 92 of 99 settled that were opened before 05:00 UTC, 33 of 41
+  // from then to 07:00; of all 125 that were opened from 07:30 to 10:30 only 52. At the edges with 20 to 28 places 530
+  // of 542, all day alike. By its places and not by who is there: at 12:45 only 28 were left, and what the others had left
+  // behind still waited for its blocks. When it does settle, one of the small edges a few minutes later brings as much.
+  crowdSettles: 0.4,
   laneShare: 0.6,
   laneTries: 15,
   lanePollMs: 12_000,
-  // Patience (usualLane, lanePatience): what a lane usually brings before enough hours are known, in
-  // G_n per FLOP; how many hours make the usual; the longest wait for one session; what a wait is
-  // worth, in session lengths, when the balances hold more sessions than the day.
+  // What a FLOP usually settles (usualLane, for worthOpening) before enough hours are known, in G_n; how many
+  // hours make the usual.
   laneUsual: 3_000_000,
   laneHours: 6,
+  // Patience (lanePatience), in shares of the best lane that could be waited for: the most that is asked, how
+  // much more than was to be had lately (recentLane), and what a budget of waiting takes off; the longest budget for one
+  // session, and the budget in session lengths when the balances hold more sessions than the day.
+  laneAsk: 0.9,
+  laneHope: 0.4,
+  laneFall: 0.3,
   lanePatienceMs: 60 * 60_000,
-  patienceShare: 0.75,
+  patienceShare: 0.15,
   // worthOpening: the least the faucet gives after a paid settle, and how much of a session's cost it
   // must bring back.
   refillLeastMilli: 10_000n,
@@ -244,9 +257,10 @@ export function runMinutes(xml, { most = 133, usual = 78 } = {}) {
  * 2026-12-26: the miners sell up to 3,600 blocks (105 min) for the same open fee, and 1,496 sessions of
  * other buyers that ran 2,800 to 3,650 of them had settled, at 65 edges. Ours were ended after 62
  * minutes with a sixth of the answers paid for and never asked: 45-54M G_n for 6.8 FLOP at edge-58, whose
- * place holds 99M in a whole window, for 7.2.
+ * place holds 99M in a whole window, for 7.2. 2026-12-28: 125 minutes, 115 before. A block took 1.94 to 2.34 s that day,
+ * so 3,600 of them two hours and more: the turns take 92 to 101 minutes of it (multi-turn.mjs), the settle twenty.
  */
-export function runTimes(minutes, { full = 115, start = 10 } = {}) {
+export function runTimes(minutes, { full = 125, start = 10 } = {}) {
   const runMs = minutes * 60_000;
   const killMs = Math.min(full * 60_000, runMs - 3 * 60_000);
   return { runMs, killMs, startMs: start * 60_000, lockMs: killMs + 15 * 60_000 };
@@ -931,6 +945,10 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * known: miners that settled for us; kept: what they gave of what they promised (promiseKept); busy:
  * also those without room now, to see what we could wait for; blockSeconds and seconds go to
  * sessionLoad. What the list says is a promise: laneByOffer asks.
+ * What we could wait for is every miner with as many places free as a visit is ever given, and no more sessions beside ours than
+ * leave them. 2026-12-28 10:29 to 11:49 UTC, a look each half minute: one of the good small edges had eight or more free in 45%
+ * of the looks. Until then a busy miner counted with one place, so the bar stood at 4.7M G_n a FLOP and Scribe took 89M G_n at
+ * edge-04 at 12:17.
  * A miner may stand here twice: via 'offer', and via 'force' at the price it lists for an open without
  * its signed offer (plainTerms). forceMilli: what that open costs; forceEscrow: what is there for it,
  * more than escrow because it is cheaper; refused: plainRefusals' answer.
@@ -939,7 +957,9 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * lane, and two sessions brought 25M G_n each where edge-58 gives 99M for the same FLOP.
  */
 export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
-  const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? { ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: 2 } : m));
+  const room = policy.plainPlaces + 2; // plainTerms: two of the free places may be gone by then
+  const emptied = (m) => ({ ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: Math.max(Number(m.capacity_free_slots) || 0, room), in_progress: Math.min(Number(m.in_progress) || 0, Math.max(0, (Number(m.places) || Infinity) - room)) });
+  const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? emptied(m) : m));
   const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, time)).filter(Boolean);
   return [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
     const rows = new Map(some.map((m) => [m?.miner, m]));
@@ -952,13 +972,9 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
 const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
 const laneEscrow = (floor, sizeOf) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)))) / 1000) : floor);
-/**
- * The best of these lanes (bestLanes, busy ones included) that has settled a planned session for us, or
- * null: what we know we can get, so what a session may wait for although few hours have shown it yet.
- */
-export const sureLane = (lanes, kept) => lanes.find((l) => kept.has(laneKey(l))) ?? null;
-/** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. */
+/** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. A miner with so many places may not settle in time (crowdSettles). */
 const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
+  * (Number(lane.row?.places) >= TURN_POLICY.crowd ? policy.crowdSettles : 1)
   / (laneEscrow(floor, sizeOf) + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
 
 /**
@@ -993,6 +1009,9 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
 /**
  * Per lane (miner and route), how much of the G_n we planned with its last three sessions brought, 0.1
  * to 1. 2026-12-23: edge-45 promised 29.6M twice, brought 7.9M and 0.6M and was chosen a third time.
+ * 0.6 or more says nothing about the miner and counts as all. A visit gets the places that are free when it lands (rate beside
+ * planRate: what the channel may settle a block, and what was planned with). Fewer of them are chance the first time: then the
+ * miner answers for what they promised. Twice among its last three it is how this miner gives them. The mark lasts 72 h.
  * Until 12-28 up to 3, for the miners that gave more places than we planned with: plainTerms counts them now.
  * Sessions that ended because we had nothing left to read say nothing about the miner.
  */
@@ -1002,8 +1021,10 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
     if (!isPaidSettle(e) || !(Number(e.planGn) > 0) || !(now - Date.parse(e.at) < windowMs) || /nothing unread/.test(String(e.turnsEnded))) continue;
     by.set(laneKey(e), [...(by.get(laneKey(e)) ?? []), e].slice(-3));
   }
-  const sum = (rows, f) => rows.reduce((n, e) => n + Number(e[f] ?? 0), 0);
-  return new Map([...by].map(([k, rows]) => [k, Math.min(1, Math.max(0.1, sum(rows, 'aggregateGn') / sum(rows, 'planGn')))]));
+  const sum = (rows, f) => rows.reduce((n, e) => n + f(e), 0);
+  const places = (e) => (Number(e.rate) > 0 && Number(e.planRate) > 0 ? Math.min(1, Number(e.rate) / Number(e.planRate)) : 1);
+  const promised = (rows) => { const chance = rows.filter((e) => places(e) < 0.6).length < 2; return sum(rows, (e) => Number(e.planGn) * (chance ? places(e) : 1)); };
+  return new Map([...by].map(([k, rows]) => [k, sum(rows, (e) => Number(e.aggregateGn ?? 0)) / promised(rows)]).map(([k, part]) => [k, part >= 0.6 ? 1 : Math.max(0.1, part)]));
 }
 
 /**
@@ -1060,31 +1081,44 @@ export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
   while (day.length < policy.laneHours) day.push(policy.laneUsual);
   return Math.max(middle(day), late.length >= 3 ? middle(late) : 0);
 }
+/** What was to be had lately, in G_n per FLOP: the middle of the last three hours that were looked at (one in two, with sessions of two hours), or null when eight hours hold fewer. */
+export function recentLane(looks, now = Date.now()) {
+  const from = new Date(now - 8 * 3600_000).toISOString().slice(0, 13);
+  const last = Object.entries(looks ?? {}).filter(([h, v]) => h > from && Number(v) > 0).sort(([x], [y]) => (x < y ? 1 : -1)).slice(0, 3).map(([, v]) => Number(v)).sort((x, y) => x - y);
+  return last.length === 3 ? last[1] : null;
+}
 
 /**
  * What a lane must bring (G_n per FLOP) to be opened now. tensormesh prices by load, minute by
  * minute: 2026-12-23 09:33 UTC the best free lane settled 29.6M G_n for 12 FLOP (2.0M per FLOP with our
  * fees), three minutes later 31M for 6 (3.6M), and at 09:07 a session nearly went to one of 8.6M for 8.
- * FLOP is what we lack, so a session waits for a lane near the usual, as long as the hours until the
+ * FLOP is what we lack, so a session waits for a good lane, as long as the hours until the
  * next claim leave room for all sessions the balances pay for: that room, shared among them, is the
- * budget. The goal starts at 0.9 of the usual and falls by 0.3 with every budget that passed.
- * With more FLOP than hours (two full grants, or sessions of 3,600 blocks: 2026-12-26) the hours are what
- * we lack, and a poor lane takes as many of them as a good one: gc-66 31.9M G_n in 93 min, edge-58 80M in
- * 115. Taking the first is right only when the second lets us wait longer than about a session, so the
- * budget is then patienceShare of one. Not in the last hours before the claim: what settles by then
- * comes back twice.
+ * budget. With more FLOP than hours (two full grants, or sessions of 3,600 blocks: 2026-12-26) the hours are what
+ * we lack, and a poor lane takes as many of them as a good one: the budget is then patienceShare of a session. In
+ * the last hours before the claim what settles comes back twice, while the next refill is not full (need, milli: growthPolicy's
+ * needMilli): then no more than what costs none of the sessions that still fit. One that ends after the claim waits as always.
+ * best: the best lane there is with places free (bestLanes, busy). The goal starts at laneAsk of it, or at laneHope more
+ * than was to be had lately, and falls by laneFall of it with every budget that passed. Until 2026-12-28 it started at 0.9 of
+ * the usual and fell to 0.6 in an hour and a half. In the lists of that day (262 looks, half a minute apart) a session that
+ * asks for 0.9 and lands a minute after its choice settles about 155M G_n for a wait of 5 minutes in the mean and 15 at most,
+ * one that takes the best of the moment about 100M. A quick fall costs nothing then.
+ * laneHope: when the good lanes come back after poor hours, 0.4 finds a quarter more than 0.2. While they stay away a session
+ * waits some 25 minutes for nothing with a full grant, twice as long as with 0.2.
  * free: planck of the agents that share these hours (side by side: the one agent); since: when this wait began.
  */
-export function lanePatience({ claimState, agent, free, plan, usual, since = null, now = Date.now() }, policy = SPEND_POLICY) {
+export function lanePatience({ claimState, agent, free, plan, best, lately = null, since = null, need = null, now = Date.now() }, policy = SPEND_POLICY) {
   const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
   if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0 };
   const cost = 8000n + plan.openMilli;
   const sessions = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return n + (left > 0n ? Number(left / cost) : 0); }, 0) || 1;
-  const hours = funded + policy.refillEveryMs - now;
-  const least = hours >= 3 * policy.sessionLaneMs ? policy.patienceShare * policy.sessionLaneMs : 0;
+  const hours = funded + policy.refillEveryMs - now; const fit = Math.floor(hours / policy.sessionLaneMs);
+  const usual = policy.patienceShare * policy.sessionLaneMs;
+  const least = fit < 1 || fit > 2 || (need !== null && need <= 0n) ? usual : Math.min(usual, hours / fit - policy.sessionLaneMs);
   const budgetMs = Math.max(least, Math.min(policy.lanePatienceMs, hours / sessions - policy.sessionLaneMs));
   const waited = since === null ? 0 : Math.max(0, now - since);
-  return { goal: budgetMs < 60_000 ? 0 : usual * Math.max(0, 0.9 - 0.3 * waited / budgetMs), budgetMs };
+  const start = Math.min(policy.laneAsk * best, lately === null ? Infinity : lately + policy.laneHope * best);
+  return { goal: budgetMs < 60_000 ? 0 : Math.max(0, start - policy.laneFall * best * waited / budgetMs), budgetMs };
 }
 /**
  * Is a small session worth its FLOP, or do they serve better beside the next grant? What it brings: its

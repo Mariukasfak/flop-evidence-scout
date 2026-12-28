@@ -19,9 +19,9 @@ const START = Date.parse('2026-12-28T00:00:00Z');
 const BEST = '5DAG35W6WybCbQDUrjTdkPR8KAJBacWQm2ywkWqXfcZMtEdk';
 const POOR = '5FCwis1yFDHgxMAzRZaNxjJVCfV8wDFzwJ4oLrGSzoZWUuD9'; const NEXT = '5GsnKHvLBJsWSyCGQFe8YzFwqTHqGJyqNkW1fd9i6eYJ6fUx';
 // As the operator's list showed edge-58 on 2026-12-27 21:57 UTC, at a twentieth of its speed: a session then reads
-// 60 texts and not a thousand. Three free places: a visit is planned with one (spend-lib.mjs plainTerms).
+// 60 texts and not a thousand. With 14 places it gives a visit one of them at any time (spend-lib.mjs plainTerms), so nobody waits for more.
 const row = (miner, name, more = {}) => ({ miner, endpoint: `https://${name}.f.tensornet.app`, model: 'qwen/qwen3-14b', ready: true, minEscrowFlop: '19', maxTurns: 20, maxDurationSeconds: 7152, name, operator: 'TensorNet', acceptingNow: true, maxDurationBlocks: 3600,
-  cap_gflops: 2028936, session_gflops: 1585, places: 64, in_progress: 61, capacity_free_slots: 3, capacity_fits: true, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 60, maxDurationBlocks: 3600 } }, ...more });
+  cap_gflops: 2028936, session_gflops: 1585, places: 14, in_progress: 11, capacity_free_slots: 3, capacity_fits: true, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 60, maxDurationBlocks: 3600 } }, ...more });
 
 const CLOCK = `import os from 'node:os'; os.uptime = () => Number(process.env.T_UP); const Real = Date; const later = globalThis.setTimeout; const K = Number(process.env.T_SPEED); const [r0, v0] = [Number(process.env.T_REAL), Number(process.env.T_FROM)];
 const now = () => v0 + (Real.now() - r0) * K; import fs from 'node:fs'; const { rmSync, readFileSync } = fs; let busy = process.env.T_BUSY && process.argv[1].includes('auto-spend');
@@ -40,7 +40,7 @@ export const free = (a) => BigInt((world.grants[a] ?? []).filter(([t]) => t <= m
 /** The value that holds at this minute of [[from, value], ...]. */
 export const at = (steps) => steps.filter(([t]) => t <= minute()).at(-1)?.[1];\n`;
 const NET = `import { DIR, world, at, free, event, events, minute } from './world.mjs';
-const full = { acceptingNow: false, capacity_free_slots: 0, capacity_fits: false, in_progress: 64 };
+const full = { acceptingNow: false, capacity_free_slots: 0, capacity_fits: false, in_progress: 14 };
 // world.lastUntil: the first of our sessions took the last place of the first miner; there is room again at that minute.
 const list = () => at(world.list).map((m, i) => (i === 0 && world.lastUntil > minute() && events().some((e) => e.what === 'begin') ? { ...m, ...full } : m));
 export const DATA = DIR; export const networkConfig = () => ({ network: 'testnet', genesis: '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800' });
@@ -54,7 +54,8 @@ export const connect = async () => { let known = false; return { api: { query: {
   system: { account: async (a) => { last = a; known = true; if (during(world.nodeDown?.[a])) { event({ agent: a, what: 'node down' }); throw new Error('rpc: 429 Too many connections'); } if (during(world.nodeSilent?.[a])) { event({ agent: a, what: 'node silent' }); return new Promise(() => {}); } event({ agent: a, what: 'balance' }); return { data: { free: { toBigInt: () => free(a) } } }; } },
   transactionPayment: { nextFeeMultiplier: async () => (!known && during(world.calmSilent) ? new Promise(() => {}) : { toBigInt: () => BigInt(fees()) * 10n ** 18n }) } },
   rpc: { chain: { getHeader: async () => head, getBlockHash: async () => 'then' } }, at: async (h) => ({ query: { timestamp: { now: async () => ({ toNumber: () => (h === 'now' ? 525_000 : 0) }) } } }), disconnect: async () => {} } }; };
-export const getJson = async (url) => { if (!url.endsWith('/api/miners')) return { status: 404, body: { error: 'not in this test' } }; return { status: 200, body: { data: list() } }; };\n`;
+// world.badGateway: the list's server answers, but not with a list.
+export const getJson = async (url) => { if (!url.endsWith('/api/miners')) return { status: 404, body: { error: 'not in this test' } }; if (during(world.badGateway)) { event({ what: 'bad gateway' }); return { status: 502, body: { error: 'bad gateway' } }; } return { status: 200, body: { data: list() } }; };\n`;
 const FEED = `import { world, event, minute } from './world.mjs';
 // Each page holds texts nobody gave out before and takes world.page minutes; so many pages an hour. world.slowFrom: from that minute on it takes 20.
 export const githubGet = () => null;
@@ -70,7 +71,7 @@ const args = process.argv.slice(2); const opt = (n) => args[args.indexOf('--' + 
 const n = events().filter((e) => e.agent === agent && ['begin', 'refused'].includes(e.what)).length; const kind = world.sessions?.[agent]?.[n] ?? 'ok';
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms)); const say = (l) => console.log(new Date().toISOString().slice(11, 19) + ' ' + l);
 const escrow = Number(opt('escrow-milli')); const maxFlop = String(BigInt(escrow) * 10n ** 15n); const channelId = '0x' + (agent === 'scout' ? 'a' : 'b').repeat(62) + String(n).padStart(2, '0');
-const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sessions.jsonl'), JSON.stringify({ at: new Date().toISOString(), agent, miner: opt('miner'), maxFlop, via: opt('via'), endpoint: opt('endpoint'), operator: 'tensormesh', planGn: Number(opt('plan-gn')), ...e }) + '\\n');
+const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sessions.jsonl'), JSON.stringify({ at: new Date().toISOString(), agent, miner: opt('miner'), maxFlop, via: opt('via'), endpoint: opt('endpoint'), operator: 'tensormesh', planGn: Number(opt('plan-gn')), planRate: Number(opt('plan-rate')), ...e }) + '\\n');
 // A look at the chain's fees comes first: above those the caller planned with it signs nothing and leaves no row.
 if (kind === 'refused' || !(fees() <= Number(opt('max-fee-mult')))) { event({ agent, what: 'refused' }); console.log('chain fee multiplier ' + fees() + ' is above the allowed ' + opt('max-fee-mult') + ': nothing signed'); process.exit(1); }
 if (!args.includes('--work') || !args.includes('--shelf')) { console.log('nothing to read'); process.exit(1); }
@@ -87,7 +88,7 @@ if (kind === 'hang') await pause(1e9);
 const queue = shelfOf(path.join(DIR, 'data/local/work'), agent); let gn = 0; let turn = 0; const step = Math.max(100_000, (limit - Date.now() - 20 * 60_000) / Number(opt('max-turns'))); const each = Math.round(Number(opt('plan-gn')) / 40 / Number(opt('max-turns')));
 for (; turn < Number(opt('max-turns')) && limit - Date.now() > 12 * 60_000 + step; turn++) {
   const job = queue.next({ tokens: each }); if (!job) break;
-  await pause(turn ? step : 100_000); queue.done(job, { answer: '', agent, turn }); gn += job.tokens * 40; event({ agent, what: 'read', ids: job.items.map((x) => x.id) });
+  await pause(turn ? step : kind === 'late' ? 13 * 60_000 : 100_000); queue.done(job, { answer: '', agent, turn }); gn += job.tokens * 40; event({ agent, what: 'read', ids: job.items.map((x) => x.id) });
   say('turn ' + turn + ': ' + job.tokens * 40 + ' G_n, ' + job.tokens + '+300 tokens (planned ' + job.tokens + '), 1 texts, 0 notes, 40 s'); if (!turn) event({ agent, what: 'first answer' });
   if (kind === 'short' && turn === 7) break;
 }
@@ -148,7 +149,7 @@ test('both agents have FLOP: two long sessions at the same time, each with texts
   const r = await spendRun(t, { grants: rich });
   assert.equal(r.code, 0, r.out);
   for (const a of ['scout', 'scribe']) { assert.equal(r.of(a, 'begin').length, 1, r.out); assert.equal(r.of(a, 'settled').length, 1); assert.ok(r.of(a, 'read').length > 15, `${a} read ${r.of(a, 'read').length} times`); }
-  const [x, y] = r.events.filter((e) => e.what === 'begin'); const first = r.of(x.agent, 'first answer')[0]; assert.deepEqual([x.share, y.share], [4, 4], 'with 61 sessions there a quarter of the window is kept for the settle');
+  const [x, y] = r.events.filter((e) => e.what === 'begin'); const first = r.of(x.agent, 'first answer')[0]; assert.deepEqual([x.share, y.share], [5, 5], 'a fifth of the window is kept for the settle');
   assert.ok(first.t < y.t && y.t < first.t + 15, `the second opens soon after the first answer: ${first.t}, ${y.t}`); assert.doesNotMatch(r.out, /too little left/, 'no look that comes to nothing');
   assert.ok(y.t < r.of(x.agent, 'settled')[0].t - 60, 'side by side'); assert.ok(r.took > 100);
 });
@@ -159,6 +160,47 @@ test('six places of a small edge: up to 100 answers at the listed price, and the
   assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x.miner, y.miner], [NEXT, NEXT], r.out);
   for (const e of [x, y]) { assert.ok(e.turns >= 60 && e.turns <= 100, `${e.turns} answers`); assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
   assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
+});
+
+test('a small edge without places is waited for some minutes; when none comes free the next best is taken (2026-12-28)', async (t) => {
+  const small = { cap_gflops: 10_000, places: 25, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } };
+  const good = (free) => row(NEXT, 'edge-69', { ...small, session_gflops: 400, in_progress: 25 - free, capacity_free_slots: free, acceptingNow: free > 0, capacity_fits: free > 0 }); const fair = row(POOR, 'edge-53', { ...small, session_gflops: 270, in_progress: 10, capacity_free_slots: 15 });
+  const world = { grants: { scribe: rich.scribe }, store: 900 };
+  const [comes, stays] = await Promise.all([spendRun(t, { ...world, list: [[0, [good(0), fair]], [5, [good(9), fair]]] }), spendRun(t, { ...world, list: [[0, [good(0), fair]]], speed: SLOW })]);
+  const [x] = comes.of('scribe', 'begin'); assert.equal(x?.miner, NEXT, comes.out); assert.ok(x.t >= 5 && x.t < 12, `${x.t}`);
+  assert.equal(stays.of('scribe', 'begin').length, 0, stays.out); assert.match(stays.out, /only edge-53 without an offer .* free, waiting for edge-69 without an offer/); assert.ok(stays.took < 14, `${stays.took}`);
+  // The next run goes on with the same wait.
+  const next = await spendRun(t, { ...world, list: [[0, [good(0), fair]]], dir: stays.home, after: 11 }); const [y] = next.of('scribe', 'begin'); assert.equal(y?.miner, POOR, next.out); assert.ok(y.t >= 12 && y.t < 20, `${y.t}`);
+});
+
+test('a wait counts the time in which somebody looked and could have opened (2026-12-28)', async (t) => {
+  const small = { cap_gflops: 10_000, places: 25, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } };
+  const good = (free) => row(NEXT, 'edge-69', { ...small, session_gflops: 400, in_progress: 25 - free, capacity_free_slots: free, acceptingNow: free > 0, capacity_fits: free > 0 }); const fair = row(POOR, 'edge-53', { ...small, session_gflops: 270, in_progress: 10, capacity_free_slots: 15 });
+  const at = (m) => new Date(START + m * 60_000).toISOString(); const one = { grants: { scribe: rich.scribe }, store: 900 }; const two = { grants: { scribe: rich.scribe, scout: [[0, 100_000]] }, store: 1800 };
+  const first = (r, a = 'scribe') => { const [x] = r.of(a, 'begin'); assert.ok(x, r.out); return x; };
+  const [beside, gateway, away, poor] = await Promise.all([
+    // Both waited five minutes. The second one finds the same good lane, may not open beside an opening, and when it may, the lane is full again: it waits as if it had just begun.
+    spendRun(t, { ...two, list: [[0, [good(0), fair]], [5, [good(9), fair]], [16, [good(0), fair]], [31, [good(9), fair]]], sessions: { scribe: ['late'], scout: ['late'] } }),
+    // One answer that is no list is not the end of a wait.
+    spendRun(t, { ...one, list: [[0, [good(0), fair]], [7, [good(9), fair]]], badGateway: [[2, 4]] }),
+    // The run before this one looked for nine minutes, then nobody did for an hour.
+    spendRun(t, { ...one, list: [[0, [good(0), fair]], [74, [good(9), fair]]], after: 70, looks: { hours: {}, since: { scribe: at(0) }, seen: { scribe: at(9) } } }),
+    // The good lanes stayed away for hours: what there is is taken.
+    spendRun(t, { ...one, list: [[0, [good(0), fair]]], looks: { hours: Object.fromEntries([-1, -2, -3].map((h) => [at(h * 60).slice(0, 13), 1000])), since: {}, seen: {} } })
+  ]);
+  const [a, b] = [first(beside), first(beside, 'scout')].sort((x, y) => x.t - y.t); assert.equal(a.miner, NEXT); assert.ok(a.t >= 5 && a.t < 16, `${a.t}`); assert.match(beside.out, /looks again once the session beside it has its first answer/);
+  assert.equal(b.miner, NEXT, beside.out); assert.ok(b.t >= 31 && b.t < 40, `${b.t}`);
+  assert.ok(gateway.events.some((e) => e.what === 'bad gateway')); const g = first(gateway); assert.equal(g.miner, NEXT, gateway.out); assert.ok(g.t >= 7 && g.t < 14, `${g.t}`);
+  const w = first(away); assert.equal(w.miner, NEXT, away.out); assert.ok(w.t >= 74 && w.t < 84, `${w.t}`);
+  const p = first(poor); assert.equal(p.miner, POOR, poor.out); assert.ok(p.t < 9, `${p.t}`);
+});
+
+test('a miner with many places: the hour is noted with a whole session, and a quarter of the window is kept for its settle (2026-12-28)', async (t) => {
+  const list = [[0, [row(BEST, 'edge-58', { places: 64, in_progress: 45, capacity_free_slots: 19 })]]];
+  const r = await spendRun(t, { list, after: 25, grants: { scribe: rich.scribe, scout: [[0, 1_572], [62, 100_000]] }, store: 900 });
+  const [x] = r.of('scribe', 'begin'); const [y] = r.of('scout', 'begin'); assert.deepEqual([x?.share, y?.share], [4, 4], r.out); assert.ok(y.t > 62 && y.seconds < x.seconds - 30 * 60, r.out);
+  const { hours } = JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')); const [early, late] = ['2026-12-28T00', '2026-12-28T01'].map((h) => hours[h]);
+  assert.ok(early > 0 && Math.abs(late / early - 1) < 0.02, JSON.stringify(hours));
 });
 
 test('a grant that comes while the other agent works is spent in the same run', async (t) => {
@@ -242,7 +284,7 @@ test('a session that breaks off by itself: its channel is in the journal, its mi
   const blind = await spendRun(t, { ...alone, found: 'lookup 3 failed: disconnected\nCHANNEL none' }); assert.deepEqual(fell(blind), [], blind.out); assert.match(blind.out, /could not be asked for its channel/);
   assert.deepEqual(fell(await spendRun(t, { grants: {}, speed: SLOW, dir: blind.home, after: 10, found: `CHANNEL ${seen}` })), [seen]);
   // Refused opens do not end the patience of a lane.
-  const since = new Date(START - 1_800_000).toISOString(); const kept = await spendRun(t, { ...alone, sessions: { scribe: ['refused', 'refused', 'refused'] }, looks: { hours: {}, since: { scribe: since } } });
+  const since = new Date(START - 1_800_000).toISOString(); const kept = await spendRun(t, { ...alone, sessions: { scribe: ['refused', 'refused', 'refused'] }, looks: { hours: {}, since: { scribe: since }, seen: { scribe: new Date(START + 60_000).toISOString() } } });
   assert.equal(kept.of('scribe', 'refused').length, 3); assert.equal(JSON.parse(fs.readFileSync(path.join(kept.local, 'lane-looks.json'), 'utf8')).since.scribe, since);
   // One that signed nothing leaves no row: the next look comes at once, twice, then the lane rests. What an older one once locked is not kept again: it came back long ago.
   const id = `0x${'7'.repeat(64)}`; const none = await spendRun(t, { grants: rich, sessions: { scribe: ['refused', 'refused', 'refused'] }, journal: [[3, { event: 'failed', miner: NEXT, channelId: id, error: 'turn 3 timed out', maxFlop: '9000000000000000000' }]], refunds: { [id]: { status: 'refunded', at: new Date(START - 3600_000).toISOString() } } });
@@ -286,7 +328,7 @@ test('a start that no lock names: nothing opens over it, and the next run looks 
 
 test('a session that hangs is ended with its channel in the journal, the one beside it is not touched', async (t) => {
   const r = await spendRun(t, { grants: rich, sessions: { scribe: ['hang'] } });
-  const row = r.journal.find((e) => e.event === 'failed'); assert.equal(row.agent, 'scribe', r.out); assert.match(row.error, /killed after 115 min/); assert.match(row.channelId, /^0xb+00$/);
+  const row = r.journal.find((e) => e.event === 'failed'); assert.equal(row.agent, 'scribe', r.out); assert.match(row.error, /killed after 125 min/); assert.match(row.channelId, /^0xb+00$/);
   const [y] = r.of('scout', 'begin'); const waited = y.t - r.of('scribe', 'begin')[0].t; assert.ok(waited >= 24 && waited < 36, `25 minutes without an answer, then the other one opens: ${waited}`); assert.equal(r.of('scout', 'settled').length, 1);
 });
 

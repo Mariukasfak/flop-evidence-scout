@@ -85,8 +85,8 @@ const closeShare = opt('close-share') === undefined ? null : Number(opt('close-s
 if (closeShare !== null && !(Number.isSafeInteger(closeShare) && closeShare >= 3 && closeShare <= 15)) { console.log('--close-share must be 3..15'); process.exit(1); }
 const timeLimit = opt('time-limit') === undefined ? null : Number(opt('time-limit'));
 if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must be 600 seconds or more'); process.exit(1); }
-// --plan-gn: what the caller expects to settle, for the journal (spend-lib promiseKept compares).
-const planGn = opt('plan-gn') === undefined ? undefined : Number(opt('plan-gn'));
+// --plan-gn: what the caller expects to settle, --plan-rate: the G_n a block it counts with, for the journal (spend-lib promiseKept compares).
+const planGn = opt('plan-gn') === undefined ? undefined : Number(opt('plan-gn')); const planRate = Number(opt('plan-rate')) > 0 ? Number(opt('plan-rate')) : undefined;
 if (planGn !== undefined && !(Number.isSafeInteger(planGn) && planGn > 0)) { console.log('--plan-gn must be a positive whole number'); process.exit(1); }
 const endsAt = timeLimit === null ? null : Date.now() + (timeLimit - process.uptime()) * 1000;
 // --shelf: the run filled this agent's shelf. A run from before 2026-12-28 says --work only and fills none.
@@ -109,6 +109,8 @@ const capMilli = scored ? 30_000n : 100n;
 if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli} milli-FLOP${scored ? '' : ' (pass --scored for up to 30000)'}`); process.exit(1); }
 const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
+// How many blocks a chain call of this session has to get into one, before it is signed again (quickSigner).
+const CALL_LIFE = 8;
 
 const logPath = path.join(DATA, 'data/local/flop-direct-sessions.jsonl');
 // Receipts carry bigint fields (completionTokens and others). 2026-11-23 a settled,
@@ -117,7 +119,7 @@ const jsonSafe = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 // Rows name the route and operator, so auto-spend can tell a proven lane from a new one.
 const log = (e) => {
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, planGn, ...e }, jsonSafe)}\n`);
+  fs.appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), agent, rpc: RPC, miner, model, maxFlop: maxFlop.toString(), via, endpoint, operator: TENSORMESH.test(String(endpoint)) ? 'tensormesh' : undefined, planGn, planRate, ...e }, jsonSafe)}\n`);
 };
 
 const signer = await agentSigner(agent);
@@ -173,10 +175,11 @@ try {
   const { createDirectSessionRuntime } = await import(new URL('./node_modules/@flop-labs/sdk/dist/compute-channel/direct-session-chain.js', import.meta.url).href);
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
-    maxTurns, log: say, notTaken: () => quick?.dead ?? null, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
+    maxTurns, log: say, notTaken: () => quick?.dead ?? null, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 })
   });
-  quick = quickSigner(api, signer, { era: 16, log: say }); rt.chain.chain.prepareSigned = quick;
+  // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
+  quick = quickSigner(api, signer, { era: 2 * CALL_LIFE, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
   installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);

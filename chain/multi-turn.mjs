@@ -42,8 +42,11 @@ export const TURN_POLICY = Object.freeze({
   turnBlocks: 30n,
   // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
   // 14 of 193 cases the next hour's blocks came over 1.19 times slower than the 300 we planned with,
-  // and a session planned in blocks alone would have been ended before its settle.
-  settleMs: 7 * 60_000,
+  // and a session planned in blocks alone would have been ended before its settle. 2026-12-28: of 34 long
+  // sessions at the small edges half were settled 11 minutes after the miner's first proof, nine in ten after 17, the last after 26.
+  // Until then we go on handing the settlement over: a proof that dies in full blocks is sent again for that. They are
+  // counted from the start of the last turn, which takes one to three of them (7 before).
+  settleMs: 20 * 60_000,
   // Share of the capacity we plan with: a recalibration may lower it before the settle, and the
   // blocks that pass until then make up for that. Was 88, then 95; at edge-58 the busiest buyer had 98% of what
   // its channel may settle when the miner's first proof came (the middle one of 271 settled sessions, one in ten
@@ -55,9 +58,10 @@ export const TURN_POLICY = Object.freeze({
   // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.
   gnPerToken: 31.9,
   gnSlope: 3.35e-4,
-  // The window asked for: as many blocks as pass, at the chain's pace, in the seconds the caller has,
-  // inside the miner's own limit (3,600 blocks, 105 min). auto-spend always names them (spend-lib
-  // runTimes); sessionSeconds is for a caller that does not. settleMs above guards the end.
+  // The window asked for is the miner's own limit (3,600 blocks, about two hours): it costs the same as a shorter one, and what
+  // it has left after the last turn is the miner's time to settle. Until 2026-12-28 we asked for as many blocks as pass, at the
+  // chain's pace, in the seconds the caller has: 2,871 to 3,399, a fifth of them kept free. Those seconds only end the turns now,
+  // settleMs earlier. auto-spend always names them (spend-lib runTimes); sessionSeconds is for a caller that does not.
   sessionSeconds: 3720,
   minWindow: 1200,
   slowBlock: 2.3,              // seconds, when the pace is not known
@@ -98,20 +102,22 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
  * What one session with this miner can carry. m: its row on the operator's list (GET /api/miners:
  * maxTurns, maxDurationBlocks, session_gflops = G_n a block for one session, cap_gflops = G_n a
  * second of the whole miner, in_progress), or null when it is not listed. seconds: how long the
- * channel may stay open. closeShare is the part of the window kept for the settle, for the session (--close-share).
+ * caller lets the session run. closeShare is the part of the window kept for the settle, for the session (--close-share).
  * The miner's speed is shared with about half of the sessions beside ours, the others wait for their
  * allowance: edge-03 with 16-23 of them read 12,700-15,100 G_n a second of ours, a tenth of its
  * capacity (2026-12-22). turnTokens is what that lets us expect; the session measures every turn and
  * goes up to growTokens (runExtraTurns), the most a turn may read at a miner whose limits we know.
- * Returns { turns, window (blocks), closeShare, firstTokens, turnTokens, growTokens, gn (what should settle), tokens (reading it takes) }.
+ * Returns { turns, window (blocks), closeShare, firstTokens, turnTokens, growTokens, gn (what should settle), rate (G_n a block that counts with), tokens (reading it takes) }.
  */
 export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
-  const pace = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
-  const window = Math.floor(Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace));
+  const speed = num(blockSeconds) ?? policy.slowBlock;
+  const window = Math.floor(num(m?.maxDurationBlocks) ?? policy.minWindow);
   const closeShare = (num(m?.in_progress) ?? 0) >= policy.crowd ? policy.crowdShare : policy.closeShare;
-  const usable = Math.max(0, window - Number(closing(0n, BigInt(window), { ...policy, closeShare }) + policy.turnBlocks));
+  // The last turn ends where the settle begins, by the channel's window or by the clock of whoever ends us.
+  const byClock = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / speed)) - Math.ceil(policy.settleMs / 1000 / speed);
+  const usable = Math.max(0, Math.min(window - Number(closing(0n, BigInt(window), { ...policy, closeShare })), byClock) - Number(policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
   const most = cap === null ? policy.turnTokens : tokensFor(cap / ((num(m.in_progress) ?? 0) / 2 + 1) * policy.turnSeconds, policy);
@@ -120,7 +126,7 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const firstTokens = Math.min(turnTokens, policy.mostFirstTokens, Math.max(policy.firstTokens, Math.round(turnTokens * policy.firstShare)));
   const first = promptGn(firstTokens, policy); const each = promptGn(turnTokens, policy);
   const gn = Math.round(Math.min(allowed, first + (turns - 1) * each));
-  return { turns, window, closeShare: Number(closeShare), firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
+  return { turns, window, closeShare: Number(closeShare), firstTokens, turnTokens, growTokens, gn, rate, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
 /** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or the window's closeShare, or half as many again as the miner's answer to our open took (landing), at most two fifths. */

@@ -35,6 +35,11 @@ export function isPassing(err) {
  * ended the try ("Transaction has an ancient birth block"), and the search for a miner began anew.
  */
 export const isBehind = (err) => /^(?:Error: )?1010\b.*(?:ancient birth block|bad signature)/i.test(String(err?.message ?? err));
+/**
+ * Refused because this node still holds a call of ours with the same nonce that offers as much ("Priority is too low"):
+ * the one before, dead on the finalized chain while the node has not seen that block yet. It lets go of it with its next ones.
+ */
+export const isHeld = (err) => /^(?:Error: )?1014\b/.test(String(err?.message ?? err));
 
 const BY_HASH = new Set(['chain_getHeader', 'chain_getBlock', 'chain_getBlockHash']);
 
@@ -124,6 +129,9 @@ export class SteadyHttpProvider {
     return id;
   }
 
+  /** Nobody waits for this call any more, it is dead (session-runtime quickSigner): its search ends. @polkadot/api can end a watch only after its first status, and over HTTPS that is the last one. */
+  forget(hex) { for (const s of this.subs.values()) if (s.hex === String(hex).toLowerCase()) s.stopped = true; }
+
   async unsubscribe(_type, _method, id) {
     const s = this.subs.get(id);
     if (s) s.stopped = true;
@@ -149,16 +157,16 @@ export class SteadyHttpProvider {
    * nonce, so sending them again is the same transaction and can be included only once.
    */
   async #submit(hex, sub, cb) {
-    const from = await this.#height(await this.send('chain_getFinalizedHead', []));
-    let unsure = false; let behind = null;
+    const from = await this.#height(await this.send('chain_getFinalizedHead', [])); sub.hex = hex.toLowerCase();
+    let unsure = false; let refusal = null;
     for (let i = 0; ; i++) {
       try { await this.send('author_submitExtrinsic', [hex]); break; } catch (err) {
-        if (isBehind(err)) behind = err;
+        if (isBehind(err) || isHeld(err)) refusal = err;
         // A node that refused the bytes for being behind bans them for half an hour (1012): it says nothing new, another node may take them.
-        if (!err.rpc || isPassing(err) || isBehind(err) || (behind && err.code === 1012)) { // no answer: it may be in the pool already
+        if (!err.rpc || isPassing(err) || isBehind(err) || isHeld(err) || (refusal && err.code === 1012)) { // no answer: it may be in the pool already
           unsure ||= !err.rpc;
           if (i < 5) { await this.opts.sleep(Math.min(8000, 700 * 2 ** i)); continue; }
-          if (!unsure) throw behind ?? err;
+          if (!unsure) throw refusal ?? err;
           break;
         }
         if (err.code === 1013) break; // already in the pool
@@ -166,7 +174,7 @@ export class SteadyHttpProvider {
         throw err;
       }
     }
-    this.#find(hex.toLowerCase(), from, sub, cb);
+    this.#find(sub.hex, from, sub, cb);
   }
 
   async #find(hex, from, sub, cb) {

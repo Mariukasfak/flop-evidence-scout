@@ -36,28 +36,30 @@ test('promptGn follows the measured turns and tokensFor is its inverse', () => {
 
 test('sessionLoad: a session is as large as the miner it goes to allows (list of 2026-12-23)', () => {
   const at = { blockSeconds: 1.674 };
-  // edge-11: 20 turns at most, so each is long; its allowance would hold more.
+  // edge-11: 20 turns at most, so each is long; its allowance would hold more. The channel is asked for as long as the miner
+  // sells it; without a time from the caller an hour ends the turns, twenty minutes of it before the end for the settle.
   const e11 = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, at);
-  const hour = Math.floor(TURN_POLICY.sessionSeconds / 1.674);
-  assert.equal(e11.turns, 20); assert.equal(e11.window, hour); assert.ok(e11.turnTokens > 25_000 && e11.turnTokens <= TURN_POLICY.mostTokens); assert.ok(e11.firstTokens <= TURN_POLICY.mostFirstTokens && e11.firstTokens < e11.turnTokens);
-  assert.ok(e11.gn > 20e6 && e11.gn <= 14886 * Number(TURN_POLICY.capPct) / 100 * (hour - 270) + 1, JSON.stringify(e11));
+  const hour = Math.floor(TURN_POLICY.sessionSeconds / 1.674) - Math.ceil(TURN_POLICY.settleMs / 1674) - Number(TURN_POLICY.turnBlocks);
+  assert.equal(e11.turns, 20); assert.equal(e11.window, 2400); assert.ok(e11.turnTokens > 25_000 && e11.turnTokens <= TURN_POLICY.mostTokens); assert.ok(e11.firstTokens <= TURN_POLICY.mostFirstTokens && e11.firstTokens < e11.turnTokens);
+  assert.equal(hour, 1475); assert.equal(e11.gn, Math.round(14886 * Number(TURN_POLICY.capPct) / 100 * hour), JSON.stringify(e11));
   // A miner that reads slowly for us gets short turns: about a minute is what a turn takes.
   const busy = sessionLoad({ maxTurns: 1024, maxDurationBlocks: 2400, session_gflops: 5032, cap_gflops: 150_960, in_progress: 23 }, at);
   assert.ok(Math.abs(promptGn(busy.turnTokens) / (150_960 / 12.5) - TURN_POLICY.turnSeconds) < 1, JSON.stringify(busy)); assert.equal(busy.turns, TURN_POLICY.maxTurns); assert.equal(busy.growTokens, TURN_POLICY.mostTokens, 'the session itself finds out');
   // edge-16 with 25 sessions beside ours: the list alone would have cut every turn to 23,000 tokens
   // (17.9M G_n). A busier miner still starts with less, and may grow to what the allowance holds.
   const e16 = { maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 15138, cap_gflops: 484442, in_progress: 25 };
-  const full = sessionLoad(e16, at); assert.ok(full.gn > 25e6, JSON.stringify(full)); assert.ok(full.turnTokens > 30_000);
+  const full = sessionLoad(e16, at); assert.ok(full.gn > 21e6, JSON.stringify(full)); assert.ok(full.turnTokens > 30_000);
   const crowd = sessionLoad({ ...e16, in_progress: 60 }, at); assert.ok(crowd.turnTokens < 25_000 && crowd.growTokens === full.growTokens, JSON.stringify(crowd));
   // Four turns: the most a turn may read. A window of 3,600 blocks is not used up.
   const gc = sessionLoad({ maxTurns: 4, maxDurationBlocks: 3600, session_gflops: 24477, cap_gflops: 146_862, in_progress: 1 }, at);
-  assert.equal(gc.turns, 4); assert.equal(gc.turnTokens, TURN_POLICY.mostTokens); assert.equal(gc.window, hour); assert.ok(gc.tokens <= 3 * TURN_POLICY.mostTokens + TURN_POLICY.mostFirstTokens);
-  // Not on the list, or the pace unknown: careful numbers. Little time left: fewer blocks.
-  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, closeShare: 5, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), tokens: 48_000 });
-  assert.equal(sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { ...at, seconds: 2400 }).window, 1433);
-  // More time than an hour is used, up to the miner's own limit (2026-12-26).
+  assert.equal(gc.turns, 4); assert.equal(gc.turnTokens, TURN_POLICY.mostTokens); assert.equal(gc.window, 3600); assert.ok(gc.tokens <= 3 * TURN_POLICY.mostTokens + TURN_POLICY.mostFirstTokens);
+  // Not on the list, or the pace unknown: careful numbers. Little time left: less work, the same channel.
+  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, closeShare: 5, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), rate: null, tokens: 48_000 }); assert.equal(e11.rate, 14886);
+  const short = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { ...at, seconds: 2400 }); assert.equal(short.window, 2400); assert.ok(short.gn > 0.45 * e11.gn && short.gn < 0.5 * e11.gn, JSON.stringify(short));
+  // More time than an hour is used, up to the end of the miner's own window (2026-12-26), whichever comes first (2026-12-28).
   const e58 = { maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }; const long = sessionLoad(e58, { blockSeconds: 1.757, seconds: 6720 });
-  assert.equal(long.window, 3600); assert.ok(long.gn > 82e6 && long.gn < 85e6, JSON.stringify(long)); assert.equal(sessionLoad(e58, { blockSeconds: 1.757 }).window, 2117); assert.equal(sessionLoad(e58, { blockSeconds: 1.757, seconds: 4320 }).window, 2458);
+  assert.equal(long.window, 3600); assert.ok(long.gn > 82e6 && long.gn < 85e6, JSON.stringify(long)); const blocks = (blockSeconds, seconds) => { const l = sessionLoad(e58, { blockSeconds, seconds }); assert.equal(l.window, 3600); return Math.round(l.gn / (31_702 * Number(TURN_POLICY.capPct) / 100)); };
+  assert.deepEqual([[1.757, null], [1.757, 4320], [1.757, 7320], [2.1, 7320], [2.34, 7320], [2.34, 4500]].map((x) => blocks(...x)), [1404, 1745, 2670, 2670, 2585, 1380]);
   // Of a miner with 64 sessions a quarter of the window is kept for the settle, of the others a fifth (2026-12-28).
   assert.equal(long.closeShare, 4); const next = sessionLoad({ ...e58, in_progress: 24 }, { blockSeconds: 1.757, seconds: 6720 }); assert.equal(next.closeShare, 5); assert.equal(next.gn - long.gn, Math.round(31_702 * Number(TURN_POLICY.capPct) / 100 * 180));
   assert.equal(sessionLoad({ maxTurns: '0', maxDurationBlocks: 'x', session_gflops: null, cap_gflops: -5 }, at).turns, 4);
@@ -311,7 +313,7 @@ const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
 const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
 
 // offer: { maxTurns, maxDuration } opens on the miner's signed offer with these terms, else by force with ours.
-async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, endsAt = null, slower = 1, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
+async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, endsAt = null, settleTakes = 60_000, policy = {}, slower = 1, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
   const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
   let clock = 0; const sleep = async (ms) => { clock += ms; await new Promise((r) => setImmediate(r)); };
   const block = () => 5000n + BigInt(Math.floor(clock / 1900 / slower));
@@ -364,7 +366,7 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
       assert.ok(claim.aggregateGn <= cap * elapsed, 'the pallet would refuse: more G_n than the blocks allow');
       assert.ok(block() <= ch.openedAt + ch.maxDuration, 'inside the window');
       assert.equal(claim.aggregateGn, host.lastCosignedCheckpoint().aggregateGn, 'the miner holds an acknowledgement for all of it');
-      clock += 60_000; settled = { aggregateGn: claim.aggregateGn, minerPaid: 1n, burned: 0n }; ch.state = 'Closed';
+      clock += settleTakes; settled = { aggregateGn: claim.aggregateGn, minerPaid: 1n, burned: 0n }; ch.state = 'Closed';
       return { txHash: '0xsettle' };
     }
   });
@@ -375,7 +377,7 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
     live = session;
     const done = (job, r, turn) => queue.done(job, { answer: new TextDecoder().decode(r.output), turn });
     done(first, receipt, 0);
-    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, log: (l) => log.push(l), basePerTurn: 1n, maxTurns: turns, window: limit, endsAt, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } }, { ...TURN_POLICY, closeShare: BigInt(share) });
+    ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, log: (l) => log.push(l), basePerTurn: 1n, maxTurns: turns, window: limit, endsAt, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } }, { ...TURN_POLICY, closeShare: BigInt(share), ...policy });
   }, () => {}, () => clock);
   try {
     const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 10n ** 19n, maxTokens: 384, via: offer ? 'offer' : 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
@@ -396,7 +398,7 @@ test('a session on the SDK itself: the window is filled with different texts and
   assert.match(s.r.reply, /settle fails after the lease/);
 });
 
-test('a session on the SDK itself: a strong miner with 20 turns gets long ones and an hour (edge-11, 2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+test('a session on the SDK itself: a strong miner with 20 turns gets long ones and its whole window (edge-11, 2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   const load = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { blockSeconds: 1.9 });
   const s = await rehearse({ texts: 1400, window: BigInt(load.window), cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000 });
   assert.ok(s.live.turnsVerified() >= 13 && s.live.turnsVerified() <= 20, `${s.live.turnsVerified()} turns: ${s.ended}`);
@@ -405,21 +407,21 @@ test('a session on the SDK itself: a strong miner with 20 turns gets long ones a
   const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
 });
 
-test('a session on the SDK itself: opened on the miner\'s offer it has the offer\'s turns and window, and is done in ours (2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+test('a session on the SDK itself: opened on the miner\'s offer it has the offer\'s turns and window, and is done in a shorter one of ours (2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   const load = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { blockSeconds: 1.9 });
-  const s = await rehearse({ offer: { maxTurns: 20, maxDuration: 2400n }, texts: 1400, limit: load.window, cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000 });
-  assert.equal(s.ch.maxTurns, 20); assert.equal(s.ch.maxDuration, 2400n); assert.ok(load.window < 2000);
+  const limit = 1957; const s = await rehearse({ offer: { maxTurns: 20, maxDuration: 2400n }, texts: 1400, limit, cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000 });
+  assert.equal(s.ch.maxTurns, 20); assert.equal(s.ch.maxDuration, 2400n);
   assert.ok(s.live.turnsVerified() >= 13, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
-  assert.ok(s.r.settlement.aggregateGn > 14_000_000n); assert.ok(s.blocks <= load.window - 120, `closed after ${s.blocks} blocks, planned ${load.window}`);
+  assert.ok(s.r.settlement.aggregateGn > 14_000_000n); assert.ok(s.blocks <= limit - 120, `closed after ${s.blocks} blocks of ${limit}`);
 });
 
 test('a session on the SDK itself: blocks that come slower than planned end it by the clock, settled before the caller ends us (2026-12-23)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   const load = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { blockSeconds: 1.9 });
   const run = (o) => rehearse({ offer: { maxTurns: 20, maxDuration: 2400n }, texts: 1400, limit: load.window, cap: 14_886n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.turnTokens, speed: 40_000, slower: 1.4, ...o });
-  const limit = 65 * 60_000; const without = await run({}); const s = await run({ endsAt: limit });
+  const limit = 70 * 60_000; const without = await run({}); const s = await run({ endsAt: limit });
   assert.ok(without.clock > limit, `the case is real: ${Math.round(without.clock / 60_000)} min without the clock`);
-  assert.match(s.ended, /the clock leaves no room/); assert.ok(s.clock < limit - 4 * 60_000, `done after ${Math.round(s.clock / 60_000)} min`);
-  assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.r.settlement.aggregateGn > 0.7 * Number(without.r.settlement.aggregateGn));
+  assert.match(s.ended, /the clock leaves no room/); assert.ok(s.clock < limit - 17 * 60_000, `done after ${Math.round(s.clock / 60_000)} min`);
+  assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(Number(s.r.settlement.aggregateGn) > 0.55 * Number(without.r.settlement.aggregateGn), `${s.r.settlement.aggregateGn} of ${without.r.settlement.aggregateGn}`);
 });
 
 test('a session on the SDK itself: a failed later turn, a changed challenge and a lost hand-over still settle what was read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
@@ -443,23 +445,26 @@ test('a session on the SDK itself: without an offer, 60 turns, twice the listed 
 });
 
 test('a session on the SDK itself: six places of a small edge, up to 100 answers (2026-12-28)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
-  const load = sessionLoad({ maxTurns: 100, maxDurationBlocks: 3600, session_gflops: 6 * 8478, cap_gflops: 211_961, in_progress: 9 }, { blockSeconds: 1.94, seconds: 6720 });
-  assert.equal(load.turns, 100); assert.ok(load.gn > 125e6, JSON.stringify(load));
-  const s = await rehearse({ texts: 48_000, window: BigInt(load.window), cap: BigInt(6 * 8478), turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 38_000, slower: 1.94 / 1.9, limit: load.window, share: load.closeShare, endsAt: 115 * 60_000 });
-  assert.ok(s.live.turnsVerified() > 70, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.r.settlement.aggregateGn > 118_000_000n, `${s.r.settlement.aggregateGn} G_n`);
+  const load = sessionLoad({ maxTurns: 100, maxDurationBlocks: 3600, session_gflops: 6 * 8478, cap_gflops: 211_961, in_progress: 9 }, { blockSeconds: 2.1, seconds: 7320 });
+  assert.equal(load.turns, 100); assert.equal(load.window, 3600); assert.ok(load.gn > 140e6, JSON.stringify(load));
+  const s = await rehearse({ texts: 48_000, window: BigInt(load.window), cap: BigInt(6 * 8478), turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 38_000, slower: 2.1 / 1.9, limit: load.window, share: load.closeShare, endsAt: 125 * 60_000 });
+  assert.ok(s.live.turnsVerified() > 80, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.r.settlement.aggregateGn > 138_000_000n, `${s.r.settlement.aggregateGn} G_n`);
   assert.ok(s.blocks <= load.window * 4 / 5 + 40, `closed after ${s.blocks} blocks`); assert.ok(s.clock < 112 * 60_000, `${Math.round(s.clock / 60_000)} min`); const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
 });
 
 test('a session on the SDK itself: one place at edge-58 for the whole 3,600 blocks (2026-12-26)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
-  const load = sessionLoad({ maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }, { blockSeconds: 1.757, seconds: 6720 });
-  const long = { texts: 24_000, window: BigInt(load.window), cap: 31_702n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 25_000, slower: 1.757 / 1.9, limit: load.window, share: load.closeShare, endsAt: 115 * 60_000 };
+  const load = sessionLoad({ maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }, { blockSeconds: 2.1, seconds: 7320 });
+  const long = { texts: 24_000, window: BigInt(load.window), cap: 31_702n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 25_000, slower: 2.1 / 1.9, limit: load.window, share: load.closeShare, endsAt: 125 * 60_000 };
   const s = await rehearse(long);
   assert.ok(s.live.turnsVerified() >= 48, `${s.live.turnsVerified()} turns: ${s.ended}`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
   assert.ok(s.r.settlement.aggregateGn > 79_000_000n, `${s.r.settlement.aggregateGn} G_n`); assert.ok(s.blocks <= 2790, `closed after ${s.blocks} blocks`); assert.ok(s.clock < 110 * 60_000, `${Math.round(s.clock / 60_000)} min`);
   const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
-  // Blocks a tenth slower than planned, and an hour in the miner's challenge changes: still settled before we are ended.
-  const slow = await rehearse({ ...long, slower: 1.95 / 1.9, badAcks: [40, 41] });
-  assert.equal(slow.r.settlement.aggregateGn, slow.live.aggregateGn()); assert.ok(slow.clock < 112 * 60_000, `${Math.round(slow.clock / 60_000)} min: ${slow.ended}`); assert.ok(slow.r.settlement.aggregateGn > 77_000_000n, `${slow.r.settlement.aggregateGn} G_n`);
+  // Blocks a quarter slower than planned, and an hour in the miner's challenge changes: the clock ends the turns, twenty minutes before we are ended.
+  const slow = await rehearse({ ...long, slower: 2.65 / 1.9, badAcks: [40, 41] }); assert.match(slow.ended, /the clock leaves no room/);
+  assert.equal(slow.r.settlement.aggregateGn, slow.live.aggregateGn()); assert.ok(slow.clock < 108 * 60_000, `${Math.round(slow.clock / 60_000)} min: ${slow.ended}`); assert.ok(slow.r.settlement.aggregateGn > 74_000_000n, `${slow.r.settlement.aggregateGn} G_n`);
+  // Nine settles in ten take up to 17 minutes. The last turn begins just before the reserve does and takes its time from it: a quarter of an hour was too little.
+  const late = (settleMs) => rehearse({ ...long, share: 5, slower: 2.34 / 1.9, settleTakes: 17 * 60_000, policy: { settleMs } }); const [short, enough] = [await late(15 * 60_000), await late(TURN_POLICY.settleMs)];
+  assert.match(enough.ended, /the clock leaves no room/); assert.ok(short.clock > long.endsAt, `the case is real: ${short.clock / 60_000} min`); assert.ok(enough.clock < long.endsAt, `${enough.clock / 60_000} min`);
 });
 
 test('a session on the SDK itself: a turn the miner served but we never saw is left out, the rest settles in time', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
@@ -477,12 +482,14 @@ test('a session on the SDK itself: nothing unread left means fewer turns', { ski
 
 test('a call every node refused because it did not know the block yet is dead at once and signed again (2026-12-28, 0xf12f7d2b)', async () => {
   const { quickSigner } = await import('../chain/session-runtime.mjs'); let signed = 0; let looks = 0; const tips = [];
-  const api = { registry: { createType: (_t, o) => o }, rpc: { author: { pendingExtrinsics: async () => [] }, chain: { getFinalizedHead: async () => { looks++; return 100; }, getHeader: async (h) => ({ number: { toNumber: () => h ?? 104 }, parentHash: 99 }) } }, at: async () => ({ query: { system: { account: async () => ({ nonce: { toNumber: () => 7 } }) } } }) };
+  const api = { registry: { createType: (_t, o) => o }, rpc: { chain: { getFinalizedHead: async () => { looks++; return 100; }, getHeader: async (h) => ({ number: { toNumber: () => h ?? 104 }, parentHash: 99 }) } }, at: async () => ({ query: { system: { account: async () => ({ nonce: { toNumber: () => 7 } }) } } }) };
   const world = (answers) => { const quick = quickSigner(api, { address: 'us' }, { sleep: async () => { await new Promise((r) => setImmediate(r)); } });
     const send = async () => { const why = answers[signed]; const tx = { hash: 'h', nonce: { toNumber: () => 7 }, era: { asMortalEra: { death: (at) => at + 32 } }, signAsync: async (_who, o) => { signed++; tips.push(o.tip); }, send: async (cb) => { if (why) throw new Error(why); cb({ status: { isFinalized: true } }); return () => {}; } }; const t = await quick(tx); await t.send(() => {}).catch((e) => { throw Object.assign(new Error('open submission outcome unknown; retain the original intent'), { cause: e }); }); return { channelId: `0x${'cd'.repeat(32)}` }; };
     return { quick, rt: tuneRuntime(plainRuntime({ chain: { forceOpen: send, forceSettle: send } }), { notTaken: () => quick.dead }) }; };
   const behind = '1010: Invalid Transaction: Transaction has an ancient birth block';
   const w = world([behind, '1010: Invalid Transaction: Transaction has a bad signature', null]); assert.equal((await w.rt.chain.forceOpen({})).channelId.length, 66); assert.equal(signed, 3); assert.deepEqual(tips, Array(3).fill(8n * 10n ** 16n), 'the tip was not the reason');
+  // Refused because the node still holds the one before it (2026-12-28): the same, it lets go of that one with its next blocks.
+  signed = 0; const held = world(['1014: Priority is too low: (Priority(5), Priority(5))', null]); assert.equal((await held.rt.chain.forceOpen({})).channelId.length, 66); assert.equal(signed, 2); assert.equal(tips.at(-1), 8n * 10n ** 16n);
   // Refused for a reason of its own: as before, nobody signs a second one.
   signed = 0; const poor = world(['1010: Invalid Transaction: Inability to pay some fees (e.g. account balance too low)', null]); await assert.rejects(poor.rt.chain.forceOpen({}), /outcome unknown/); assert.equal(signed, 1); assert.equal(poor.quick.dead, null);
   signed = 0; const never = world(Array(9).fill(behind)); await assert.rejects(never.rt.chain.forceOpen({}), /outcome unknown/); assert.equal(signed, 6); assert.ok(looks > 0);
@@ -497,18 +504,27 @@ test('quickSigner: our calls carry a tip and die before the offer does (2026-12-
   const { quickSigner } = await import('../chain/session-runtime.mjs'); const F = 10n ** 18n;
   const world = ({ usedAt = Infinity, finalizedAt = Infinity, lagging = null } = {}) => {
     const w = { best: 100, signed: null, sent: 0, stopped: 0, reports: [] }; const num = (n) => ({ number: { toNumber: () => n }, parentHash: n - 1 });
-    w.api = { registry: { createType: (_t, o) => o }, rpc: { author: { pendingExtrinsics: async () => [{ isSigned: true, tip: { toBigInt: () => 5n } }] }, chain: { getFinalizedHead: async () => w.best - 4, getHeader: async (h) => num(h ?? (lagging?.shift() ?? w.best)) } },
+    w.api = { registry: { createType: (_t, o) => o }, rpc: { chain: { getFinalizedHead: async () => w.best - 4, getHeader: async (h) => num(h ?? (lagging?.shift() ?? w.best)) } },
       at: async (h) => ({ query: { system: { account: async (who) => ({ nonce: { toNumber: () => { assert.equal(who, 'us'); return h >= usedAt ? 8 : 7; } } }) } } }) };
     // As over HTTPS: the send is answered with the first status, which is the final one.
     w.tx = { hash: 'h', nonce: { toNumber: () => 7 }, era: { asMortalEra: { death: (at) => at + 32 } }, signAsync: async (who, o) => { w.signed = o; }, send: (cb) => { w.sent++; return new Promise((r) => { w.land = () => { cb({ status: { isFinalized: true } }); r(() => { w.stopped++; }); }; }); } };
     w.sleep = async () => { w.best += 3; if (w.best - 4 >= finalizedAt) w.land(); await new Promise((r) => setImmediate(r)); };
     w.quick = quickSigner(w.api, { address: 'us' }, { sleep: w.sleep }); return w;
   };
-  const lost = world(); const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: { current: 96, period: 32 }, blockHash: 96, tip: F * 8n / 100n }, 'signed on the finalized block');
+  const lost = world(); const gone = []; lost.api._rpcCore = { provider: { forget: (hex) => gone.push(hex) } }; lost.tx.toHex = () => '0xaa'; const tx = await lost.quick(lost.tx); assert.deepEqual(lost.signed, { era: { current: 96, period: 32 }, blockHash: 96, tip: F * 8n / 100n }, 'signed on the finalized block');
   const end = await new Promise((r) => { tx.send(r); }); assert.equal(end.status.type, 'Invalid'); assert.equal(end.status.isInvalid, true);
-  assert.equal(lost.quick.dead.death, 128); assert.ok(lost.best - 4 >= 128, 'only once the finalized chain is past its life'); assert.equal(lost.sent, 1);
+  await new Promise((r) => setImmediate(r)); assert.deepEqual(gone, ['0xaa'], 'the provider looks for it no longer'); assert.equal(lost.quick.dead.death, 128); assert.ok(lost.best - 4 >= 128, 'only once the finalized chain is past its life'); assert.equal(lost.sent, 1);
   // Signed again: the same nonce (a node may still count the dead call), and from the third on a higher tip.
   for (const tip of [8n, 16n, 32n, 32n]) { const t = await lost.quick(lost.tx); assert.equal(lost.signed.nonce, 7); assert.equal(lost.signed.tip, F * tip / 100n); await new Promise((r) => { t.send(r); }); assert.equal(lost.quick.dead.nonce, 7); }
+  // One that got in: the next begins with the lowest tip again.
+  { const w = world(); const lose = async () => { const t = await w.quick({ ...w.tx }); await new Promise((r) => { t.send(r); }); }; for (let i = 0; i < 3; i++) await lose(); assert.equal(w.signed.tip, F * 16n / 100n);
+    const t = await w.quick({ ...w.tx }); assert.equal(w.signed.tip, F * 32n / 100n); const seen = []; t.send((r) => seen.push(r.status)); w.land(); await new Promise((r) => setImmediate(r)); assert.deepEqual(seen, [{ isFinalized: true }]); await lose(); assert.equal(w.signed.tip, F * 8n / 100n); assert.equal(w.signed.nonce, undefined, 'the next nonce is the chain\'s'); }
+  // The node gives no answer while the next one is signed: the old call is as dead as before.
+  { const w = world(); const t = await w.quick({ ...w.tx }); await new Promise((r) => { t.send(r); }); const was = w.quick.dead; assert.equal(was.death, 128); const { getHeader } = w.api.rpc.chain; w.api.rpc.chain.getHeader = async () => { throw new Error('503 Service Unavailable'); };
+    await assert.rejects(w.quick({ ...w.tx }), /503/); assert.equal(w.quick.dead, was); w.api.rpc.chain.getHeader = getHeader; await w.quick({ ...w.tx }); assert.equal(w.quick.dead, null); assert.equal(w.signed.nonce, 7); }
+  // A session signs on the block 8 before the best one for 16 (2026-12-28): over 8 blocks after it, and a node that is 8 behind knows the one it was signed on. One tip for all of them.
+  { const w = world(); w.api.rpc.chain.getBlockHash = async (n) => n; w.tx.era = { asMortalEra: { death: (at) => at + 16 } }; const quick = quickSigner(w.api, { address: 'us' }, { era: 16, life: 8, sameTip: Infinity, sleep: w.sleep });
+    for (let i = 0; i < 7; i++) { const top = w.best; const t = await quick({ ...w.tx }); assert.deepEqual(w.signed, { era: { current: top - 8, period: 16 }, blockHash: top - 8, tip: F * 8n / 100n, ...(i ? { nonce: 7 } : {}) }); await new Promise((r) => { t.send(r); }); assert.equal(quick.dead.death, top + 8); assert.ok(w.best - 4 >= top + 8 && w.best - 4 < top + 11, 'known within three blocks'); } }
   // 2026-12-25, 0xbeb5fff4: a node 40 blocks behind answered one look; the life still starts at the block signed on.
   for (const lagging of [[60], [100, 60], [100, 100, 60, 60]]) {
     const w = world({ lagging }); const t = await w.quick(w.tx); assert.equal(w.signed.era.current, 96); await new Promise((r) => { t.send(r); });
