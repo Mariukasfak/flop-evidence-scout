@@ -256,17 +256,26 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     if (seconds > 0) speeds = [...speeds, Number(receipt.gN) / seconds].slice(-3);
   };
   learn(first, firstTokens, firstSeconds);
+  // One look waits two minutes for our line to the chain (net.mjs); the paid session as long as for a miner that is away.
+  const look = async () => {
+    for (const since = now(); ;) {
+      try { return await snapshot(); } catch (err) {
+        if (now() - since > policy.patienceMs || (endsAt !== null && now() + policy.settleMs > endsAt)) throw err;
+        log(`the chain gives no answer: ${String(err.message).slice(0, 120)}; asked again`); await pause(6);
+      }
+    }
+  };
   for (;;) {
     const turns = session.turnsVerified();
     if (turns >= maxTurns) return `turn limit ${maxTurns}`;
     const most = Math.min(top, speeds.length ? tokensFor(Math.max(...speeds) * limit, policy) : Infinity);
-    const here = await snapshot(); const by = coverBy(here); const room = tokensFor(roomLeft({ ...here, aggregateGn: session.aggregateGn(), window, coverBy: by, paced }, policy), { ...policy, gnPerToken: base });
+    const here = await look(); const by = coverBy(here); const room = tokensFor(roomLeft({ ...here, aggregateGn: session.aggregateGn(), window, coverBy: by, paced }, policy), { ...policy, gnPerToken: base });
     const job = await work.next(scale, Math.max(policy.leastTokens, Math.min(most, room, shorter)));
     if (!job) return 'nothing unread is left';
     const estGn = BigInt(promptGn(job.tokens * scale, { ...policy, gnPerToken: base }));
     let seen; let v;
     for (;;) {
-      seen = await snapshot();
+      seen = await look();
       v = endsAt !== null && now() + policy.settleMs > endsAt ? { stop: 'the clock leaves no room for another turn and the settle' }
         : nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window, coverBy: by, paced }, policy);
       if (!v.wait) break;
@@ -286,18 +295,20 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       // An error that is there within seconds may mean the length, said or not: the next question is shorter, that one alone. 2026-12-28 edge-91
       // answered fourteen long logs, 39,305 tokens by our count, three times with "Inference (openai) error 500" after three seconds, and the next texts well.
       const quick = fault === 'slow' && !deadline && took < policy.quickSeconds; if (quick) shorter = job.tokens * scale * 0.85;
+      const soon = quick || fault === 'away' || fault === 'refused';
       // Refused ahead of the allowance: for that alone, unless it names the question's length. Taken for it wrongly, a refusal costs one wait; the other way round, the session.
       // An error that says neither is laid to it when it is the second in a row, one within seconds when it is the third: a shorter question had it too.
       const early = fault === 'slow' || fault === 'size' ? faults > (quick ? 1 : 0) || /allowance|ahead|not covered|elapsed/i.test(said) || (fault === 'size' && (/cover/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
       if (!paced && same && v.ahead > 0 && early) {
         paced = true; faults = 0; slows = 0; work.release(job, err.message, false);
         log(`turn ${turns} failed ${v.ahead} blocks ahead of the allowance: ${String(err.message).slice(0, 200)}; from here on each waits for it`);
-        await pause(6); down += now() - began;
+        await pause(6); if (soon) down += now() - began;
         continue;
       }
-      work.release(job, err.message, fault === 'slow' || !fault);
+      // A refusal may be about the words after all (a firewall that takes code for an attack): when the same texts are refused again and again, others are asked.
+      work.release(job, err.message, fault === 'slow' || !fault || (fault === 'refused' && (faults === 1 || faults === 2)));
       const why = `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
-      const soon = quick || fault === 'away' || fault === 'refused'; faults++; if (!soon) slows++;
+      faults++; if (!soon) slows++;
       if (!fault || slows > policy.turnFaults || (soon && down > policy.patienceMs)) return why;
       // A turn that ran into the miner's own deadline was too long for it, for good; one that took over
       // twice the time such a turn takes there met a stall, and the same length may go again. So may one its engine
@@ -310,7 +321,7 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       if (fault === 'size') top = job.tokens * scale * 0.85;
       else if (fault === 'slow' && !stall) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
       log(`${why}; asked again`);
-      await pause(soon ? Math.min(20, 6 * (faults - slows)) : 6); down += now() - began; // without the wait for the allowance before the next one
+      await pause(soon ? Math.min(20, 6 * (faults - slows)) : 6); if (soon) down += now() - began; // without the wait for the allowance before the next one
       continue;
     }
     const seconds = (now() - began) / 1000;
@@ -338,7 +349,14 @@ export function installExtraTurns(ChannelSession, plan, log = () => {}, now = ()
   const make = ChannelSession.fromOpenChannel;
   ChannelSession.fromOpenChannel = function fromOpenChannel(cfg, params) {
     const session = make.call(this, cfg, params);
-    const chatTurn = session.chatTurn.bind(session);
+    const send = session.chatTurn.bind(session);
+    // The SDK takes an answer into the root that signs the settlement before it compares that root with the miner's, and leaves it there when they differ
+    // (agent-client.js appendChecked). A question sent again after a broken line can be computed twice under one number: the miner's root then holds the
+    // other answer, and it would refuse the settlement of everything verified before.
+    const chatTurn = async (...args) => {
+      const clean = session.agent?.accumulator?.clone(); const turns = session.turnsVerified?.();
+      try { return await send(...args); } catch (err) { if (clean && session.turnsVerified() === turns) session.agent.accumulator = clean; throw err; }
+    };
     session.chatTurn = async (request, ...rest) => {
       const began = now();
       const first = await chatTurn(request, ...rest); // a first turn that fails ends the session as before

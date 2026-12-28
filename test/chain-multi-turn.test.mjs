@@ -103,11 +103,11 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
 });
 
 // Turns against a miner whose time a turn is took(tokens, n); fail(tokens, n) may throw.
-async function turnsAt(took, { fail = () => {}, turns = 8, first = 16_000, chan = {}, window = null } = {}) {
+async function turnsAt(took, { fail = () => {}, dark = () => false, endsAt = null, turns = 8, first = 16_000, chan = {}, window = null } = {}) {
   let clock = 0; const asked = []; const strikes = []; const lines = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0);
   const ended = await runExtraTurns({
-    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, now: () => clock, log: (l) => lines.push(l),
-    snapshot: async () => ({ block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 240_000n, ...chan }) }), pause: async (blocks) => { clock += blocks * 1700; },
+    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, endsAt, now: () => clock, log: (l) => lines.push(l),
+    snapshot: async () => { if (dark(clock / 1000)) { clock += 120_000; throw new Error('RPC HTTP 502'); } return { block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 240_000n, ...chan }) }; }, pause: async (blocks) => { clock += blocks * 1700; },
     chatTurn: async (request) => { const size = Number(request.messages[0].content); n++; const s = clock / 1000; clock += took(size, n, s) * 1000; fail(size, n, s); done++; const g = BigInt(promptGn(size)); gn += g; return { gN: g, promptTokens: BigInt(size) }; },
     work: { next: (scale, most) => { const tokens = Math.round(Math.min(TURN_POLICY.mostTokens, most) / scale); asked.push(tokens); return { prompt: String(tokens), tokens }; }, done: () => {}, release: (_j, _w, failed) => strikes.push(failed) }
   });
@@ -212,7 +212,7 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   // So with its door shut or our own line down for five minutes: the texts are as they were and the lead stays.
   for (const word of ['https://edge/session/turn → 503 no healthy upstream', 'https://edge/session/turn → 502 <html>', 'fetch failed', 'terminated']) { const shut = await turnsAt((_t, _n, s) => (s >= 200 && s < 500 ? 40 : 50), { ...early, turns: 20, fail: (_t, _n, s) => { if (s >= 200 && s < 500) throw new Error(word); } }); assert.equal(shut.ended, 'turn limit 20', word); assert.ok(full(shut).every(Boolean), `${word}: ${shut.asked}`); assert.ok(shut.strikes.length > 4 && shut.strikes.every((x) => x === false), word); assert.equal(waits(shut), 0, word); }
   // A refusal that has nothing to do with the lead is asked again as well; one of the count of turns never heals.
-  const later = await turnsAt((_t, n) => (n > 2 && n < 9 ? 1 : 50), { turns: 10, fail: (_t, n) => { if (n > 2 && n < 9) throw new Error('https://edge/session/turn → 409 {"error":"a turn is still being served"}'); } }); assert.equal(later.ended, 'turn limit 10'); assert.deepEqual(later.strikes, Array(6).fill(false)); assert.ok(full(later).every(Boolean));
+  const later = await turnsAt((_t, n) => (n > 2 && n < 9 ? 1 : 50), { turns: 10, fail: (_t, n) => { if (n > 2 && n < 9) throw new Error('https://edge/session/turn → 409 {"error":"a turn is still being served"}'); } }); assert.equal(later.ended, 'turn limit 10'); assert.deepEqual(later.strikes, [false, true, true, false, false, false]); assert.ok(full(later).every(Boolean));
   const gone = await turnsAt(() => 50, { turns: 10, fail: (_t, n) => { if (n === 3) throw new Error('https://edge/session/turn → 409 turn index 4, expected 3'); } }); assert.match(gone.ended, /^turn 3 failed: .*turn index/);
   // Every long question comes back at once: after three of them none is that long any more. Every one that is early does, though no word says so: after six the lead goes.
   const least = await turnsAt((t) => (t > 34_000 ? 3 : 50), { ...early, turns: 20, fail: (t) => { if (t > 34_000) broke(); } }); assert.equal(least.ended, 'turn limit 20'); assert.equal(least.strikes.length, 3); assert.ok(parts(least).slice(6).every((x) => x === 85), `${parts(least)}`); assert.equal(waits(least), 0); assert.equal(least.lines.filter((l) => /none is longer than 327\d\d tokens/.test(l)).length, 1, least.lines.join('\n'));
@@ -229,13 +229,23 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   const silent = await turnsAt((_t, k) => (k > 2 ? 3 : 50), { ...early, fail: (_t, k) => { if (k > 2) broke(); } }); assert.match(silent.ended, /^turn \d+ failed: .*error 500/); assert.equal(waits(silent), 1); assert.ok(silent.asked.every((t) => t >= TURN_POLICY.leastTokens), `${silent.asked}`); assert.ok(silent.seconds > 700 && silent.seconds < 860, `${silent.seconds}`);
   // The wait for the allowance is no part of the ten minutes: with half an hour of lead given up, the next error is only one more.
   const far = await turnsAt((_t, k) => (k > 4 && k < 10 ? 3 : 50), { turns: 10, chan: { snapshotCap: 6_600n, currentCap: 211_961n }, fail: (_t, k) => { if (k > 4 && k < 10) broke(); } }); assert.equal(far.ended, 'turn limit 10'); assert.equal(waits(far), 1); assert.ok(far.seconds > 3000, `${far.seconds}`);
+  // Nor are the four minutes each of the questions that ran into its own deadline, with a lead of an hour before them: five of those and a quick one, or two and seven minutes away.
+  const hour = { turns: 10, chan: { snapshotCap: 6_600n, currentCap: 211_961n } }; const five = await turnsAt((_t, k) => (k > 2 && k < 8 ? 240 : k === 8 ? 3 : 50), { ...hour, fail: (_t, k) => { if (k > 2 && k < 8) late(); if (k === 8) broke(); } }); assert.equal(five.ended, 'turn limit 10');
+  let left = null; const seven = await turnsAt((_t, k) => (k === 3 || k === 4 ? 240 : 50), { ...hour, fail: (_t, k, s) => { if (k === 3 || k === 4) late(); if (k > 4) { left ??= s; if (s < left + 420) throw new Error('fetch failed'); } } }); assert.equal(seven.ended, 'turn limit 10'); assert.equal(waits(seven), 1);
+  for (const kind of ['quick', 'away']) { const late3 = await turnsAt((_t, k) => (k > 2 && k < 6 ? 240 : k === 6 ? 3 : 50), { turns: 10, chan: { snapshotCap: 6_600n, currentCap: 211_961n }, fail: (_t, k) => { if (k > 2 && k < 6) late(); if (k === 6) { if (kind === 'quick') broke(); throw new Error('fetch failed'); } } }); assert.equal(late3.ended, 'turn limit 10', kind); }
+  // Our own line to the chain is down for five minutes, longer than one look waits for it: the session goes on. For twenty minutes, or when the clock leaves no room for a turn and the settle: it ends, and what is verified is settled.
+  const blind = (from, to, o) => { let last = 0; const r = turnsAt(() => 50, { turns: 12, dark: (s) => { last = s; return s >= from && s < to; }, ...o }); return { r, last: () => last }; };
+  for (const from of [50, 200]) { const back = await blind(from, from + 300).r; assert.equal(back.ended, 'turn limit 12'); assert.ok(full(back).every(Boolean)); assert.equal(back.strikes.length, 0); assert.equal(back.lines.filter((l) => /the chain gives no answer: RPC HTTP 502/.test(l)).length, 3); }
+  for (let from = 100; from < 2000; from += 100) assert.equal((await blind(from, from + 300, hour).r).ended, 'turn limit 10', `down from ${from} s on, while a question waits for the allowance`);
+  const cutOff = blind(200, 1400); await assert.rejects(cutOff.r, /RPC HTTP 502/); assert.ok(cutOff.last() > 700 && cutOff.last() < 900, `${cutOff.last()}`);
+  const lastCall = blind(200, 1400, { endsAt: 500_000 + TURN_POLICY.settleMs }); await assert.rejects(lastCall.r, /RPC HTTP 502/); assert.ok(lastCall.last() < 500, `${lastCall.last()}`);
   // Slow errors among them do not end it sooner than four of their own would, and those alone end it as before.
   const four = await mixed('ssss', { turns: 10 }); assert.match(four.ended, /error 500/); assert.equal(four.asked.length, 2 + 4); const more = await mixed('qqqsss', { turns: 10 }); assert.equal(more.ended, 'turn limit 10');
   // However it is worded: only a refusal that names the question's length is about that.
   const words = ['409 {"error":"turn index 5 is ahead of the allowance"}', '409 {"error":"would exceed what the channel may settle at close"}', '400 {"error":"aggregate G_n too large for the elapsed blocks"}', '400 {"error":"prompt of 38000 tokens is not covered by the allowance"}', '400 not yet', '425 {"turnIndex":3}'].map((w) => `https://edge/session/turn → ${w}`);
   for (const m of words) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) throw new Error(m); } }); assert.equal(r.ended, 'turn limit 10', m); assert.deepEqual([r.strikes, waits(r)], [[false], 1], m); assert.ok(full(r).every(Boolean), `${m}: ${r.asked}`); }
-  // Refused when it is covered too: asked for ten minutes more, no text to blame. What is no refusal of a question ends the session at once.
-  const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.ok(never.strikes.length > 8 && never.strikes.every((x) => x === false), `${never.strikes}`); assert.equal(waits(never), 1); assert.ok(never.seconds > 600 && never.seconds < 1000, `${never.seconds}`);
+  // Refused when it is covered too: asked for ten minutes more, at the third time with other texts. What is no refusal of a question ends the session at once.
+  const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.ok(never.strikes.length > 8); assert.deepEqual(never.strikes.map((x, i) => x && i).filter(Boolean), [2, 3]); assert.equal(waits(never), 1); assert.ok(never.seconds > 600 && never.seconds < 1000, `${never.seconds}`);
   for (const [m, waited] of [['https://edge/session/turn → 409 turn index', 1], ['https://edge/session/turn → 409 channel close is in progress', 1], ['https://edge/session/ack → 401 unauthorized', 0], ['turn 5 timed out after 255000ms', 0], ['receipt signature invalid', 0]]) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), waited, m); assert.equal(r.strikes.length > 2, /close is in progress/.test(m), m); }
   const dead = await turnsAt(() => 5, { fail: late }); assert.match(dead.ended, /^turn 1 failed: .*deadline exceeded/); assert.equal(dead.strikes.length, TURN_POLICY.turnFaults + 1);
   // Anything else ends the session at once: our own limit, a receipt that does not check, a counted turn.
@@ -420,7 +430,7 @@ const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
 const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
 
 // offer: { maxTurns, maxDuration } opens on the miner's signed offer with these terms, else by force with ours.
-async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, cover = null, endsAt = null, settleTakes = 60_000, closeEarly = true, early = 'proves', reach = null, sendsBack = '409 {"error":"the channel allowance does not hold this turn"}', policy = {}, slower = 1, still = null, blind = 0, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
+async function rehearse({ offer = null, texts = 400, failTurn = null, broken = null, barred = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, cover = null, endsAt = null, settleTakes = 60_000, closeEarly = true, early = 'proves', reach = null, sendsBack = '409 {"error":"the channel allowance does not hold this turn"}', policy = {}, slower = 1, still = null, blind = 0, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
   const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
   let clock = 0; const calls = []; const until = (at) => new Promise((ok) => calls.push([at, ok])); // a request of ours that is still open at the miner
   const sleep = async (ms) => { clock += ms; for (const c of calls.splice(0)) { if (c[0] <= clock) c[1](); else calls.push(c); } await new Promise((r) => setImmediate(r)); };
@@ -429,6 +439,7 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
   const enclave = sdk.SessionKey.generate(); const fill = (n) => new Uint8Array(32).fill(n);
   const identity = { requestedSlug: 'qwen/qwen3-14b', registryModel: 'Qwen3-14B', registryVersion: '1', modelHash: fill(1), measuredRoot: fill(2), decodePolicyHash: fill(3), precision: 1 };
   const advertised = { ...identity, backendModelName: 'qwen3-14b' };
+  let twin = null; let finish = null; // the question whose line broke, which the miner still computes
   let ch = null; let host = null; let served = 0; let good = 0; let closes = 0; let settled = null; let acks = 0; const log = []; const handed = []; let refusals = 0; let proof = null; let from = null; let blocks = null;
   const holds = (gn, ahead = 0) => gn <= cap * (block() - ch.authoredOpenedAt + BigInt(ahead)); const sum = () => host.lastCosignedCheckpoint()?.aggregateGn ?? 0n;
   // The miner's side of the close: proved settleTakes after the first hand-over it took, it settles in the first block whose allowance holds the work.
@@ -460,7 +471,10 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
         const prompt = JSON.parse(new TextDecoder().decode(input).replace(/^[^{]*/, '')).messages[0].content;
         const promptTokens = BigInt(estTokens(prompt)); if (reach !== null && !holds(sum() + BigInt(promptGn(Number(promptTokens))), reach)) { refusals++; clock += 700; throw new Error(`https://edge/session/turn → ${sendsBack}`); } clock += Math.round(8000 + promptGn(Number(promptTokens)) / speed * 1000); // network, answer, reading
         const issue = /### (?:Issue|Comment on issue) (\d+)/.exec(prompt)[1];
-        const answer = await host.serveTurn({ infer: async () => ({ output: new TextEncoder().encode(` ${issue}, "kind": "failure", "note": "settle fails after the lease of the miner ends"}\nEND`), promptTokens, generatedTokens: 60n, finishReason: 'stop', modelIdentity: advertised }) }, { input });
+        if (barred !== null && prompt.includes(`Issue ${barred}`)) throw new Error('https://edge/session/turn → 403 <html>Attention Required!</html>');
+        const said = (gate = async () => {}) => ({ infer: async () => { await gate(); return { output: new TextEncoder().encode(` ${issue}, "kind": "failure", "note": "settle fails after the lease of the miner ends"}\nEND`), promptTokens, generatedTokens: 60n, finishReason: 'stop', modelIdentity: advertised }; } });
+        if (served - 1 === broken) { twin = host.serveTurn(said(() => new Promise((ok) => { finish = ok; })), { input }); throw new TypeError('terminated'); }
+        const answer = await host.serveTurn(said(async () => { if (finish) { finish(); finish = null; await twin; } }), { input });
         good++;
         if (served - 1 === lostAnswer) { clock += 220_000; throw new Error(`turn ${lostAnswer} timed out after 255000ms`); }
         return answer;
@@ -476,6 +490,7 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
       if (closes++ < lostClose) throw new Error('https://edge/session/close → 503 busy');
       assert.ok(block() <= ch.openedAt + ch.maxDuration, 'inside the window');
       assert.equal(claim.aggregateGn, sum(), 'the miner holds an acknowledgement for all of it');
+      host.buildCooperativePrefixSettlement(claim.claimedMeasuredRoot, claim.agentReceiptSig, claim.payable, null); // throws unless we signed the root it holds
       handed.push([clock, holds(claim.aggregateGn)]);
       if (early === 'refuses' && !holds(claim.aggregateGn)) throw new Error('https://edge/session/close → 409 the channel allowance does not hold this yet');
       proof ??= { at: clock + settleTakes, gn: claim.aggregateGn };
@@ -498,6 +513,16 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
     return { r, ended, live, notes, asked, closes, log, ch, clock, blocks: Number(block() - ch.openedAt), queue, handed, refusals, from, close: blocks };
   } finally { undo(); fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+test('a session on the SDK itself: a question whose line broke may be computed twice, and what was verified before is settled', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const s = await rehearse({ broken: 4 }); assert.match(s.ended, /^turn 4 failed: RootMismatch/); assert.equal(s.live.turnsVerified(), 4); assert.ok(s.log.some((l) => /turn 4 failed: terminated; asked again/.test(l)));
+  assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.equal(s.r.settlement.minerPaid, 1n); assert.equal(s.notes.length, 4);
+});
+
+test('a session on the SDK itself: a text that is always refused is left out and the others are read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const s = await rehearse({ barred: 8940 }); assert.match(s.ended, /no room for another turn/); assert.ok(s.live.turnsVerified() >= 9, `${s.live.turnsVerified()} turns`); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
+  assert.equal(s.asked.filter((p) => p.includes('Issue 8940')).length, 4, 'once ahead of the allowance, three times when it is covered'); assert.ok(s.notes.every((n) => !n.issues.includes(8940)));
+});
 
 test('a session on the SDK itself: the window is filled with different texts and settles once', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   const s = await rehearse();
