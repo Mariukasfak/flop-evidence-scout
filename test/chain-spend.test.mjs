@@ -1145,14 +1145,14 @@ test('plainTerms: a session without a signed offer costs what the list says for 
 
 test('answersToBuy: what the balance holds is bought in as many sessions as settle the most (2026-12-28)', async () => {
   const { answersToBuy, plainTerms, bestLanes, sizeSession, growthPolicy } = await import('../chain/spend-lib.mjs'); const { promptGn } = await import('../chain/multi-turn.mjs');
-  const six = { base: 6, each: 0.02, turns: 106, least: 60, gn: 176.7e6 }; const buy = (flop, o = {}, fit = 10) => answersToBuy({ ...six, ...o }, { milli: BigInt(Math.round(flop * 1000)), openMilli: 930n, fit });
+  const upTo = (gn) => (n) => Math.min(gn, n * promptGn(38_500)); const six = { base: 6, each: 0.02, turns: 106, least: 60, settle: upTo(176.7e6) }; const buy = (flop, o = {}, fit = 10) => answersToBuy({ ...six, ...o }, { milli: BigInt(Math.round(flop * 1000)), openMilli: 930n, fit });
   assert.equal(answersToBuy(six), 106, 'no purse, nothing to bound');
   // One session: no more answers than the balance holds, and none at all below 60.
   assert.deepEqual([7.1, 7.2, 7.71, 8.1, 8.12, 12].map((f) => buy(f)), [null, 60, 85, 105, 106, 106]);
   // Two of 60 hold more than one of 106; just under it there is one. Three of 69 hold more than two whole ones, three of 67 less.
   assert.deepEqual([15.4, 15.5, 16.2, 17.28].map((f) => buy(f)), [106, 61, 79, 106]); assert.deepEqual([23.6, 24.1, 24.2, 24.7].map((f) => buy(f)), [106, 106, 69, 77]);
   // Not when the hours hold no second one, and not when fewer answers would settle no more together.
-  assert.equal(buy(15.5, {}, 1), 106); assert.equal(buy(15.5, { gn: 60e6, turns: 60 }), 60); assert.equal(buy(15.5, { turns: 40 }), 40);
+  assert.equal(buy(15.5, {}, 1), 106); assert.equal(buy(15.5, { settle: upTo(60e6), turns: 60 }), 60); assert.equal(buy(15.5, { turns: 40 }), 40);
   // Every balance: what is bought can be paid, also when each open takes a tenth more, and never settles less than before.
   for (let f = 6.5; f < 60; f += 0.037) { const n = buy(f); if (n === null) { assert.ok(f < 7.21); continue; }
     const cost = 6 + 0.02 * n; assert.ok(n >= 60 && n <= 106 && cost <= f + 1e-9, `${f}: ${n}`); const times = Math.floor((f + 1.03) / (cost + 1.03) + 1e-9); const whole = Math.floor((f + 1.03) / 9.15 + 1e-9);
@@ -1162,6 +1162,8 @@ test('answersToBuy: what the balance holds is bought in as many sessions as sett
   const at = { blockSeconds: 2.2, seconds: 7320 }; const terms = (flop) => { const t = plainTerms(fast, { ...at, purse: { milli: BigInt(Math.round(flop * 1000)), openMilli: 930n, fit: 10 } }); return t && [t.session_gflops / 10_438, t.maxTurns, t.minEscrowFlop]; };
   assert.deepEqual([6.3, 6.45, 7.0, 7.3, 15.6, 40].map(terms), [null, [1, 20, '6.400'], [1, 20, '6.400'], [6, 65, '7.300'], [6, 64, '7.280'], [6, 106, '8.120']]);
   assert.deepEqual(plainTerms(fast, at), plainTerms(fast, { ...at, purse: { milli: 97_415n, openMilli: 930n, fit: 10 } }), 'a full grant holds as many as the day');
+  // By the list this one is slower and its questions shorter: they count the same in a session of 72 answers as in one of 106 (five of 72 were weighed with full ones and won).
+  const slow = (milli) => plainTerms({ ...fast, cap_gflops: 186_000 }, { ...at, purse: { milli, openMilli: 930n, fit: 10 } }).maxTurns; assert.equal(slow(41_350n), 106); assert.equal(slow(15_700n), 66);
   // Scout's 18.1 FLOP of that day, as the run counts: each session is sent what its answers cost, and the second finds what the first one left.
   const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const plain = feePlan(100); const now = Date.parse('2026-12-28T12:00:00Z'); const claimState = { scout: { result: 'funded', lastFundedAt: '2026-12-28T09:13:48Z' } }; let free = 18_131n; const sent = [];
   while (sent.length < 5) {

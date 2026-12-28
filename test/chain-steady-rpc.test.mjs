@@ -110,6 +110,9 @@ test('a call nobody waits for any more is not searched for any longer (2026-12-2
   // The next call has the same nonce: these bytes do not go out again beside it, while the node leaves them unanswered or before the first of them went.
   const quiet = fakeNode({ fail: (_i, list) => (list[0].method === 'author_submitExtrinsic' ? (quiet.submitted.push(list[0].params[0]), new TypeError('fetch failed')) : null) }); const q = make(quiet, { sleep: () => new Promise((ok) => setTimeout(ok, 30)) });
   const open = q.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); while (!quiet.submitted.length) await new Promise((ok) => setTimeout(ok, 2)); q.forget('0xabcd'); const sent = quiet.submitted.length; await open; await pause();
+  // Nor when the pass it was forgotten in comes to hand the bytes over again.
+  for (const [end, times] of [['0xabcd', 1], ['0xffff', 2]]) { let t = 0; const slow = fakeNode({ includeAt: 1e9 }); const s = make(slow, { sleep: () => new Promise((ok) => setTimeout(ok, 200)), now: () => t, rebroadcastMs: 100 });
+    slow.extra.chain_getBlock = () => { t = 200; s.forget(end); return { result: { block: { extrinsics: ['0x01'] } } }; }; await s.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, x) => said.push(x)); await pause(); assert.equal(t, 200); assert.equal(slow.submitted.length, times, end); s.disconnect(); }
   assert.ok(sent < 3, `${sent}`); assert.equal(quiet.submitted.length, sent); const early = fakeNode(); const e = make(early); const soon = e.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); e.forget('0xabcd'); await soon; await pause(); assert.equal(early.submitted.length, 0); assert.deepEqual(said, []);
 });
 

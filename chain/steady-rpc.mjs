@@ -193,7 +193,8 @@ export class SteadyHttpProvider {
             return;
           }
         }
-        if (this.opts.now() - sent > this.opts.rebroadcastMs) {
+        // Nor again once it is forgotten: the pass it was forgotten in may end after the next call went out.
+        if (!sub.stopped && this.opts.now() - sent > this.opts.rebroadcastMs) {
           sent = this.opts.now();
           await this.send('author_submitExtrinsic', [hex]).catch(() => { /* known already, or used */ });
         }

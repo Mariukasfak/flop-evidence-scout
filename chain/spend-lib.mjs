@@ -1007,7 +1007,7 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
     const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * n };
     const load = sessionLoad(row, time);
     const turns = Math.min(load.turns, Math.max(least, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
-    const buy = answersToBuy({ base, each, turns, least, gn: load.gn }, time.purse);
+    const buy = answersToBuy({ base, each, turns, least, settle: (some) => sessionLoad({ ...row, maxTurns: some }, time).gn }, time.purse);
     return buy === null ? null : { ...row, maxTurns: buy, minEscrowFlop: (Math.ceil(Math.round((base + each * buy) * 1e6) / 1000) / 1000).toFixed(3) };
   };
   // Several places are for visits of 60 answers or more.
@@ -1015,19 +1015,18 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
 }
 
 /**
- * How many answers to buy at base + each x n FLOP, when a session could use turns of them and settle gn: fewer when the balance
- * holds no more, and fewer in each when that makes one more session of the same balance that settle more together. An answer is a
- * full question at most. 2026-12-28: Scout's 18.1 FLOP went into one session of 12 FLOP planned with 154M G_n; two of 60
- * answers hold 207M, and more of the balance counts for the next refill. purse: milli, what is there for escrow after the reserve;
+ * How many answers to buy at base + each x n FLOP, when a session could use turns of them: fewer when the balance holds no more,
+ * and fewer in each when that makes one more session of the same balance that settle more together. settle(n): the G_n planned
+ * with n answers, by one measure for both. 2026-12-28: Scout's 18.1 FLOP went into one session of 12 FLOP planned with 154M
+ * G_n; two of 60 answers hold 207M, and more of the balance counts for the next refill. purse: milli, what is there for escrow after the reserve;
  * openMilli, the open of each session after the first; fit, how many sessions the hours until the next grant hold. Without a
  * purse: turns. null: the balance does not hold least answers.
  */
-export function answersToBuy({ base, each, turns, least, gn }, purse = null) {
+export function answersToBuy({ base, each, turns, least, settle }, purse = null) {
   if (!purse) return turns;
   // A crowded chain takes an open twice or three times, for a tenth of a FLOP more.
   const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1;
   const buys = (sessions) => Math.min(turns, Math.floor(((held + open) / sessions - open - base) / each + 1e-6));
-  const settle = (n) => Math.min(gn, n * promptGn(TURN_POLICY.mostTokens));
   const whole = Math.floor((held + open) / (base + each * turns + open) + 1e-9);
   if (whole === 0) return buys(1) >= Math.min(least, turns) ? buys(1) : null;
   const few = buys(whole + 1);
