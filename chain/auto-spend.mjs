@@ -26,6 +26,12 @@
  * since 2026-12-26 lasts as long as its miner and the Windows task allow (spend-lib runTimes): the
  * run asks the task for its own time limit, and no session starts that could not end inside it.
  *
+ * Since 2026-12-28 both agents work side by side in a run, a lane for each: one session after the other
+ * uses about 90 FLOP a day, two full grants bring 200. The sessions are processes of their own (runBeside),
+ * their texts come from two shelves (work-queue.mjs), and the run goes on fetching texts meanwhile. The
+ * second session opens once the first has its first answer: a way that just broke still costs one open, and
+ * the two never reach for the same last place.
+ *
  * Offers or not: on 2026-12-23 tensormesh's miners acknowledged none of our 17 force opens of 4 FLOP, and
  * an unanswered one costs 1.57 FLOP and 17 minutes, so offers were the only way. On 12-24 their list
  * named a price for an open without an offer, 7.2 FLOP for 60 answers where an offer sells 20 for 6.4 to
@@ -36,12 +42,13 @@
  * Never prints keys. --check reads balances and the picker and signs nothing.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { networkConfig, connect, agentSigner, getJson, DATA, flop, opt } from './net.mjs';
 import { randomBytes } from 'node:crypto';
-import { workQueue, refill } from './work-queue.mjs';
+import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, sureLane, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
@@ -75,14 +82,25 @@ const RUN_STARTED = Date.now();
 const taskXml = () => spawnSync('schtasks', ['/query', '/tn', 'FLOP-auto-spend', '/xml'], { encoding: 'utf8', timeout: 20_000, windowsHide: true }).stdout;
 const { runMs: RUN_MS, killMs: SESSION_KILL_MS, startMs: START_MS, lockMs: LOCK_MS } = runTimes(Number(process.env.FLOP_RUN_MINUTES) || runMinutes(taskXml()));
 const lockFile = path.join(DATA, 'data/local', 'auto-spend.lock');
-// After a restart of the computer nobody holds the lock any more, whatever its age.
+// After a restart of the computer nobody holds the lock any more, whatever its age, also when another program has its number now.
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
-try {
-  const held = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-  if (alive(held.pid) && Date.now() - Date.parse(held.at) < LOCK_MS) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
-} catch { /* no lock */ }
+let orphans = false; // the run before this one died, and Windows ends its sessions with it
+let open = {}; // sessions without a result whose channel the chain could not be asked for: { agent: { at: its start, since: the first look that failed } }
+for (let look = 1; look <= 2; look++) {
+  let text; try { text = fs.readFileSync(lockFile, 'utf8'); } catch { break; /* no lock */ }
+  let held; try { held = JSON.parse(text); } catch { held = null; }
+  // Being written at this moment, or cut off in the middle of it.
+  if (!held && look === 1) { await new Promise((ok) => setTimeout(ok, 2_000)); continue; }
+  if (held?.open) { open = held.open; break; } // left by a run that ended, nobody holds it
+  orphans = !held || !alive(held.pid) || os.uptime() < held.up;
+  if (orphans) open = held?.left ?? {};
+  if (!orphans && Date.now() - Date.parse(held.at) < LOCK_MS) { console.log(`another spend run holds the lock since ${held.at} (pid ${held.pid}); nothing signed`); process.exit(0); }
+  break;
+}
+// A look that signs nothing holds nobody up, and leaves what a dead run left for the next real one.
+const holdLock = () => { if (!check) fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), up: os.uptime(), left: open })); };
 fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+holdLock();
 const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
 // A session's window is SESSION_KILL_MS less three minutes and holds the settle; the open and what is
 // journaled at the end take the rest, and by the clock the last turn leaves the settle seven minutes
@@ -91,13 +109,51 @@ const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
 const AROUND_WINDOW_MS = 3 * 60_000;
 const SHORTEST_SESSION_S = 30 * 60;
 const runLeft = () => RUN_MS - (Date.now() - RUN_STARTED);
-const timeForSession = () => runLeft() >= SESSION_KILL_MS - START_MS;
+// Beside the other agent's session a shorter one may begin: the next run waits for both to end. One of 75
+// minutes brings two thirds of the G_n for nearly the same FLOP; below that they serve better in the next run.
+const BESIDE_LEAST_MS = Math.min(SESSION_KILL_MS - START_MS, 75 * 60_000);
+// The longest a second session waits for the first answer of the one before it (a lost open is known after 17 to 20 min).
+const OPENING_MS = 25 * 60_000;
+const LOOK_AGAIN_MS = 5 * 60_000; // a lane with nothing to do looks again, beside the other one's session
+const NO_OPEN_MS = 10 * 60_000;   // a miner whose session ended before anything was submitted is left alone
+const READ_EVERY_MS = 10 * 60_000;
+const NODE_MS = 5 * 60_000;       // a look at the chain that takes longer never answers
+const FETCH_MS = 12 * 60_000;     // a slow source holds no session longer than that: what is there is read
 // The day is planned with sessions of this length, and one without a result may still be running that long.
-const POLICY = Object.freeze({ ...SPEND_POLICY, sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS });
+// A start without a result holds its agent until a run that finds it older than LOCK_MS has closed it (cutOffRow below), and no run is longer than this one.
+const POLICY = Object.freeze({ ...SPEND_POLICY, sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS + RUN_MS });
 // A run that waits for a better lane ends before the task starts the next one, which goes on looking.
 const LANE_WATCH_MS = 9 * 60_000;
 const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
 const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** An answer that never comes (its failure went elsewhere) must not hold a lane. */
+const within = (ms, answer) => Promise.race([answer, pause(ms).then(() => { throw new Error(`the node gave no answer in ${ms / 60_000} min`); })]);
+/** One of our programs, beside whatever else this run does: { status (null when it was ended), stdout, stderr, error }. hear gets all it has printed so far. */
+const runBeside = (argv, { timeout, hear = () => {} }) => new Promise((ok) => {
+  const out = { status: null, stdout: '', stderr: '' };
+  const child = spawn(process.execPath, argv, { cwd: HERE, env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const timer = setTimeout(() => { out.error = new Error(`ended after ${Math.round(timeout / 60_000)} min`); child.kill(); }, timeout);
+  const end = (status) => { clearTimeout(timer); ok({ ...out, status: out.error ? null : status }); };
+  child.stdout.setEncoding('utf8').on('data', (d) => { out.stdout += d; hear(out.stdout); });
+  child.stderr.setEncoding('utf8').on('data', (d) => { out.stderr += d; });
+  child.on('error', (err) => { out.error ??= err; if (child.pid === undefined) end(null); }).on('close', end);
+});
+/** The channel agent a opened with this miner after a time (ms), searched for on the chain (channel-opened.mjs); null when there is none, undefined when the chain could not be asked. */
+const openedOnChain = async (a, miner, since) => {
+  const r = await runBeside(['channel-opened.mjs', '--agent', a, '--miner', miner, '--since', new Date(since - 60_000).toISOString()], { timeout: Math.min(8 * 60_000, Math.max(60_000, runLeft() + 60_000)) });
+  return /CHANNEL (0x[0-9a-f]{64})/i.exec(r.stdout)?.[1].toLowerCase() ?? (r.status !== 0 || /^lookup 3 failed/m.test(r.stdout) ? undefined : null);
+};
+/**
+ * The chain could not be asked for the channel of agent a's session that started at this time. Its start stays open and
+ * the next run asks again (the lock file names it), for six hours; the agent opens nothing before that: a new start
+ * would cover this one, and no daily count would ever see it. false: asked long enough.
+ */
+const askAgain = (a, at) => {
+  const since = open[a]?.at === at ? open[a].since : new Date().toISOString();
+  if (!(Math.abs(Date.now() - Date.parse(since)) < 6 * 3600_000)) return false;
+  open[a] = { at, since }; console.log(`${a}: a session was cut off or ended without a result, and the chain could not be asked for its channel; the next run asks again`); return true;
+};
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
 const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
@@ -119,7 +175,8 @@ try {
   // Balance and chain fee multiplier per agent, read just before its turn (the first agent's
   // session can take 20 minutes and the multiplier moves within blocks), then let go of the
   // RPC: each session opens its own connection.
-  const read = async (a) => {
+  const read = (a) => within(NODE_MS, readNow(a));
+  const readNow = async (a) => {
     const { api } = await connect(cfg);
     try {
       const s = await agentSigner(a);
@@ -154,11 +211,17 @@ try {
     } finally { await api.disconnect(); }
   };
   // A session cut off with its run left a start without a result; with the channel's id in a row the look
-  // below takes the escrow back.
-  for (const a of agents) {
+  // below takes the escrow back. Cut off before its log could name the channel, it is searched for on chain.
+  for (const a of check ? [] : ['scribe', 'scout']) {
     let said = ''; try { said = fs.readFileSync(path.join(DATA, 'data/local', `session-${a}.log`), 'utf8'); } catch { /* none yet */ }
-    const row = check ? null : cutOffRow(journal(), a, { olderMs: LOCK_MS, said });
-    if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed (channel ${row.channelId ?? 'not known'})`); }
+    // -Infinity: also one that lies ahead, written by a clock gone wrong.
+    const rows = journal(); const last = rows.filter((e) => e.agent === a).at(-1);
+    if (!last && open[a] && askAgain(a, open[a].at)) continue; // the journal is in use at this moment
+    const row = cutOffRow(rows, a, { olderMs: orphans || (last && open[a]?.at === last.at) ? -Infinity : LOCK_MS, said });
+    if (row) row.channelId ??= await openedOnChain(a, row.miner, Date.parse(last.at));
+    if (row && row.channelId === undefined && askAgain(a, last.at)) continue;
+    delete open[a]; if (!row) continue;
+    row.channelId ??= null; fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed (channel ${row.channelId ?? 'not found'})`);
   }
   // Refunds first (spend-lib REFUND_POLICY): a stuck channel of ours is refunded when its fee is
   // cheap against the escrow and the free balance can pay it; what comes back is spent below.
@@ -209,58 +272,78 @@ try {
     }
   }
   const free = {};
-  // An agent whose grant has no paid settle yet goes first (spend-lib agentOrder), an overdue one before all: one 8-minute wait for a dip fills a run, and a
-  // fresh grant waiting for 40x must not starve the overdue one behind it.
-
-  // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
-  // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
-  const work = workQueue(path.join(DATA, 'data/local/work'), { log: console.log });
+  const WORK = path.join(DATA, 'data/local/work');
+  const work = workQueue(WORK, { log: console.log });
   // Reading for the turns: a tracker that does not answer only means older texts or fewer turns.
-  // The store is filled at the start of a run; before a session, when its place is already chosen, only
+  // The store is filled all through a run; before a session, when its place is already chosen, only
   // what that session still lacks is fetched.
-  const readMore = async (tokens = 0) => {
+  const fetchTexts = async (tokens) => {
     try {
       const w = await refill(work, feedMore, githubGet(), { tokens: tokens || SPEND_POLICY.readingTokens, rounds: 40 });
       if (tokens || w.added) console.log(`reading: ${w.added} new texts, about ${Math.round(w.waiting / 1000)}k tokens waiting (${w.why})`);
     } catch (err) { console.log(`reading: ${err.message}`); }
   };
-  if (!check) await readMore();
-  const queue = agentOrder(agents, claimState(), journal());
+  // One fetch at a time: two would bring the same page twice.
+  let fetching = null;
+  const readMore = async (tokens = 0) => { while (fetching) await fetching; fetching = fetchTexts(tokens); await fetching; fetching = null; };
+  const keepReading = async () => { for (;;) { await readMore(); await pause(READ_EVERY_MS); } };
+
+  // Two lanes side by side: what each agent does now ('looking' for a place, in a 'session', 'resting', 'over'),
+  // and the session that has no first answer yet.
+  const doing = new Map();
+  const beside = (a, what) => [...doing].some(([b, now]) => b !== a && now === what);
+  let opening = null;
+  /** May agent a look again in ms (a grant came, a pause is over)? Yes while the other one's session leaves time for one beside it; at once when that one ends. */
+  const stay = async (a, ms) => {
+    doing.set(a, 'resting');
+    while (beside(a, 'looking')) await pause(2_000);
+    const may = beside(a, 'session') && runLeft() - ms >= BESIDE_LEAST_MS;
+    for (const until = Date.now() + ms; may && beside(a, 'session') && Date.now() < until;) await pause(2_000);
+    doing.set(a, may ? 'looking' : 'over');
+    return may;
+  };
+  const told = {}; const tell = (a, line) => { if (told[a] !== line) console.log(`${a}: ${line}`); told[a] = line; };
   const ran = {};
   const again = {};
-  const noOpen = new Set(); // miners whose session of this run ended before anything was submitted
+  const noOpen = new Map(); // miners whose session ended before anything was submitted, left alone for ten minutes
   const full = new Map(); // miners without room on chain: asked again after two minutes, a place frees up soon
-  while (queue.length) {
+  // After a settle the same agent goes again (spend-lib sessionEscrow splits a grant into
+  // several sessions), up to maxSessionsPerRun; a check run looks once per agent.
+  const lane = async (queue) => { while (queue.length) {
     const a = queue.shift();
-    if (!check && !timeForSession()) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, a session may need ${Math.round(SESSION_KILL_MS / 60_000)}; the next run goes on`); break; }
+    if (open[a]) { console.log(`${a}: opens nothing until the chain has been asked for that channel`); continue; }
+    const later = async (ms) => { if (!check && await stay(a, ms)) queue.unshift(a); };
+    const least = beside(a, 'session') ? BESIDE_LEAST_MS : SESSION_KILL_MS - START_MS;
+    if (!check && runLeft() < least) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, another session needs ${Math.round(least / 60_000)}; the next run goes on`); continue; }
     const now = await read(a);
     free[a] = now.bal;
-    if (escrowMilli(free[a]) === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); continue; }
+    if (escrowMilli(free[a]) === null) { tell(a, `free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); await later(LOOK_AGAIN_MS); continue; }
     const j = journal();
     const closedIds = new Set(Object.entries(refundState()).filter(([, s]) => ['closed', 'refunded'].includes(s?.status)).map(([id]) => id.toLowerCase()));
     // An overdue grant (spend-lib grantOverdue) accepts raised fees and twice the failures
     // (overdueGatePolicy): unspent, it costs the next grant.
     const due = grantOverdue(claimState(), j, a);
     const gate = spendGate(j, a, Date.now(), reviewed ? reviewedPolicy(POLICY) : (due.overdue ? overdueGatePolicy(POLICY) : POLICY), free[a], closedIds);
-    if (!gate.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${gate.why}${due.overdue ? ' (grant overdue)' : ''}`); continue; }
+    if (!gate.ok) { tell(a, `free ${flop(free[a])} FLOP, not spending: ${gate.why}${due.overdue ? ' (grant overdue)' : ''}`); await later(LOOK_AGAIN_MS); continue; }
     const enter = due.overdue ? (due.late ? SPEND_POLICY.lateEnterMultiplier : SPEND_POLICY.urgentEnterMultiplier) : SPEND_POLICY.enterMultiplier;
     if (due.overdue) console.log(`${a}: ${due.why}; entering at ${enter}x or lower`);
     let mult = now.mult;
     if (!check && !(mult > 0 && mult <= enter)) {
-      const calm = await waitCalm(enter);
-      if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); break; }
+      const calm = await within(SPEND_POLICY.calmWaitMs + NODE_MS, waitCalm(enter));
+      if (!calm.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: chain fees stayed above ${enter}x for ${SPEND_POLICY.calmWaitMs / 60_000} min (lowest ${Number.isFinite(calm.low) ? calm.low.toFixed(1) : 'unknown'}x, last ${Number.isFinite(calm.last) ? calm.last.toFixed(1) : 'unknown'}x); nothing signed`); await later(60_000); continue; }
       mult = calm.mult;
     }
     const fees = { overdue: due.overdue, late: due.late === true, refundLater: grantSoon(claimState(), j, a) };
     const plan = feePlan(mult, SPEND_POLICY, { ...fees, via: 'offer' });
-    if (!plan.ok) { console.log(`${a}: free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); continue; }
+    if (!plan.ok) { tell(a, `free ${flop(free[a])} FLOP, not spending: ${plan.why}; nothing signed`); await later(LOOK_AGAIN_MS); continue; }
     const hold = refundHold(due4refund[a] ?? [], mult);
     // The route without an offer (see the top of this file) has a cheaper open.
     const plain = feePlan(mult, SPEND_POLICY, fees); plain.reserveMilli += hold;
     if (hold > 0n) { plan.reserveMilli += hold; plan.why += `, ${Number(hold) / 1000} kept for a refund due soon`; }
     const escrow = escrowMilli(free[a], SPEND_POLICY, plan.reserveMilli);
-    if (escrow === null) { console.log(`${a}: free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); continue; }
-    const avoid = new Set([...avoidMiners(j, Date.now(), SPEND_POLICY), ...noOpen]);
+    if (escrow === null) { tell(a, `free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + ${Number(plan.reserveMilli) / 1000} fee reserve at ${plan.why}; nothing to spend`); await later(LOOK_AGAIN_MS); continue; }
+    const shut = [...noOpen].filter(([, t]) => Date.now() - t < NO_OPEN_MS).map(([m]) => m);
+    const avoid = new Set([...avoidMiners(j, Date.now(), SPEND_POLICY), ...shut]);
     const why = [];
     const grown = growthPolicy({ claimState: claimState(), journal: j, agent: a, free: free[a], plan }, POLICY);
     // Miners are asked only for sessions up to the ceiling: one that wants more is passed over.
@@ -271,9 +354,11 @@ try {
     const all = most(plan); const far = all > reach ? all : reach; const forceEscrow = most(plain) > far ? most(plain) : far;
     const signedOffer = async (m, most = reach) => checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, most, avoid);
     let listed = null;
-    // How good a lane must be now. The other agent's sessions need the same lane and the same hours.
-    for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
-    const patience = (sure = 0) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free, plan, usual: Math.max(usualLane(lanes.hours), sure), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
+    // How good a lane must be now. Side by side each agent has the hours for itself; one alone shares them with
+    // the other's sessions.
+    const two = doing.size > 1;
+    if (!two) for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
+    const patience = (sure = 0) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, usual: Math.max(usualLane(lanes.hours), sure), since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
@@ -283,6 +368,10 @@ try {
     const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
+    // Beside the other agent's session the look begins anew then, as long as one more session fits into the run: the
+    // chain's fees have moved, and a session planned with the old ones refuses to open.
+    const looking = Date.now();
+    const watched = () => (beside(a, 'session') ? runLeft() < BESIDE_LEAST_MS || Date.now() - looking > LANE_WATCH_MS : Date.now() - RUN_STARTED > LANE_WATCH_MS);
     // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
     // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
@@ -312,8 +401,9 @@ try {
           last = [m ?? open[0] ? `only ${name(m ?? open[0])} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`, refused].filter(Boolean).join('; ');
           if (!top) break;
         } catch (err) { last = err.message; }
-        if (check || (goal > 0 ? Date.now() - RUN_STARTED > LANE_WATCH_MS : final)) break;
-        await new Promise((ok) => setTimeout(ok, SPEND_POLICY.lanePollMs));
+        if (check || (goal > 0 ? watched() : final)) break;
+        if (goal > 0 && two) waiting(a, true);
+        await pause(SPEND_POLICY.lanePollMs);
       }
       const m = (x) => `${(x / 1e6).toFixed(2)}M`;
       if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, usual ${m(Math.max(usualLane(lanes.hours), sure))}, up to ${Math.round(patience(sure).budgetMs / 60_000)} min of patience a session` };
@@ -376,7 +466,7 @@ try {
     const askLast = async () => {
       if (check) return null;
       const soft = lastResortAvoid(j, Date.now(), SPEND_POLICY);
-      for (const m of noOpen) soft.add(m);
+      for (const m of shut) soft.add(m);
       for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
@@ -392,8 +482,8 @@ try {
       return null;
     };
     const pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
-    if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); continue; }
-    if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); waiting(a, true); continue; }
+    if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); await later(60_000); continue; }
+    if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); waiting(a, true); await later(0); continue; }
     const waited = lanes.since[a]; waiting(a, false);
     // How many turns of how much text: by the miner's offer, cautious without one.
     const load = pick.load ?? sessionLoad(null, about());
@@ -402,7 +492,7 @@ try {
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
     if (!pick.best && !due.overdue && !worthOpening({ gn: load.gn, escrow: sent, grown, openMilli: plan.openMilli, usual: usualLane(lanes.hours) })) {
       console.log(`${a}: free ${flop(free[a])} FLOP, not worth it: about ${(load.gn / 1e6).toFixed(1)}M G_n for ${Number(sent) / 1000} FLOP at ${pick.endpoint}; they stay for the next grant (${why.join('; ')}); nothing signed`);
-      continue;
+      await later(LOOK_AGAIN_MS); continue;
     }
     const cost = pick.via === 'force' ? plain : plan;
     console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(cost.openMilli) / 1000}, reserve ${Number(cost.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
@@ -411,57 +501,90 @@ try {
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
     const promptPath = path.join(DATA, 'data/local', `auto-spend-prompt-${a}.txt`);
     fs.writeFileSync(promptPath, buildPrompt(j));
-    await readMore(load.tokens + 2 * load.growTokens);
-    if (windowSeconds() < SHORTEST_SESSION_S) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); break; }
-    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    const shelf = shelfOf(WORK, a); const need = load.tokens + 2 * load.growTokens;
+    // Enough may come in with what the run is reading anyway.
+    const enough = () => work.waiting() + shelf.waiting() >= need;
+    if (!enough()) { let over = false; readMore(need).then(() => { over = true; }); for (const until = Date.now() + FETCH_MS; !over && !enough() && Date.now() < until;) await pause(2_000); }
+    // As much as its turns can hold: a channel may take more than the list promised.
+    const lying = stock(work, shelf, Math.max(need, Math.round(1.2 * load.turns * load.growTokens)));
+    console.log(`${a}: about ${Math.round(lying / 1000)}k tokens on its shelf, ${Math.round(work.waiting() / 1000)}k in the store`);
+    // A session costs the same whatever it reads. An overdue grant needs its settle, texts or not.
+    if (lying < need / 3 && !due.overdue) { console.log(`${a}: too little unread text for a session of ${Math.round(load.tokens / 1000)}k tokens; more comes in by the hour; nothing signed`); await later(LOOK_AGAIN_MS); continue; }
+    if (opening) { console.log(`${a}: looks again once the session beside it has its first answer`); if (waited) waiting(a, true, waited); await opening.answered; queue.unshift(a); continue; }
+    // The looks and the fetch took their time: what is left must still be worth an open.
+    if (windowSeconds() < SHORTEST_SESSION_S || runLeft() < least - 10 * 60_000) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); continue; }
+    holdLock();
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];
     const began = Date.now(); const limitMs = sessionLimitMs();
-    const r = spawnSync(process.execPath, [
+    const mine = {}; mine.answered = new Promise((ok) => { mine.end = () => { if (opening === mine) opening = null; ok(); }; });
+    const late = setTimeout(mine.end, OPENING_MS); opening = mine; doing.set(a, 'session');
+    const r = await runBeside([
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
-      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--max-turns', String(load.turns),
+      '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--shelf', '--max-turns', String(load.turns),
       '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--plan-gn', String(load.gn), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
-    ], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: limitMs, maxBuffer: 16 * 1024 * 1024 });
+    ], { timeout: limitMs, hear: (said) => { if (/ turn 0: \d+ G_n/.test(said)) mine.end(); } });
+    doing.set(a, 'looking'); clearTimeout(late); mine.end();
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
     // The whole output, for diagnosis (the console line below keeps only a filtered tail).
     try { fs.appendFileSync(path.join(HERE, 'direct-session-full.log'), `=== ${new Date().toISOString()} ${a} exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n${out.join('\n')}\n`); } catch { /* diagnosis only */ }
-    if (r.status === null) {
-      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs });
+    // Ended here, or broken off by a fault of its own: either way it may have left no result.
+    if (r.status !== 0) {
+      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs, status: r.status });
       // Its settle may still land (2026-12-26 20:48 UTC, 0x582ee3f5: eleven minutes later): with the
       // channel's id in the row the next runs see that, or refund it after its window. A session ended
       // before it could say its channel is searched for on chain (channel-opened.mjs), and the row is
-      // written before Windows ends this task, found or not.
-      const said = openedId(out.join('\n'));
-      if (row && said) row.channelId = said;
-      else if (row) {
-        const f = spawnSync(process.execPath, ['channel-opened.mjs', '--agent', a, '--miner', pick.miner, '--since', new Date(began - 60_000).toISOString()], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: Math.min(8 * 60_000, Math.max(60_000, runLeft() + 60_000)) });
-        const id = /CHANNEL (0x[0-9a-f]{64})/i.exec(f.stdout ?? '')?.[1];
-        if (id) row.channelId = id.toLowerCase();
-      }
-      if (row) { fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed${row.channelId ? ` (channel ${row.channelId})` : ' (channel not found)'}`); }
+      // written before Windows ends this task. When the chain cannot be asked, its start stays open (askAgain).
+      if (row) row.channelId = openedId(out.join('\n')) ?? await openedOnChain(a, pick.miner, began);
+      if (row && (row.channelId !== undefined || !askAgain(a, journal().filter((e) => e.agent === a).at(-1).at))) { row.channelId ??= null; fs.appendFileSync(journalPath, `${JSON.stringify(row)}\n`); console.log(`${a}: ${row.error}; journaled as failed${row.channelId ? ` (channel ${row.channelId})` : ' (channel not found)'}`); }
     }
     const tail = out.filter((l) => /settled|FAILED|causes|channel|free|minerPaid|channelId|settleTx|below|nothing signed| turns, |aggregateGn/.test(l)).slice(0, 14);
     console.log(`${a}: direct-session exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n  ${tail.join('\n  ')}`);
-    // One agent at a time: after anything but a settle the other agent waits for the next run,
-    // so a path that just broke costs one open fee, not two.
     if (r.status !== 0) {
       // Nothing was submitted, nothing was paid: another miner is asked at once (the same one again when
-      // the crowded chain, not the miner, was the reason).
-      if (nothingSubmitted(journal(), a, began) && (again[a] ?? 0) < 2) {
+      // the crowded chain, not the miner, was the reason). Not even a row: the fees had risen since the look, or the node was away.
+      const signedNothing = r.status === 1 && !journal().some((e) => e.agent === a && Date.parse(e.at) >= began);
+      if (signedNothing && waited) waiting(a, true, waited);
+      if ((signedNothing || nothingSubmitted(journal(), a, began)) && (again[a] ?? 0) < 2) {
         again[a] = (again[a] ?? 0) + 1;
         // Full on chain: the wait for a good lane goes on, with the time it has taken so far.
         if (/no room on chain/.test(out.join(' '))) { full.set(pick.miner, Date.now()); waiting(a, true, waited); }
-        else if (!/was not included/.test(`${r.stdout ?? ''}`)) noOpen.add(pick.miner);
+        else if (!signedNothing && !/was not included/.test(`${r.stdout ?? ''}`)) noOpen.set(pick.miner, Date.now());
         queue.unshift(a); continue;
       }
-      exit = 2; break;
+      // What it locked comes back for a fee: the next session leaves that much (refundHold).
+      const stuck = journal().filter((e) => e.agent === a).at(-1);
+      if (stuck?.event === 'failed' && stuck.channelId && Date.parse(stuck.at) >= began) (due4refund[a] ??= []).push(stuck.maxFlop);
+      // The gate rests this agent for a while (failPauseMs): the lane goes on after that, or the next run does.
+      exit = 2; again[a] = 0; await later(SPEND_POLICY.failPauseMs + 30_000); continue;
     }
     ran[a] = (ran[a] ?? 0) + 1;
     if (ran[a] < SPEND_POLICY.maxSessionsPerRun) queue.unshift(a);
+  } };
+  /** One agent's lane. What breaks in it (the node does not answer) leaves the other one's session alone. */
+  const besideTheOther = async (a) => {
+    for (let faults = 1; ; faults++) {
+      try { await lane([a]); break; } catch (err) { console.log(`${a}: lane stopped: ${err.message}`); exit = 2; }
+      if (faults === 5 || !(await stay(a, LOOK_AGAIN_MS))) break;
+    }
+    doing.set(a, 'over');
+  };
+  // An agent whose grant has no paid settle yet goes first (spend-lib agentOrder), an overdue one before all.
+  const order = agentOrder(agents, claimState(), journal());
+  if (check) await lane(order);
+  else {
+    // What fails outside a lane (a connection given up already, a log nobody takes any more) must not take this run from its sessions.
+    for (const s of [process.stdout, process.stderr]) s.on('error', () => {});
+    for (const what of ['unhandledRejection', 'uncaughtException']) process.on(what, (err) => console.log(`${what}: ${err?.message ?? err}`));
+    keepReading();
+    if (order.length > 1) { for (const a of order) doing.set(a, 'looking'); await Promise.all(order.map(besideTheOther)); } else await lane(order);
+    // With nothing to spend a run is for the store.
+    while (fetching && Date.now() - RUN_STARTED < LANE_WATCH_MS) await Promise.race([fetching, pause(5_000)]);
   }
 } catch (err) {
   console.log(`auto-spend stopped: ${err.message}`); exit = 2;
 } finally {
-  fs.rmSync(lockFile, { force: true });
+  // A scanner may hold it for a moment; the next run sees that nobody else does.
+  try { if (Object.keys(open).length && !check) fs.writeFileSync(lockFile, JSON.stringify({ open })); else if (!check) fs.rmSync(lockFile, { force: true }); } catch { /* stays */ }
 }
 process.exit(exit);

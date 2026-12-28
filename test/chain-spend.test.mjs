@@ -516,6 +516,9 @@ test('killedSessionRow: a killed session after its start becomes a failure the g
   assert.equal(killedSessionRow([start], 'scout', { miner: 'M', maxFlop: 1n, ms: 1 }, now), null, 'other agent');
   assert.equal(avoidMiners([start, row], now).has('M'), true);
   assert.equal(spendGate([start, row], 'scribe', now).ok, false, 'pause after the failure');
+  // One that broke off by a fault of its own says nothing about the miner; the gate counts it all the same (2026-12-28).
+  const own = killedSessionRow([start], 'scribe', { miner: 'M', maxFlop: 2000000000000000000n, ms: 35 * 60_000, status: 1 }, now);
+  assert.match(own.error, /broke off without a result \(exit 1\)/); assert.equal(avoidMiners([start, own], now).has('M'), false); assert.equal(spendGate([start, own], 'scribe', now).ok, false);
 });
 
 test('forced settlements (2026-12-14): posted, not paid; the miner is avoided and failures still count', () => {

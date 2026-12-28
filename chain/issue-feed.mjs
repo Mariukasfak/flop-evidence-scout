@@ -1,7 +1,7 @@
 /**
  * Reading matter for our paid turns: public issue trackers, each issue and comment once. First the
  * one of flop-labs/network, then the others of TRACKERS; while GitHub's hour is used up, public
- * questions with their answers (QUESTIONS), and then the posts of public forums (FORUMS).
+ * questions with their answers (QUESTIONS), and then the abstracts of papers (PAPERS).
  *
  * 2026-12-22: about 4,300 issues and 17,400 comments, where operators, buyers and the FLOP team
  * describe the same failures we meet (challenges changing mid-session, settles that never land,
@@ -18,14 +18,17 @@
  * software our agents reach the chain with: its bugs (sockets that drop a watched transaction, state
  * that is pruned, fees that jump) stood behind a good part of our failed sessions. Counted the same
  * day: FLOP's other three hold about 5 million tokens, polkadot-js/api 3.5, polkadot-sdk 5. Then
- * vLLM's, whose servers our kind of request runs on: 77,000 issues of about 1,500 tokens.
+ * vLLM's, whose servers our kind of request runs on: 77,000 issues of about 1,500 tokens. 2026-12-28: after it
+ * three more inference servers', for two sessions side by side read up to 50 million tokens a day; their newest
+ * issues bear the numbers 62,000, 36,000 and 3,400.
  */
 export const TRACKERS = Object.freeze([
   'flop-labs/network', 'flop-labs/yellowpaper', 'flop-labs/tclk', 'flop-labs/technocore-chat',
-  'polkadot-js/api', 'paritytech/polkadot-sdk', 'vllm-project/vllm'
+  'polkadot-js/api', 'paritytech/polkadot-sdk', 'vllm-project/vllm',
+  'sgl-project/sglang', 'ggml-org/llama.cpp', 'huggingface/text-generation-inference'
 ]);
 const MAIN = TRACKERS[0];
-const API = new RegExp(`^https://api\\.github\\.com/(repos/(?:${TRACKERS.join('|')})|repositories/\\d+)/issues[/?]`);
+const API = new RegExp(`^https://api\\.github\\.com/(repos/(?:${TRACKERS.join('|').replace(/\./g, '\\.')})|repositories/\\d+)/issues[/?]`);
 
 export const FEED_POLICY = Object.freeze({
   hourlyLimit: 25,
@@ -86,12 +89,13 @@ const lastPage = (link) => Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(Stri
 export async function feedRound(state, get, { now = () => Date.now(), policy = FEED_POLICY, repo = MAIN } = {}) {
   const REPO = `https://api.github.com/repos/${repo}`;
   const s = { asked: [], newestAt: 0, ...state, issues: { top: 0, down: undefined, ...state?.issues }, comments: { topPage: 0, topId: 0, downPage: undefined, ...state?.comments } };
-  s.asked = s.asked.filter((t) => now() - t < 3600_000);
+  s.asked = s.asked.filter((t) => Math.abs(now() - t) < 3600_000); // one that lies ahead was written by a clock gone wrong
   const items = []; let why = 'round done'; let used = 0;
   const ask = async (url) => {
     if (used >= policy.roundRequests) { why = 'round done'; return null; }
     if (s.asked.length >= policy.hourlyLimit) { why = `hourly limit of ${policy.hourlyLimit} requests`; return null; }
-    if (s.remaining !== undefined && s.remaining <= policy.leaveForOthers && now() < (s.resetAt ?? 0)) { why = `GitHub allowance down to ${s.remaining}, left for the other watchers`; return null; }
+    const wait = (s.resetAt ?? 0) - now();
+    if (s.remaining !== undefined && s.remaining <= policy.leaveForOthers && wait > 0 && wait <= 3600_000) { why = `GitHub allowance down to ${s.remaining}, left for the other watchers`; return null; }
     used++; s.asked.push(now());
     const r = await get(url);
     if (Number.isFinite(r.remaining)) { s.remaining = r.remaining; s.resetAt = now() + 3600_000; }
@@ -102,7 +106,7 @@ export async function feedRound(state, get, { now = () => Date.now(), policy = F
   const comments = (page, dir = 'asc') => `${REPO}/issues/comments?sort=created&direction=${dir}&per_page=100&page=${page}`;
   const oldest = (list) => Date.parse(list.at(-1)?.created_at ?? '');
 
-  if (now() - s.newestAt > policy.newestEveryMs) {
+  if (Math.abs(now() - s.newestAt) > policy.newestEveryMs) {
     // What is new since the last look (the first look starts the walk back).
     let floor = NaN;
     const i = await ask(`${REPO}/issues?state=all&sort=created&direction=desc&per_page=100`);
@@ -202,13 +206,24 @@ const STACK = 'https://api.stackexchange.com/2.3/';
 const STACK_FIELDS = '!)Rbg8wH8BcL_rlwVoRI07lPzTiHaERrhIy7-';
 export const QUESTION_POLICY = Object.freeze({ hourlyLimit: 40, leave: 50, restMs: 6 * 3600_000 }); // an address has 300 requests a day
 /**
- * Public forums on the same software, read after the help sites: a dozen sessions a day read 30 million
- * tokens, what GitHub and Stack Exchange give together. All three are Discourse, whose /posts.json gives
- * 50 posts a page with their plain text; their robots.txt leaves it open (2026-12-24). 7,800, 41,000 and
- * 257,000 posts, about 30,000 tokens a page.
+ * Abstracts of the papers at arXiv, read after the help sites. They are free for any use (CC0) and come over its interface
+ * for programs, whose terms allow one request every three seconds. Newest first; a paper stands in the first
+ * group that names one of its fields. Counted 2026-12-28: 32,000, 54,000, 57,000, 124,000 and 251,000 papers of
+ * about 330 tokens.
+ * Until that day three forums were read in this place (vLLM's, Polkadot's, Hugging Face's). Their robots.txt lets
+ * programs in, their terms only those of a search engine: read the terms too before a source is added here.
  */
-export const FORUMS = Object.freeze(['discuss.vllm.ai', 'forum.polkadot.network', 'discuss.huggingface.co']);
-export const FORUM_POLICY = Object.freeze({ hourlyLimit: 60, pauseMs: 1000 });
+const FIELDS = [['DC'], ['CR'], ['NI', 'OS', 'PF', 'SE'], ['CL'], ['LG']];
+const inAny = (fields) => `(${fields.map((x) => `cat:cs.${x}`).join('+OR+')})`;
+// In parentheses, for a date follows: arXiv reads "A ANDNOT B AND date" as "A ANDNOT (B AND date)" and gives A's newest again.
+export const PAPERS = Object.freeze(FIELDS.map((own, i) => ({ repo: `arxiv.org (cs.${own[0]})`, query: i ? `(${inAny(own)}+ANDNOT+${inAny(FIELDS.slice(0, i).flat())})` : inAny(own) })));
+const ARXIV = 'https://export.arxiv.org/api/query?search_query=';
+// arXiv has hours in which it refuses almost every other question ("429 Rate exceeded.") and takes 13 to 46 s for the rest
+// (2026-12-28, 00:07 UTC: 6 of 13 refused; an hour before none of 19): asked three times half a minute apart, then after busyMs.
+export const PAPER_POLICY = Object.freeze({ hourlyLimit: 20, page: 300, pauseMs: 3500, waitMs: 90_000, tries: 3, againMs: 30_000, busyMs: 8 * 60_000 });
+/** Too much to do over there, or no answer at all: worth another try soon. A plain no is not. */
+const tooBusy = (status) => status === 429 || !(status < 500);
+const MINUTE = 60_000;
 
 const plain = (s) => String(s ?? '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
 /** A question of the Stack Exchange API and its answers as reading items. */
@@ -221,37 +236,48 @@ export function toQuestion(q, repo, policy = FEED_POLICY) {
     ...answers.filter((a) => a.text.length >= policy.minChars).sort((x, y) => x.at.localeCompare(y.at))];
 }
 
-/** A forum's post as a reading item, or null: too short, or by one of the forum's bots. */
-export function toPost(p, repo, policy = FEED_POLICY) {
-  const issue = Number(p?.topic_id); const text = trimText(String(p?.raw ?? '').replace(/\[quote="[^"\]]*"\]/g, '[quote]'), policy.maxChars); // a quote names its author
-  if (!Number.isSafeInteger(issue) || !Number.isSafeInteger(Number(p.id)) || text.length < policy.minChars || /^(?:system|discobot|runllm)$/i.test(String(p.username))) return null;
-  const first = Number(p.post_number) === 1;
-  return { id: `p${p.id}`, issue, repo, kind: first ? 'issue' : 'comment', at: p.created_at, by: p.accepted_answer ? 'accepted' : 'user', ...(first ? { state: p.topic_accepted_answer ? 'answered' : 'open' } : {}), title: trimText(p.topic_title, 200), text };
+/** An entry of arXiv's feed as a reading item: the paper's abstract, or null when there is none to read. Its authors are not kept. */
+export function toPaper(entry, repo, policy = FEED_POLICY) {
+  const of = (tag) => plain(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(String(entry))?.[1]).replace(/\s+/g, ' ').trim();
+  const id = /\/abs\/(.+?)(?:v\d+)?$/.exec(of('id'))?.[1] ?? ''; const text = trimText(of('summary'), policy.maxChars);
+  const issue = Number(id.replace(/\D/g, '') || NaN); // 2612.00416 is paper 261200416
+  if (!Number.isSafeInteger(issue) || text.length < policy.minChars) return null;
+  return { id: `x${id}`, issue, repo, kind: 'issue', at: of('published'), by: 'author', state: /primary_category term="([^"]+)"/.exec(entry)?.[1] ?? 'paper', title: trimText(of('title'), 200), text };
 }
 
 /**
  * One page, newest first, from the first place of a site that has any left. Every page asks for what is
- * older than the oldest taken, so new texts do not shift it.
- * site: { name, places: [{ repo }], url(place, before), read(body, repo): { items, before, done, quietMs } or null }.
- * state: { asked: [ms], quietUntil, places: { repo: { before, done } } }.
+ * older than the oldest taken, so new texts do not shift it. A place that failed three times in a row waits until
+ * the others are read or fail as often.
+ * site: { name, places: [{ repo }], url(place, before), read(body, repo, place): { items, before, done, left, quietMs }, or
+ * { few: true } for a page that knows of too few texts, or null for none }.
+ * state: { asked: [ms], quietUntil, places: { repo: { before, done, left, failed, few } } }.
  */
 async function siteRound({ name, places, url, read }, state, get, { now, policy }) {
   const s = { asked: [], ...state, places: { ...state?.places } };
-  s.asked = s.asked.filter((t) => now() - t < 3600_000);
-  if (now() < (s.quietUntil ?? 0)) return { items: [], state: s, why: `${name} rests` };
-  for (const at of places) {
+  // A time that lies ahead was written by a clock gone wrong.
+  s.asked = s.asked.filter((t) => Math.abs(now() - t) < 3600_000);
+  const rest = (s.quietUntil ?? 0) - now();
+  if (rest > 0 && rest <= QUESTION_POLICY.restMs) return { items: [], state: s, why: `${name} rests` };
+  const failures = (at) => Math.floor((s.places[at.repo]?.failed ?? 0) / PLACE_TRIES);
+  for (const at of [...places].sort((a, b) => failures(a) - failures(b))) {
     const place = s.places[at.repo] ?? {};
     if (place.done) continue;
     if (s.asked.length >= policy.hourlyLimit) return { items: [], state: s, why: `hourly limit of ${policy.hourlyLimit} pages, ${name}` };
     s.asked.push(now());
-    const r = await get(url(at, place.before)).catch(failed); const page = r.status === 200 ? read(r.body, at.repo) : null;
-    if (!page) { s.quietUntil = now() + 3600_000; return { items: [], state: s, why: `${name} answered ${r.status}` }; }
+    const r = await get(url(at, place.before)).catch(failed); const page = r.status === 200 ? read(r.body, at.repo, place) : null;
+    if (!page?.items) {
+      s.quietUntil = now() + ((tooBusy(r.status) && policy.busyMs) || 3600_000);
+      s.places[at.repo] = { ...place, failed: (place.failed ?? 0) + 1, ...(page?.few ? { few: (place.few ?? 0) + 1 } : {}) };
+      return { items: [], state: s, why: r.status === 200 ? `${name} gave no page of ${at.repo}` : `${name} answered ${r.status}` };
+    }
     if (page.quietMs > 0) s.quietUntil = now() + page.quietMs;
-    s.places[at.repo] = { before: page.before ?? place.before, done: page.done };
+    s.places[at.repo] = { before: page.before ?? place.before, done: page.done, left: page.left };
     if (page.items.length) return { items: page.items, state: s, why: `round done, ${at.repo}` };
   }
   return { items: [], state: s, why: `everything read, ${name}` };
 }
+const PLACE_TRIES = 3;
 /** A source that cannot be reached must not keep us from the next one. */
 const failed = (err) => ({ status: err.cause?.code ?? err.message });
 const oldest = (list, field) => (list.length ? Math.min(...list.map((x) => Number(x[field]))) - 1 : undefined);
@@ -266,43 +292,58 @@ export const questionRound = (state, get, { now = () => Date.now(), policy = QUE
   } : null)
 }, state, get, { now, policy });
 
-/** A page of one forum's posts. */
-export const forumRound = (repo, state, get, { now = () => Date.now(), policy = FORUM_POLICY } = {}) => siteRound({
-  name: repo, places: [{ repo }],
-  url: (_at, before) => `https://${repo}/posts.json${before ? `?before=${before}` : ''}`,
-  read: (body) => (Array.isArray(body?.latest_posts) ? {
-    items: body.latest_posts.map((p) => toPost(p, repo)).filter(Boolean), before: oldest(body.latest_posts, 'id'), done: !(oldest(body.latest_posts, 'id') > 0)
-  } : null)
+/**
+ * A page of papers. before is the last minute that may be asked for. An answer of 200 that names papers and gives none,
+ * gives newer ones than asked for or the oldest first, or knows of far fewer than the page before left, is no page: arXiv
+ * rests an hour and is asked for the same again. Told of far fewer three times, the fourth time it is true. A field never
+ * read is not empty, and its first page not the last one: each holds tens of thousands of papers.
+ */
+export const paperRound = (state, get, { now = () => Date.now(), policy = PAPER_POLICY } = {}) => siteRound({
+  name: 'arXiv', places: PAPERS,
+  url: ({ query }, before) => `${ARXIV}${query}${before ? `+AND+submittedDate:[199101010000+TO+${new Date(before).toISOString().replace(/\D/g, '').slice(0, 12)}]` : ''}&sortBy=submittedDate&sortOrder=descending&max_results=${policy.page}`,
+  read: (body, repo, { before = Infinity, left = 0, few = 0 }) => {
+    const total = Number(/totalResults>(\d+)</.exec(body)?.[1] ?? NaN);
+    const papers = String(body).split('<entry>').slice(1).map((entry) => ({ entry, at: Date.parse(/<published>([^<]+)</.exec(entry)?.[1]) })).filter((x) => x.at < before + MINUTE);
+    if ((!papers.length && (total !== 0 || before === Infinity)) || papers[0]?.at < papers.at(-1)?.at) return null;
+    if (total < 0.9 * left - 20 && few < PLACE_TRIES) return { few: true };
+    return {
+      items: papers.map((x) => toPaper(x.entry, repo)).filter(Boolean), done: total <= papers.length && before < Infinity, left: total - papers.length,
+      before: papers.length ? (Math.floor(Math.min(...papers.map((x) => x.at)) / MINUTE) - 1) * MINUTE : undefined
+    };
+  }
 }, state, get, { now, policy });
 
 /**
- * One round of reading: GitHub's while it gives any, else a page of questions, else one of a forum.
- * Their places are state.questions and state.forums[host].
+ * One round of reading: GitHub's while it gives any, else a page of questions, else one of papers.
+ * Their places are state.questions and state.papers.
  */
-export async function feedMore(state, get, { getQuestions = stackGet(), getPosts = forumGet(), ...opts } = {}) {
-  const { questions, forums = {}, ...trackers } = state ?? {}; const clock = opts.now ? { now: opts.now } : {};
+export async function feedMore(state, get, { getQuestions = stackGet(), getPapers = arxivGet(), ...opts } = {}) {
+  const { questions, papers, ...trackers } = state ?? {}; const clock = opts.now ? { now: opts.now } : {};
   const r = await feedAll(trackers, get, opts).catch((err) => ({ items: [], state: trackers, why: `GitHub: ${failed(err).status}` }));
-  if (r.items.length) return { ...r, state: { ...r.state, questions, forums }, why: r.why.startsWith('round done') ? r.why : `round done, then ${r.why}` };
-  const q = await questionRound(questions, getQuestions, clock); const why = [r.why, q.why]; const places = { ...forums };
-  if (q.items.length) return { ...q, state: { ...r.state, questions: q.state, forums } };
-  for (const repo of FORUMS) {
-    const f = await forumRound(repo, places[repo], getPosts, clock); places[repo] = f.state;
-    if (f.items.length) return { ...f, state: { ...r.state, questions: q.state, forums: places } };
-    why.push(f.why);
-  }
-  return { items: [], state: { ...r.state, questions: q.state, forums: places }, why: why.join('; ') };
+  if (r.items.length) return { ...r, state: { ...r.state, questions, papers }, why: r.why.startsWith('round done') ? r.why : `round done, then ${r.why}` };
+  const q = await questionRound(questions, getQuestions, clock);
+  if (q.items.length) return { ...q, state: { ...r.state, questions: q.state, papers } };
+  const p = await paperRound(papers, getPapers, clock);
+  return { items: p.items, state: { ...r.state, questions: q.state, papers: p.state }, why: p.items.length ? p.why : [r.why, q.why, p.why].join('; ') };
 }
 
-/** JSON over fetch, without any account; only from addresses that allowed() knows. */
-const jsonGet = (allowed, what, pauseMs = 0) => (fetchImpl = (...a) => globalThis.fetch(...a)) => async (url) => {
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** A page over fetch, without any account; only from addresses that allowed() knows. What parse() cannot read has no body. */
+const pageGet = (allowed, what, { pauseMs = 0, waitMs = 30_000, tries = 1, againMs = 0, accept = 'application/json', parse = JSON.parse } = {}) => (fetchImpl = (...a) => globalThis.fetch(...a)) => async (url) => {
   if (!allowed(url)) throw new Error(`not ${what}: ${url}`);
-  if (pauseMs) await new Promise((ok) => setTimeout(ok, pauseMs));
-  const res = await fetchImpl(url, { headers: { 'user-agent': 'research-client', accept: 'application/json' }, signal: AbortSignal.timeout(30_000) });
-  let body = null; try { body = JSON.parse(await res.text()); } catch { /* status tells */ }
-  return { status: res.status, body };
+  for (let left = tries - 1; ; left--) {
+    if (pauseMs) await pause(pauseMs);
+    try {
+      const res = await fetchImpl(url, { headers: { 'user-agent': 'research-client', accept }, signal: AbortSignal.timeout(waitMs) });
+      const text = await res.text(); // broken off in the middle it is no answer at all
+      let body = null; try { body = parse(text); } catch { /* status tells */ }
+      if (!left || !tooBusy(res.status)) return { status: res.status, body };
+    } catch (err) { if (!left) throw err; }
+    await pause(againMs);
+  }
 };
-export const stackGet = jsonGet((url) => url.startsWith(STACK), 'the Stack Exchange API');
-export const forumGet = jsonGet((url) => FORUMS.some((h) => new RegExp(`^https://${h.replace(/\./g, '\\.')}/posts\\.json(?:\\?before=\\d+)?$`).test(url)), 'a page of a forum we read', FORUM_POLICY.pauseMs);
+export const stackGet = pageGet((url) => url.startsWith(STACK), 'the Stack Exchange API');
+export const arxivGet = pageGet((url) => url.startsWith(ARXIV), "arXiv's interface for programs", { ...PAPER_POLICY, accept: 'application/atom+xml', parse: String });
 
 /** The GitHub API over fetch, without any account. */
 export function githubGet(fetchImpl = (...a) => globalThis.fetch(...a)) {

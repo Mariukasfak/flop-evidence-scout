@@ -14,7 +14,7 @@
  * waiting 30-37 min for the refund window; the escrow stays locked until auto-spend refunds it.
  * --check stops after the genesis and balance check: nothing is signed.
  * --max-turns N (default 1) opens the channel for N turns and --work fills them with unread public
- * text (work-queue.mjs), the first one included; --prompt is used when nothing unread is left. The
+ * text (work-queue.mjs), the first one included, --shelf with that on the agent's own shelf; --prompt is used when nothing unread is left. The
  * session then takes most of its window for the one open fee (multi-turn.mjs). --first-tokens and
  * --turn-tokens (1,000-38,000) say how much text the first and each later turn carries, --window N
  * after how many blocks we mean to be done when an offer keeps the channel open for longer, and
@@ -48,7 +48,7 @@ import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-fin
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
 import { tuneRuntime, closeDelivery, quickSigner } from './session-runtime.mjs';
 import { installExtraTurns, runExtraTurns, pauseMs, TURN_POLICY } from './multi-turn.mjs';
-import { workQueue } from './work-queue.mjs';
+import { workQueue, shelfOf } from './work-queue.mjs';
 import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
 
 const args = process.argv.slice(2);
@@ -86,7 +86,8 @@ if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must 
 const planGn = opt('plan-gn') === undefined ? undefined : Number(opt('plan-gn'));
 if (planGn !== undefined && !(Number.isSafeInteger(planGn) && planGn > 0)) { console.log('--plan-gn must be a positive whole number'); process.exit(1); }
 const endsAt = timeLimit === null ? null : Date.now() + (timeLimit - process.uptime()) * 1000;
-const queue = args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
+// --shelf: the run filled this agent's shelf. A run from before 2026-12-28 says --work only and fills none.
+const queue = args.includes('--shelf') ? shelfOf(path.join(DATA, 'data/local/work'), agent, { log: say }) : args.includes('--work') ? workQueue(path.join(DATA, 'data/local/work'), { log: say }) : null;
 const firstJob = queue?.next({ tokens: firstTokens }) ?? null;
 const prompt = firstJob?.prompt ?? (promptFile ? fs.readFileSync(promptFile, 'utf8') : opt('prompt', 'In one sentence, what does a compute channel settle on the FLOP network?'));
 if (!prompt.trim()) { console.log('empty prompt'); process.exit(1); }
@@ -130,8 +131,9 @@ let feeMult = null;
 try { feeMult = Number((await api.query.transactionPayment.nextFeeMultiplier()).toBigInt() / 10n ** 12n) / 1e6; } catch { /* stays unknown */ }
 if (maxFeeMult !== undefined && !(feeMult !== null && feeMult <= maxFeeMult)) { console.log(`chain fee multiplier ${feeMult ?? 'unknown'} is above the allowed ${maxFeeMult}: nothing signed`); await api.disconnect(); process.exit(1); }
 if (args.includes('--check')) { console.log('check only: nothing signed'); await api.disconnect(); process.exit(0); }
-log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
+// The log first: a session cut off right after its start row must not be taken for the one before it.
 try { fs.writeFileSync(sessionLog, `${new Date().toISOString()} ${agent} at ${endpoint}\n`); } catch { /* only for looking */ }
+log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, freeBefore: before.toString(), feeMult });
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
 const turns = []; let ended = null; let firstDone = false; let rate = null; // G_n a block the channel may settle

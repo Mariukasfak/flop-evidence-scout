@@ -67,8 +67,8 @@ export const SPEND_POLICY = Object.freeze({
   farMilli: 30_000n,
   maxSessionsPerRun: 8,
   // 2026-12-22: a session carries many turns and stays open for most of its 1,200 blocks
-  // (multi-turn.mjs), for one open fee and about an hour of the one lane both agents share, so the
-  // hours left before the next claim bound the number of sessions too. auto-spend puts in what its
+  // (multi-turn.mjs), for one open fee and about an hour of the lane its agent has (both shared one until
+  // 2026-12-28), so the hours left before the next claim bound the number of sessions too. auto-spend puts in what its
   // run allows (runTimes), here and in inflightMs.
   sessionLaneMs: 65 * 60_000,
   refillEveryMs: 24 * 3600_000,
@@ -745,13 +745,14 @@ export const openedId = (printed) => /channel (0x[0-9a-f]{64}) is on the chain/i
  * The journal row for a direct session that auto-spend had to kill (spawnSync timeout): the
  * session wrote 'start' but never its result, so without this row the gate forgot the failure
  * and the miner was not avoided (2026-12-13 12:28 UTC: Scribe on edge-10 hung 35 min; its
- * channel was acked but never attested, refunded by timeout). null when a result exists.
+ * channel was acked but never attested, refunded by timeout). null when a result exists. status: the
+ * exit code of one that broke off by itself.
  */
-export function killedSessionRow(journal, agent, { miner, maxFlop, ms }, now = Date.now()) {
+export function killedSessionRow(journal, agent, { miner, maxFlop, ms, status = null }, now = Date.now()) {
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event !== 'start') return null;
-  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: `direct-session killed after ${Math.round(ms / 60_000)} min without a result`, channelId: null, freeAfter: null };
+  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: status === null ? `direct-session killed after ${Math.round(ms / 60_000)} min without a result` : `direct-session broke off without a result (exit ${status})`, channelId: null, freeAfter: null };
 }
 
 /**
@@ -766,12 +767,12 @@ export function cutOffRow(journal, agent, { olderMs, said }, now = Date.now()) {
 
 /**
  * A failure that says nothing about the miner a session on its signed offer would meet: the outcome
- * of our own open was lost on the way, the RPC node's socket dropped, or a force open was not
- * acknowledged (an offer needs no acknowledgement). 2026-12-21..23: 14 of 32 failures were of this
+ * of our own open was lost on the way, the RPC node's socket dropped, our program broke off, or a force
+ * open was not acknowledged (an offer needs no acknowledgement). 2026-12-21..23: 14 of 32 failures were of this
  * kind and kept six miners out for a day each, edge-11 among them, one of the two best lanes then.
  * 2026-12-26 18:03 UTC: so is "opened channel missing from finalized state", a node that lagged.
  */
-export const notTheMiner = (e) => /open (?:submission )?outcome unknown|miner acknowledgement timed out|WebSocket is not connected|was cut off with its run/.test(String(e?.error))
+export const notTheMiner = (e) => /open (?:submission )?outcome unknown|miner acknowledgement timed out|WebSocket is not connected|was cut off with its run|broke off without a result/.test(String(e?.error))
   || /^(?:disconnected from wss?:|opened channel missing from finalized state)/.test(String(e?.causes?.[0]));
 
 /**
@@ -1059,7 +1060,7 @@ export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
  * 115. Taking the first is right only when the second lets us wait longer than about a session, so the
  * budget is then patienceShare of one. Not in the last hours before the claim: what settles by then
  * comes back twice.
- * free: planck of the agents whose balance is known; since: when this wait began.
+ * free: planck of the agents that share these hours (side by side: the one agent); since: when this wait began.
  */
 export function lanePatience({ claimState, agent, free, plan, usual, since = null, now = Date.now() }, policy = SPEND_POLICY) {
   const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
