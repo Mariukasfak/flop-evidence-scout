@@ -142,7 +142,7 @@ log({ event: 'start', chain: chainInfo.chain, genesis: chainInfo.genesisHash, fr
 
 // Every verified turn, for the journal: its G_n and how many notes its answer held.
 const turns = []; let ended = null; let firstDone = false; let rate = null; // G_n a block the channel may settle
-let close = null; // blocks: handed (the settlement given to the miner), covered (the allowance holds the work), settled
+let close = closeShare === null ? null : { share: closeShare }; // the part of the window kept for it; blocks: handed (the settlement given to the miner), covered (the allowance holds the work), settled
 const turnFields = () => (turns.length ? { turns: turns.length, ...(rate ? { rate } : {}), ...(close ? { close } : {}), turnGn: turns.map((t) => t.gn), turnSeconds: turns.map((t) => t.seconds), notes: turns.reduce((n, t) => n + t.notes, 0), ...(ended ? { turnsEnded: ended } : {}) } : {});
 // The finalized head before signing: where a lost settle outcome is looked up (settle-find.mjs).
 let startBlock = null; let quick = null;
@@ -177,7 +177,7 @@ try {
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
     maxTurns, log: say, notTaken: () => quick?.dead ?? null, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
-    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = { ...blocks, ...(closeShare === null ? {} : { share: closeShare }) }; }
+    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = { ...close, ...blocks }; }
   });
   // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
   quick = quickSigner(api, signer, { era: 2 * CALL_LIFE, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
@@ -229,8 +229,8 @@ try {
   log(out);
   console.log(JSON.stringify(out, jsonSafe, 2));
 } catch (thrown) {
-  // An open that was not included in its short life never will be: no channel, no fee.
-  const late = quick?.dead && /open (?:submission )?outcome unknown/.test(thrown.message);
+  // An open that was not included in its short life never will be: no channel, no fee. One that every node refused may still have some of that life left.
+  const late = quick?.dead && /open (?:submission )?outcome unknown/.test(thrown.message) && (!quick.dead.refused || await quick.gone());
   const err = late ? new Error(`the opening was not included before block ${quick.dead.death} and no longer can be. No channel was submitted`) : thrown;
   exit = 2;
   const after = await free().catch(() => null);

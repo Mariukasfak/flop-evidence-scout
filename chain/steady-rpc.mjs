@@ -179,7 +179,8 @@ export class SteadyHttpProvider {
           break;
         }
         if (err.code === 1013) break; // already in the pool
-        if (unsure && (err.code === 1012 || err.code === 1010)) break; // an earlier copy arrived: the blocks decide
+        // An earlier copy arrived: the blocks decide. After a refusal only the word that the call's number is used says that.
+        if ((unsure && (err.code === 1012 || err.code === 1010)) || (refusal && err.code === 1010 && /outdated/i.test(err.message))) break;
         throw err;
       }
     }

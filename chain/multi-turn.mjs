@@ -131,7 +131,7 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
  */
 export function sessionLoad(m, { blockSeconds = null, seconds = null, early = false } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
-  const soon = early && num(m?.session_gflops) !== null && !(num(m?.places) >= policy.crowd) && !(num(m?.cap_gflops) < 2 * num(m.session_gflops));
+  const soon = early && num(m?.session_gflops) !== null && num(m.places) !== null && num(m.places) < policy.crowd && !(num(m.cap_gflops) < 2 * num(m.session_gflops));
   const turns = Math.min(soon ? policy.earlyTurns : policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
   const speed = num(blockSeconds) ?? policy.slowBlock;
   const window = Math.floor(num(m?.maxDurationBlocks) ?? policy.minWindow);
@@ -277,7 +277,7 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     } catch (err) {
       const same = session.turnsVerified() === turns; const fault = same ? turnFault(err) : null; const took = (now() - began) / 1000;
       // Refused ahead of the allowance: for that alone, unless it names the question's length. Taken for it wrongly, a refusal costs one wait; the other way round, the session.
-      const said = String(err.message); const early = fault ? faults > 0 || (fault === 'size' && !/context|length|token|prompt|payload|entity/i.test(said)) : /\/session\/turn → 4\d\d\b/.test(said);
+      const said = String(err.message); const early = fault ? faults > 0 || (fault === 'size' && (/allowance|ahead|cover|elapsed/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
       if (!paced && same && v.ahead > 0 && early) {
         paced = true; faults = 0; work.release(job, err.message, false);
         log(`turn ${turns} failed ${v.ahead} blocks ahead of the allowance: ${String(err.message).slice(0, 200)}; from here on each waits for it`);

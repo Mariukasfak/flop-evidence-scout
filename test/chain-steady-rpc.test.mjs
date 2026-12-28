@@ -99,6 +99,10 @@ test('a node a block behind the one a call was signed on refuses it; the same by
   const room = fakeNode({ onSubmit: (i) => (i < 4 ? full : { result: '0xhash' }), includeAt: 15 }); assert.deepEqual(await watch(make(room)), [{ finalized: '0xh15' }]); assert.deepEqual([room.submitted.length, new Set(room.submitted).size], [4, 1]);
   const packed = fakeNode({ onSubmit: () => full }); await assert.rejects(watch(make(packed)), (e) => isFull(e) && isRefused(e) && !isHeld(e) && !isBehind(e) && /because of the limit/.test(e.message)); assert.equal(packed.submitted.length, 6);
   for (const m of ['1010: Invalid Transaction: Inability to pay some fees', '1012: Transaction is temporarily banned', '1013: Transaction is already imported', '10160: x']) assert.equal(isRefused(new Error(m)), false, m);
+  // After a refusal a node says that the call's number is used: a copy went in after all, and the blocks tell where. Without a refusal before, or for another fault, it ends the call.
+  const old = { error: { code: 1010, message: 'Invalid Transaction', data: 'Transaction is outdated' } }; const poor = { error: { code: 1010, message: 'Invalid Transaction', data: 'Inability to pay some fees (e.g. account balance too low)' } };
+  const after = fakeNode({ onSubmit: (i) => (i < 2 ? full : old), includeAt: 14 }); assert.deepEqual(await watch(make(after)), [{ finalized: '0xh14' }]); assert.equal(after.submitted.length, 2);
+  for (const [list, why] of [[[old], /outdated/], [[full, poor], /Inability to pay/]]) { const m = fakeNode({ onSubmit: (i) => list[Math.min(i, list.length) - 1] }); await assert.rejects(watch(make(m)), why); assert.equal(m.submitted.length, list.length); }
 });
 
 test('a transaction nobody includes is handed over again', async () => {

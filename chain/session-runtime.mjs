@@ -247,6 +247,11 @@ export async function signingBlock(api, { looks = 3, maxLag = 5, back = 0 } = {}
  */
 export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
   let missed = 0;
+  /** Of a call that was good until death: null while the finalized chain is not past that, then whether its number was used. */
+  const used = async ({ death, nonce }) => {
+    const head = await api.rpc.chain.getFinalizedHead(); if ((await api.rpc.chain.getHeader(head)).number.toNumber() < death) return null;
+    return (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
+  };
   const prepare = async (tx) => {
     // The top moves with a runtime's weights: after sameTip calls that were not taken the next offers twice as much.
     const last = prepare.dead;
@@ -267,10 +272,8 @@ export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, ev
         while (!over) {
           await sleep(everyMs);
           try {
-            const head = await api.rpc.chain.getFinalizedHead();
-            if (over || (await api.rpc.chain.getHeader(head)).number.toNumber() < death) continue;
-            const used = (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
-            if (over || used) return; // included: the watch above brings its outcome
+            const taken = await used({ death, nonce }); if (!over && taken === null) continue;
+            if (over || taken) return; // included: the watch above brings its outcome
             over = true; missed++; prepare.dead = { death, tip, nonce };
             report({ status: { isInvalid: true, type: 'Invalid' }, txHash: tx.hash });
             // Else the provider reads every block for it as long as the session lasts, one search beside the other.
@@ -284,6 +287,12 @@ export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, ev
     return tx;
   };
   prepare.dead = null;
+  /** Is the last call, which every node refused, in no block either? true once its life is over and its number unused; false when that was used, or the chain did not say so in time. */
+  prepare.gone = async (waitMs = 4 * 60_000) => {
+    const call = prepare.dead;
+    for (let i = 0; i * everyMs < waitMs; i++) { try { const taken = await used(call); if (taken !== null) return !taken; } catch { /* asked again */ } await sleep(everyMs); }
+    return false;
+  };
   return prepare;
 }
 

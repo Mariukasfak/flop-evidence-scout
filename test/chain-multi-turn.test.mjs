@@ -49,7 +49,7 @@ test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves
   // Slow blocks: the clock ends it, twelve minutes before the end instead of twenty.
   const slow = { blockSeconds: 2.4, seconds: 7320 }; assert.deepEqual([blocks(sessionLoad(e53, slow)), blocks(sessionLoad(e53, { ...slow, early: true }))], [3050 - 500 - 30, 3050 - 300 - 30]);
   // The miner with 64 places, however many are taken, and one that is not on the list: as before.
-  for (const m of [{ ...e53, places: 64, in_progress: 60 }, { ...e53, places: 64 }, { ...e53, cap_gflops: 125_255 }, null]) assert.deepEqual(sessionLoad(m, { ...at, early: true }), sessionLoad(m, at));
+  for (const m of [{ ...e53, places: 64, in_progress: 60 }, { ...e53, places: 64 }, { ...e53, cap_gflops: 125_255 }, { ...e53, places: undefined }, { ...e53, places: null, in_progress: 61 }, null]) assert.deepEqual(sessionLoad(m, { ...at, early: true }), sessionLoad(m, at));
   assert.deepEqual(sharesOf(), { ...TURN_POLICY, coverShare: 5n }); assert.deepEqual(sharesOf(4, 4), { ...TURN_POLICY, closeShare: 4n, coverShare: 4n }); assert.deepEqual(sharesOf(4), sharesOf(4, 4)); assert.deepEqual(sharesOf(5, 8), { ...TURN_POLICY, coverShare: 8n, coverMs: TURN_POLICY.earlyMs });
   // The allowance holds the work by block 3,150 of 3,600 then; the last question is still asked by 2,850, and where nothing is answered ahead a fifth is kept.
   const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 3600n, snapshotCap: 100_000n, currentCap: 400_000n, escrow: 10n ** 21n }); const rate = 99_000n;
@@ -196,7 +196,7 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   const size = await turnsAt(() => 16, { ...early, fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } }); assert.equal(size.ended, 'turn limit 10'); assert.deepEqual([size.strikes, waits(size)], [[false], 0]);
   const both = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3 || n === 4) throw new Error('https://edge/session/turn → 413 payload too large'); } }); assert.equal(both.ended, 'turn limit 10'); assert.deepEqual([both.strikes, waits(both)], [[false, false], 1]);
   // However it is worded: only a refusal that names the question's length is about that.
-  const words = ['409 {"error":"turn index 5 is ahead of the allowance"}', '409 {"error":"would exceed what the channel may settle at close"}', '400 {"error":"aggregate G_n too large for the elapsed blocks"}', '400 not yet', '425 {"turnIndex":3}'].map((w) => `https://edge/session/turn → ${w}`);
+  const words = ['409 {"error":"turn index 5 is ahead of the allowance"}', '409 {"error":"would exceed what the channel may settle at close"}', '400 {"error":"aggregate G_n too large for the elapsed blocks"}', '400 {"error":"prompt of 38000 tokens is not covered by the allowance"}', '400 not yet', '425 {"turnIndex":3}'].map((w) => `https://edge/session/turn → ${w}`);
   for (const m of words) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) throw new Error(m); } }); assert.equal(r.ended, 'turn limit 10', m); assert.deepEqual([r.strikes, waits(r)], [[false], 1], m); assert.ok(full(r).every(Boolean), `${m}: ${r.asked}`); }
   // Refused when it is covered too: that ends the session as before, and so does at once what is no refusal of a question.
   const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.deepEqual([never.strikes, waits(never)], [[false, true], 1]);
@@ -620,6 +620,17 @@ test('a call every node refused because it did not know the block yet is dead at
   const one = await late(tx(() => new Promise((_ok, no) => { refuse = no; }))); const sent = one.send((r) => told.push(r.status.type)).catch((e) => e); while (!told.length) await new Promise((r) => setImmediate(r));
   assert.deepEqual(told, ['Invalid']); assert.ok(late.dead.death); await late(tx(async () => () => {})); assert.equal(late.dead, null); refuse(new Error(behind)); assert.match((await sent).message, /ancient birth block/); await new Promise((r) => setImmediate(r)); assert.equal(late.dead, null, 'it says nothing of the second one');
 });
+
+test('quickSigner.gone: an opening every node refused was never submitted only when its life is over and its number unused (2026-12-28)', async () => {
+  const { quickSigner } = await import('../chain/session-runtime.mjs'); let head = 100; let nonce = 7; let looks = 0; let faults = 0; const tick = () => new Promise((r) => setImmediate(r));
+  const api = { registry: { createType: (_t, o) => o }, rpc: { chain: { getFinalizedHead: async () => { looks++; if (faults-- > 0) throw new Error('RPC HTTP 502'); return head; }, getHeader: async (h) => ({ number: { toNumber: () => h ?? head + 2 }, parentHash: head - 1 }) } }, at: async () => ({ query: { system: { account: async () => ({ nonce: { toNumber: () => nonce } }) } } }) };
+  const refused = async (a, moves = 0) => { head = 100; nonce = 7; faults = 0; const quick = quickSigner(api, { address: 'us' }, { sleep: async () => { head += moves; await tick(); } }); const t = await quick({ hash: 'h', nonce: { toNumber: () => 7 }, era: { asMortalEra: { death: (at) => at + 32 } }, signAsync: async () => {}, send: async () => { throw new Error('1016: Immediately Dropped'); } });
+    await t.send(() => {}).catch(() => {}); await tick(); assert.equal(quick.dead.refused, true); looks = 0; a(quick); const r = await quick.gone(); return [r, looks]; };
+  assert.deepEqual(await refused(() => { head = quickDeath; }, 0), [true, 1]); const [r, n] = await refused(() => {}, 5); assert.equal(r, true); assert.ok(n > 4 && n < 12, `${n} looks`);
+  assert.deepEqual(await refused(() => { head = quickDeath; nonce = 8; }), [false, 1], 'one of the calls with this number is in a block'); assert.deepEqual(await refused(() => { head = quickDeath; faults = 3; }), [true, 4]);
+  assert.deepEqual(await refused(() => {}), [false, 80], 'the chain stands still for four minutes: nobody says that nothing was submitted');
+});
+const quickDeath = 200;
 
 test('quickSigner: our calls carry a tip and die before the offer does (2026-12-23, 1.17 FLOP lost)', async () => {
   const { quickSigner } = await import('../chain/session-runtime.mjs'); const F = 10n ** 18n;
