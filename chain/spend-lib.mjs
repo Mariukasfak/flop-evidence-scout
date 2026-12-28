@@ -72,6 +72,10 @@ export const SPEND_POLICY = Object.freeze({
   // run allows (runTimes), here and in inflightMs.
   sessionLaneMs: 65 * 60_000,
   refillEveryMs: 24 * 3600_000,
+  // Between two sessions pass the rest of a run, the next start and the look at the list.
+  betweenMs: 15 * 60_000,
+  // What the smallest session without an offer costs that gets several places: 60 answers at the list's 6 + 0.02 FLOP.
+  plainLeastMilli: 7_200n,
   maxFailsPerDay: 2,
   // 2026-12-20: at 100x fees a stuck channel stays Open for days (its refund costs more than 25% of
   // the escrow), so two 1.86 FLOP channels (edge-58 lost the session, edge-10 never settled) stopped
@@ -935,7 +939,7 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
   return list
     .filter((m) => m && m.ready === true && m.acceptingNow !== false && SS58.test(String(m.miner)) && ENDPOINT.test(String(m.endpoint)) && MODEL.test(String(m.model)) && !avoid.has(m.miner))
     .map((m) => ({ miner: m.miner, endpoint: m.endpoint, model: m.model, floor: Number(m.minEscrowFlop) }))
-    .filter((m) => Number.isFinite(m.floor) && m.floor > 0 && BigInt(Math.ceil(m.floor * 1000)) <= BigInt(escrow))
+    .filter((m) => Number.isFinite(m.floor) && m.floor > 0 && BigInt(Math.ceil(m.floor * 1000 - 1e-6)) <= BigInt(escrow))
     .sort((x, y) => x.floor - y.floor)
     .slice(0, max);
 }
@@ -964,7 +968,7 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
   const room = policy.plainPlaces + 2; // plainTerms: two of the free places may be gone by then
   const emptied = (m) => ({ ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: Math.max(Number(m.capacity_free_slots) || 0, room), in_progress: Math.min(Number(m.in_progress) || 0, Math.max(0, (Number(m.places) || Infinity) - room)) });
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? emptied(m) : m));
-  const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, time)).filter(Boolean);
+  const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, { ...time, sends: sizeOf && ((milli) => sizeOf(milli, 'force')) })).filter(Boolean);
   return [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
     const rows = new Map(some.map((m) => [m?.miner, m]));
     return listCandidates({ data: some }, most, avoid, Infinity).filter((c) => c.model === 'qwen/qwen3-14b').map((c) => ({ ...c, via, row: rows.get(c.miner) }));
@@ -1008,7 +1012,11 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
     const load = sessionLoad(row, time);
     const turns = Math.min(load.turns, Math.max(least, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
     const buy = answersToBuy({ base, each, turns, least, settle: (some) => sessionLoad({ ...row, maxTurns: some }, time).gn }, time.purse);
-    return buy === null ? null : { ...row, maxTurns: buy, minEscrowFlop: (Math.ceil(Math.round((base + each * buy) * 1e6) / 1000) / 1000).toFixed(3) };
+    if (buy === null) return null;
+    // When more is sent than they cost, because the refill asks for it (sizeSession), it buys answers too.
+    const milli = (some) => Math.ceil(Math.round((base + each * some) * 1e6) / 1000); const sent = time.sends ? Number(time.sends(BigInt(milli(buy)))) / 1000 : 0;
+    const all = Math.max(buy, Math.min(turns, Math.floor((sent - base) / each + 1e-6)));
+    return { ...row, maxTurns: all, minEscrowFlop: (milli(all) / 1000).toFixed(3) };
   };
   // Several places are for visits of 60 answers or more.
   return (given > 1 ? visit(given, 60) : null) ?? visit(1, 20);
@@ -1019,15 +1027,16 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
  * and fewer in each when that makes one more session of the same balance that settle more together. settle(n): the G_n planned
  * with n answers, by one measure for both. 2026-12-28: Scout's 18.1 FLOP went into one session of 12 FLOP planned with 154M
  * G_n; two of 60 answers hold 207M, and more of the balance counts for the next refill. purse: milli, what is there for escrow after the reserve;
- * openMilli, the open of each session after the first; fit, how many sessions the hours until the next grant hold. Without a
- * purse: turns. null: the balance does not hold least answers.
+ * openMilli, the open of each session after the first; riseMilli, how much more has to stay free for that one, at the fees it
+ * may meet; fit, how many sessions the hours until the next grant hold. Without a purse: turns. null: the balance does not hold
+ * least answers.
  */
 export function answersToBuy({ base, each, turns, least, settle }, purse = null) {
   if (!purse) return turns;
   // A crowded chain takes an open twice or three times, for a tenth of a FLOP more.
-  const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1;
-  const buys = (sessions) => Math.min(turns, Math.floor(((held + open) / sessions - open - base) / each + 1e-6));
-  const whole = Math.floor((held + open) / (base + each * turns + open) + 1e-9);
+  const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1; const rise = Number(purse.riseMilli ?? 0n) / 1000; const price = base + each * turns;
+  const buys = (sessions) => Math.min(turns, Math.floor(((held - (sessions > 1 ? rise : 0) + open) / sessions - open - base) / each + 1e-6));
+  const whole = Math.max(held + 1e-9 >= price ? 1 : 0, Math.floor((held - rise + open) / (price + open) + 1e-9));
   if (whole === 0) return buys(1) >= Math.min(least, turns) ? buys(1) : null;
   const few = buys(whole + 1);
   return whole < purse.fit && few >= Math.min(least, turns) && (whole + 1) * settle(few) > whole * settle(turns) ? few : turns;
@@ -1134,21 +1143,22 @@ export function recentLane(looks, now = Date.now()) {
  * laneHope: when the good lanes come back after poor hours, 0.4 finds a quarter more than 0.2. While they stay away a session
  * waits some 25 minutes for nothing with a full grant, twice as long as with 0.2.
  * free: planck of the agents that share these hours (side by side: the one agent); since: when this wait began; what was
- * waited before the grant came does not count. spareMs: the hours left beyond what these FLOP need in whole sessions, each
- * with the quarter of an hour that passes between two of them (the rest of a run, the next start, the look at the list).
+ * waited before the grant came does not count. spareMs: the hours left beyond what these FLOP need in as many sessions as
+ * answersToBuy may make of them, with betweenMs between two; plain: the fee plan of the route without an offer, which they take.
  */
-export function lanePatience({ claimState, agent, free, plan, best, lately = null, since = null, need = null, now = Date.now() }, policy = SPEND_POLICY) {
+export function lanePatience({ claimState, agent, free, plan, plain = plan, best, lately = null, since = null, need = null, now = Date.now() }, policy = SPEND_POLICY) {
   const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
   if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0, spareMs: 0 };
   const cost = 8000n + plan.openMilli; const held = Object.values(free).map((f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return left > 0n ? left : 0n; });
-  const sessions = held.reduce((n, left) => n + Number(left / cost), 0) || 1;
+  const sessions = held.reduce((n, left) => n + Number(left / cost), 0) || 1; const lane = policy.sessionLaneMs + policy.betweenMs;
+  const parts = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plain.reserveMilli; return n + (left > 0n ? Number((left + plain.openMilli) / (policy.plainLeastMilli + plain.openMilli)) : 0); }, 0);
   const hours = funded + policy.refillEveryMs - now; const fit = Math.floor(hours / policy.sessionLaneMs);
   const usual = policy.patienceShare * policy.sessionLaneMs;
   const least = fit < 1 || fit > 2 || (need !== null && need <= 0n) ? usual : Math.min(usual, hours / fit - policy.sessionLaneMs);
   const budgetMs = Math.max(least, Math.min(policy.lanePatienceMs, hours / sessions - policy.sessionLaneMs));
   const waited = since === null ? 0 : Math.max(0, now - Math.max(since, funded));
   const start = Math.min(policy.laneAsk * best, lately === null ? Infinity : lately + policy.laneHope * best);
-  return { goal: budgetMs < 60_000 ? 0 : Math.max(0, start - policy.laneFall * best * waited / budgetMs), budgetMs, spareMs: hours - held.reduce((n, left) => n + Number(left), 0) / Number(cost) * (policy.sessionLaneMs + 15 * 60_000) };
+  return { goal: budgetMs < 60_000 ? 0 : Math.max(0, start - policy.laneFall * best * waited / budgetMs), budgetMs, spareMs: hours - Math.max(0, parts * lane - policy.betweenMs) };
 }
 /**
  * Is a small session worth its FLOP, or do they serve better beside the next grant? What it brings: its

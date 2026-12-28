@@ -175,7 +175,8 @@ const waiting = (a, on, since) => { const now = new Date().toISOString(); if (on
 /** Agent a looks again: the time in which nobody looked (the rest of a run, a stopped task, fees too high) says little about the lanes, and a clock that was set back nothing. */
 const looksOn = (a) => {
   if (!lanes.since[a]) return;
-  const now = Date.now(); const from = Math.min(now, Date.parse(lanes.since[a])); const gap = now - Date.parse(lanes.seen[a] ?? lanes.since[a]);
+  const now = Date.now(); const from = Math.min(now, Date.parse(lanes.since[a])); if (!Number.isFinite(from)) return waiting(a, false); // a damaged file: no wait began
+  const seen = Date.parse(lanes.seen[a] ?? ''); const gap = now - (Number.isFinite(seen) ? seen : from);
   lanes.since[a] = new Date(from + Math.max(0, gap - LOOK_GAP_MS)).toISOString(); waiting(a, true);
 };
 
@@ -367,7 +368,7 @@ try {
     // the other's sessions.
     const two = doing.size > 1;
     if (!two) for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
-    const patience = (best) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, best, lately: recentLane(lanes.hours), need: grown.needMilli ?? null, since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
+    const patience = (best) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, plain, best, lately: recentLane(lanes.hours), need: grown.needMilli ?? null, since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
     // A short session costs nearly as much as a whole one. With hours to spare its FLOP wait for the next run.
     if (!check && !due.overdue && runLeft() < SESSION_KILL_MS - START_MS && patience(0).spareMs > runLeft()) { tell(a, `free ${flop(free[a])} FLOP and hours to spare: they wait for a whole session, in the next run`); await later(LOOK_AGAIN_MS); continue; }
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
@@ -377,8 +378,10 @@ try {
     // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
     const sizeOf = (minMilli, via) => sizeSession({ escrow: via === 'force' ? forceEscrow : all, reach, minMilli, grown, openMilli: (via === 'force' ? plain : plan).openMilli });
     // What the agent holds for the route without an offer, and how many sessions the hours until its next grant hold (an unknown grant: one).
+    // The later ones may meet the 100x that the chain's fees go back to on most days, however low they are now.
     const held = BigInt(free[a]) / MILLI_TO_PLANCK - plain.reserveMilli; const funded = Date.parse(claimState()?.[a]?.lastFundedAt ?? '');
-    const purse = { milli: held, openMilli: plain.openMilli, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now()) / (POLICY.sessionLaneMs + 15 * 60_000)) : 1 };
+    const dear = feePlan(Math.max(mult, 100), SPEND_POLICY, fees); const rise = dear.ok ? dear.reserveMilli + refundHold(due4refund[a] ?? [], Math.max(mult, 100)) - plain.reserveMilli : 0n;
+    const purse = { milli: held, openMilli: dear.ok ? dear.openMilli : plain.openMilli, riseMilli: rise > 0n ? rise : 0n, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now() + POLICY.betweenMs) / (POLICY.sessionLaneMs + POLICY.betweenMs)) : 1 };
     const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
