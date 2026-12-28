@@ -162,6 +162,16 @@ test('six places of a small edge: up to 100 answers at the listed price, and the
   assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
 });
 
+test('a small balance goes into as many sessions of 60 answers as it holds, not into one of 12 FLOP (2026-12-28)', async (t) => {
+  const list = [[0, [row(NEXT, 'edge-53', { session_gflops: 10_438, cap_gflops: 292_264, places: 28, in_progress: 12, capacity_free_slots: 11, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 120, maxDurationBlocks: 3600 } } })]]];
+  const [two, one] = await Promise.all([18_131, 10_300].map((milli) => spendRun(t, { list, store: 1400, grants: { scout: [[0, milli]] } })));
+  const [x] = two.of('scout', 'begin'); assert.ok(x?.turns >= 60 && x.turns < 70, two.out); assert.equal(x.escrow, 6000 + 20 * x.turns); assert.equal(two.of('scout', 'settled').length, 1);
+  // What is left pays for the second one, in the next run.
+  const next = await spendRun(t, { list, store: 1400, grants: { scout: [[0, 18_131]] }, dir: two.home, after: 140 }); const y = next.of('scout', 'begin')[1]; assert.ok(y?.turns >= 60 && y.escrow <= 18_131 - 2 * 790 - x.escrow, next.out);
+  // One session: no more answers than the balance holds.
+  const [z] = one.of('scout', 'begin'); assert.ok(z?.turns >= 80 && z.turns < 90 && z.escrow === 6000 + 20 * z.turns, one.out);
+});
+
 test('a small edge without places is waited for some minutes; when none comes free the next best is taken (2026-12-28)', async (t) => {
   const small = { cap_gflops: 10_000, places: 25, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } };
   const good = (free) => row(NEXT, 'edge-69', { ...small, session_gflops: 400, in_progress: 25 - free, capacity_free_slots: free, acceptingNow: free > 0, capacity_fits: free > 0 }); const fair = row(POOR, 'edge-53', { ...small, session_gflops: 270, in_progress: 10, capacity_free_slots: 15 });

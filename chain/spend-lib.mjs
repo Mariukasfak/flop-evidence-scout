@@ -956,7 +956,7 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * A miner may stand here twice: via 'offer', and via 'force' at the price it lists for an open without
  * its signed offer (plainTerms). forceMilli: what that open costs; forceEscrow: what is there for it,
  * more than escrow because it is cheaper; refused: plainRefusals' answer.
- * sizeOf(minMilli): what a session with that minimum is sent (sizeSession). 2026-12-25 01:01 UTC: gc-197
+ * sizeOf(minMilli, via): what a session with that minimum is sent (sizeSession). 2026-12-25 01:01 UTC: gc-197
  * asked for 4 FLOP and got 7.787, because Scout's refill had to grow; weighed at 4 it passed for a usual
  * lane, and two sessions brought 25M G_n each where edge-58 gives 99M for the same FLOP.
  */
@@ -975,11 +975,11 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
 }
 const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
-const laneEscrow = (floor, sizeOf) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)))) / 1000) : floor);
+const laneEscrow = (floor, sizeOf, via) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)), via)) / 1000) : floor);
 /** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. A miner with so many places may not settle in time (crowdSettles). */
 const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
   * (Number(lane.row?.places) >= TURN_POLICY.crowd ? policy.crowdSettles : 1)
-  / (laneEscrow(floor, sizeOf) + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
+  / (laneEscrow(floor, sizeOf, lane.via) + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
 
 /**
  * What tensormesh's list asks for a channel opened without a signed offer, as a row bestLanes can weigh,
@@ -994,7 +994,7 @@ const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, size
  * edge-58). With six places of 6,500 to 10,500 a block 433 of 437 of those sessions settled, 86M G_n in the mean, all
  * that 60 answers hold; one place at edge-58, with 64 of 64 taken, brought us 47M. So the free places count, less one
  * more for whoever opens before us, and up to the 100 answers the list sells since that morning. For one place only
- * what it can settle is paid for.
+ * what it can settle is paid for, and never more than the balance holds (time.purse, answersToBuy).
  */
 export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
@@ -1002,12 +1002,36 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
   const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
   if ([base, each, most, blocks, one].includes(null)) return null;
   const given = places > 14 && most >= 60 ? Math.max(1, Math.min(policy.plainPlaces, Math.floor(policy.plainRate / one), (num(m?.capacity_free_slots) ?? 0) - 2)) : 1;
-  // direct-session asks for at most 3,600 blocks.
-  const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * given };
-  const load = sessionLoad(row, time);
+  const visit = (n, least) => {
+    // direct-session asks for at most 3,600 blocks.
+    const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * n };
+    const load = sessionLoad(row, time);
+    const turns = Math.min(load.turns, Math.max(least, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
+    const buy = answersToBuy({ base, each, turns, least, gn: load.gn }, time.purse);
+    return buy === null ? null : { ...row, maxTurns: buy, minEscrowFlop: (Math.ceil(Math.round((base + each * buy) * 1e6) / 1000) / 1000).toFixed(3) };
+  };
   // Several places are for visits of 60 answers or more.
-  const turns = Math.min(load.turns, Math.max(given > 1 ? 60 : 20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
-  return { ...row, maxTurns: turns, minEscrowFlop: (Math.ceil(Math.round((base + each * turns) * 1e6) / 1000) / 1000).toFixed(3) };
+  return (given > 1 ? visit(given, 60) : null) ?? visit(1, 20);
+}
+
+/**
+ * How many answers to buy at base + each x n FLOP, when a session could use turns of them and settle gn: fewer when the balance
+ * holds no more, and fewer in each when that makes one more session of the same balance that settle more together. An answer is a
+ * full question at most. 2026-12-28: Scout's 18.1 FLOP went into one session of 12 FLOP planned with 154M G_n; two of 60
+ * answers hold 207M, and more of the balance counts for the next refill. purse: milli, what is there for escrow after the reserve;
+ * openMilli, the open of each session after the first; fit, how many sessions the hours until the next grant hold. Without a
+ * purse: turns. null: the balance does not hold least answers.
+ */
+export function answersToBuy({ base, each, turns, least, gn }, purse = null) {
+  if (!purse) return turns;
+  // A crowded chain takes an open twice or three times, for a tenth of a FLOP more.
+  const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1;
+  const buys = (sessions) => Math.min(turns, Math.floor(((held + open) / sessions - open - base) / each + 1e-6));
+  const settle = (n) => Math.min(gn, n * promptGn(TURN_POLICY.mostTokens));
+  const whole = Math.floor((held + open) / (base + each * turns + open) + 1e-9);
+  if (whole === 0) return buys(1) >= Math.min(least, turns) ? buys(1) : null;
+  const few = buys(whole + 1);
+  return whole < purse.fit && few >= Math.min(least, turns) && (whole + 1) * settle(few) > whole * settle(turns) ? few : turns;
 }
 
 /**

@@ -375,8 +375,11 @@ try {
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
     const kept = promiseKept(j); const refused = plainRefusals(j);
     // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
-    const sizeOf = (minMilli) => sizeSession({ escrow: all, reach, minMilli, grown, openMilli: plan.openMilli });
-    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds() });
+    const sizeOf = (minMilli, via) => sizeSession({ escrow: via === 'force' ? forceEscrow : all, reach, minMilli, grown, openMilli: (via === 'force' ? plain : plan).openMilli });
+    // What the agent holds for the route without an offer, and how many sessions the hours until its next grant hold (an unknown grant: one).
+    const held = BigInt(free[a]) / MILLI_TO_PLANCK - plain.reserveMilli; const funded = Date.parse(claimState()?.[a]?.lastFundedAt ?? '');
+    const purse = { milli: held, openMilli: plain.openMilli, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now()) / (POLICY.sessionLaneMs + 15 * 60_000)) : 1 };
+    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
     // Beside the other agent's session the look begins anew then, as long as one more session fits into the run: the
@@ -397,7 +400,7 @@ try {
           const open = bestLanes(body, far, avoid, { ...about(), sizeOf }).filter(askable);
           const every = bestLanes(body, far, avoid, { ...about(), sizeOf, busy: true }); const [top] = every;
           // The hour's best is noted whatever our balance reaches and however little of this run is left.
-          const hour = new Date().toISOString().slice(0, 13); const seen = bestLanes(body, SPEND_POLICY.farMilli, avoid, { ...about(), forceEscrow: SPEND_POLICY.farMilli, seconds: Math.floor((SESSION_KILL_MS - AROUND_WINDOW_MS) / 1000) }).find(askable);
+          const hour = new Date().toISOString().slice(0, 13); const seen = bestLanes(body, SPEND_POLICY.farMilli, avoid, { ...about(), forceEscrow: SPEND_POLICY.farMilli, purse: null, seconds: Math.floor((SESSION_KILL_MS - AROUND_WINDOW_MS) / 1000) }).find(askable);
           if (seen && !(lanes.hours[hour] >= seen.value)) { lanes.hours[hour] = Math.round(seen.value); keepLanes(); }
           best = top?.value ?? 0; goal = patience(best).goal;
           const good = (m) => (goal > 0 ? m.value >= goal : final || m.value >= top.value * SPEND_POLICY.laneShare);
@@ -501,7 +504,7 @@ try {
     // How many turns of how much text: by the miner's offer, cautious without one.
     const load = pick.load ?? sessionLoad(null, about());
     // A miner (or a trusted operator's route) that never settled for us gets a small probe first.
-    const part = sizeSession({ escrow: all, reach, minMilli: pick.minMilli ?? 0n, grown, openMilli: plan.openMilli });
+    const part = sizeOf(pick.minMilli ?? 0n, pick.best ? pick.via : 'offer');
     const sent = probeEscrow(j, pick.miner, part, { via: pick.via, operator: pick.operator, minMilli: pick.minMilli ?? 0n });
     if (!pick.best && !due.overdue && !worthOpening({ gn: load.gn, escrow: sent, grown, openMilli: plan.openMilli, usual: usualLane(lanes.hours) })) {
       console.log(`${a}: free ${flop(free[a])} FLOP, not worth it: about ${(load.gn / 1e6).toFixed(1)}M G_n for ${Number(sent) / 1000} FLOP at ${pick.endpoint}; they stay for the next grant (${why.join('; ')}); nothing signed`);
