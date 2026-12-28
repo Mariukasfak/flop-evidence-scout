@@ -260,7 +260,8 @@ export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, ev
     await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip, ...(last ? { nonce: last.nonce } : {}) });
     // Not earlier: when the node gives no answer above, nothing new was signed and the old call is as dead as before.
     prepare.dead = null;
-    const death = tx.era.asMortalEra.death(born.number); const nonce = tx.nonce.toNumber();
+    // A node some blocks behind gives the new one a shorter life than the last, of the same number: it is over with the longer of the two.
+    const nonce = tx.nonce.toNumber(); const death = Math.max(tx.era.asMortalEra.death(born.number), last?.nonce === nonce ? last.death : 0);
     log(`signed with a tip of ${Number(tip / 10n ** 14n) / 10_000} FLOP, good until block ${death}`);
     const send = tx.send.bind(tx);
     tx.send = async (report) => {

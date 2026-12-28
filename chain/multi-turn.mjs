@@ -51,7 +51,7 @@ export const TURN_POLICY = Object.freeze({
   // was done. A miner proves a session only after its end, in 3 to 35 minutes at the edges, and settles then: 10 to 20% of what the
   // channel allows went unused. The SDK's own long sessions never wait (long-session.js planLive), and others here had whole sessions
   // of 20 turns answered in 175 to 580 blocks, up to 1,000 before the allowance held them; 18 of 18 that were closed so early settled
-  // 6 to 41 blocks after it did at two small edges, 42 to 387 at edge-58. A miner that refuses is asked at the old pace (paced).
+  // 6 to 41 blocks after it did at two small edges (7 of two and three answers), 42 to 387 at edge-58 (11 of twenty). A miner that refuses is asked at the old pace (paced).
   aheadBlocks: 900n,
   // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
   // 14 of 193 cases the next hour's blocks came over 1.19 times slower than the 300 we planned with,

@@ -1069,12 +1069,12 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
  * four of them at this operator's miners in two days (the journal's close: the blocks at which it was handed over, covered and settled):
  * two at least, and each within half of the part of the window a session keeps for it then (multi-turn earlyShare). One that came later
  * or not at all, for whatever reason, takes that back until four newer ones are good. 2026-12-28: 18 of 18 such sessions of others were
- * settled, 6 to 41 blocks after it at two small edges, 42 to 387 at the one with 64 places, whose sessions keep more (share under 5) and
- * do not count here.
+ * settled: 7 of two and three answers 6 to 41 blocks after it at two small edges, 11 of twenty 42 to 387 at the one with 64 places, whose
+ * sessions keep more (share under 5) and do not count here. Rows name the operator of its own miners only; that of a killed session names none.
  */
 export function settlesEarly(journal, now = Date.now(), { operator = 'tensormesh', least = 2, last = 4, ahead = 240, late = 225, windowMs = 48 * 3600_000 } = {}) {
-  const told = journal.filter((e) => e.close?.share >= 5 && now - Date.parse(e.at) < windowMs && (e.operator ?? operator) === operator
-    && (e.event === 'failed' ? e.channelId : e.event === 'settled' && e.close.covered - e.close.handed >= ahead && !(e.close.settled < e.close.covered))).slice(-last);
+  const told = journal.filter((e) => e.close?.share >= 5 && now - Date.parse(e.at) < windowMs
+    && (e.event === 'failed' ? e.channelId && (e.operator ?? operator) === operator : e.event === 'settled' && e.operator === operator && e.close.covered - e.close.handed >= ahead && !(e.close.settled < e.close.covered))).slice(-last);
   return told.length >= least && told.every((e) => isPaidSettle(e) && e.close.settled - e.close.covered <= late);
 }
 

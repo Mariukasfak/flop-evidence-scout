@@ -629,6 +629,10 @@ test('quickSigner.gone: an opening every node refused was never submitted only w
   assert.deepEqual(await refused(() => { head = quickDeath; }, 0), [true, 1]); const [r, n] = await refused(() => {}, 5); assert.equal(r, true); assert.ok(n > 4 && n < 12, `${n} looks`);
   assert.deepEqual(await refused(() => { head = quickDeath; nonce = 8; }), [false, 1], 'one of the calls with this number is in a block'); assert.deepEqual(await refused(() => { head = quickDeath; faults = 3; }), [true, 4]);
   assert.deepEqual(await refused(() => {}), [false, 80], 'the chain stands still for four minutes: nobody says that nothing was submitted');
+  // The next one was signed at a node ten blocks behind: it is over with the longer life of the two, and a new number starts afresh.
+  head = 100; nonce = 7; faults = 0; let own = 7; const quick = quickSigner(api, { address: 'us' }, { sleep: async () => { await tick(); } }); const deaths = [];
+  for (const [at, no] of [[110, 7], [100, 7], [100, 8]]) { head = at; own = no; const t = await quick({ hash: 'h', nonce: { toNumber: () => own }, era: { asMortalEra: { death: (b) => b + 32 } }, signAsync: async () => {}, send: async () => { throw new Error('1016: Immediately Dropped'); } }); await t.send(() => {}).catch(() => {}); await tick(); deaths.push(quick.dead.death); }
+  assert.equal(deaths[1], deaths[0]); assert.equal(deaths[2], deaths[0] - 10);
 });
 const quickDeath = 200;
 
