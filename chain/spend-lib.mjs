@@ -1027,16 +1027,16 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
  * and fewer in each when that makes one more session of the same balance that settle more together. settle(n): the G_n planned
  * with n answers, by one measure for both. 2026-12-28: Scout's 18.1 FLOP went into one session of 12 FLOP planned with 154M
  * G_n; two of 60 answers hold 207M, and more of the balance counts for the next refill. purse: milli, what is there for escrow after the reserve;
- * openMilli, the open of each session after the first; riseMilli, how much more has to stay free for that one, at the fees it
- * may meet; fit, how many sessions the hours until the next grant hold. Without a purse: turns. null: the balance does not hold
- * least answers.
+ * openMilli, the open of each session after the first at the fees of now: of 36 starts at 60x or less 10 had above 90x at the next one,
+ * and one session instead of two loses five times what the second one loses then (2026-12-28); fit, how many sessions the hours
+ * until the next grant hold. Without a purse: turns. null: the balance does not hold least answers.
  */
 export function answersToBuy({ base, each, turns, least, settle }, purse = null) {
   if (!purse) return turns;
   // A crowded chain takes an open twice or three times, for a tenth of a FLOP more.
-  const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1; const rise = Number(purse.riseMilli ?? 0n) / 1000; const price = base + each * turns;
-  const buys = (sessions) => Math.min(turns, Math.floor(((held - (sessions > 1 ? rise : 0) + open) / sessions - open - base) / each + 1e-6));
-  const whole = Math.max(held + 1e-9 >= price ? 1 : 0, Math.floor((held - rise + open) / (price + open) + 1e-9));
+  const held = Number(purse.milli) / 1000; const open = Number(purse.openMilli) / 1000 + 0.1;
+  const buys = (sessions) => Math.min(turns, Math.floor(((held + open) / sessions - open - base) / each + 1e-6));
+  const whole = Math.floor((held + open) / (base + each * turns + open) + 1e-9);
   if (whole === 0) return buys(1) >= Math.min(least, turns) ? buys(1) : null;
   const few = buys(whole + 1);
   return whole < purse.fit && few >= Math.min(least, turns) && (whole + 1) * settle(few) > whole * settle(turns) ? few : turns;
@@ -1151,7 +1151,7 @@ export function lanePatience({ claimState, agent, free, plan, plain = plan, best
   if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0, spareMs: 0 };
   const cost = 8000n + plan.openMilli; const held = Object.values(free).map((f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return left > 0n ? left : 0n; });
   const sessions = held.reduce((n, left) => n + Number(left / cost), 0) || 1; const lane = policy.sessionLaneMs + policy.betweenMs;
-  const parts = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plain.reserveMilli; return n + (left > 0n ? Number((left + plain.openMilli) / (policy.plainLeastMilli + plain.openMilli)) : 0); }, 0);
+  const parts = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plain.reserveMilli; return n + (left < policy.minEscrowMilli ? 0 : Math.max(1, Number((left + plain.openMilli) / (policy.plainLeastMilli + plain.openMilli)))); }, 0);
   const hours = funded + policy.refillEveryMs - now; const fit = Math.floor(hours / policy.sessionLaneMs);
   const usual = policy.patienceShare * policy.sessionLaneMs;
   const least = fit < 1 || fit > 2 || (need !== null && need <= 0n) ? usual : Math.min(usual, hours / fit - policy.sessionLaneMs);

@@ -985,6 +985,8 @@ test('lanePatience: a session waits for one of the best lanes while the hours le
   assert.ok(spare(102_700n) < -1 && spare(102_700n) > -2, `${spare(102_700n)}`); near(spare(42_500n), 24 - 1 / 6 - (4 * 140 - 15) / 60); near(spare(0n), 24 - 1 / 6);
   // 18.1 FLOP are two sessions of 60 answers, not one and a half: with 6.2 hours left the first one opens now (2026-12-28).
   const plain = feePlan(100); const two = lanePatience({ claimState: { scout: { lastFundedAt: new Date(now - 17.8 * h).toISOString() } }, agent: 'scout', free: { scout: 18_131n * MILLI }, plan: feePlan(100, SPEND_POLICY, { via: 'offer' }), plain, best: 0, now }, long); near(two.spareMs / min, 6.2 * 60 - 265);
+  // 8 FLOP hold one short session: it needs its hours too, or it would wait for the next run and settle too late for the claim. Nothing to send needs none.
+  const last = (milli) => lanePatience({ claimState: { scout: { lastFundedAt: new Date(now - 20.6 * h).toISOString() } }, agent: 'scout', free: { scout: milli * MILLI }, plan, plain, best: 0, now }, long).spareMs / min; near(last(8_000n), 3.4 * 60 - 125); near(last(plain.reserveMilli + 500n), 3.4 * 60);
   assert.equal(lanePatience({ claimState: {}, agent: 'scribe', free: { scribe: 5n }, plan, best: 0, now }).spareMs, 0, 'an unknown grant time: nothing is known to spare');
   // What is left of a grant still asks for one session.
   assert.ok(ask({ free: { scribe: 11_990n * MILLI } }).budgetMs > 0);
@@ -1155,8 +1157,6 @@ test('answersToBuy: what the balance holds is bought in as many sessions as sett
   assert.deepEqual([15.4, 15.5, 16.2, 17.28].map((f) => buy(f)), [106, 61, 79, 106]); assert.deepEqual([23.6, 24.1, 24.2, 24.7].map((f) => buy(f)), [106, 106, 69, 77]);
   // Not when the hours hold no second one, and not when fewer answers would settle no more together.
   assert.equal(buy(15.5, {}, 1), 106); assert.equal(buy(15.5, { settle: upTo(60e6), turns: 60 }), 60); assert.equal(buy(15.5, { turns: 40 }), 40);
-  // The later sessions may meet dearer fees than this minute's: what has to stay free for them then counts before one becomes two.
-  const dear = (flop, rise) => answersToBuy(six, { milli: BigInt(Math.round(flop * 1000)), openMilli: 930n, riseMilli: rise, fit: 10 }); assert.deepEqual([[16.2, 0n], [16.2, 1_500n], [17.7, 1_500n], [8.5, 1_500n], [7.71, 1_500n], [7.1, 1_500n]].map(([f, r]) => dear(f, r)), [79, 106, 79, 106, 85, null]);
   // Every balance: what is bought can be paid, also when each open takes a tenth more, and never settles less than before.
   for (let f = 6.5; f < 60; f += 0.037) { const n = buy(f); if (n === null) { assert.ok(f < 7.21); continue; }
     const cost = 6 + 0.02 * n; assert.ok(n >= 60 && n <= 106 && cost <= f + 1e-9, `${f}: ${n}`); const times = Math.floor((f + 1.03) / (cost + 1.03) + 1e-9); const whole = Math.floor((f + 1.03) / 9.15 + 1e-9);

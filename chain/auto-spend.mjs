@@ -378,10 +378,8 @@ try {
     // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
     const sizeOf = (minMilli, via) => sizeSession({ escrow: via === 'force' ? forceEscrow : all, reach, minMilli, grown, openMilli: (via === 'force' ? plain : plan).openMilli });
     // What the agent holds for the route without an offer, and how many sessions the hours until its next grant hold (an unknown grant: one).
-    // The later ones may meet the 100x that the chain's fees go back to on most days, however low they are now.
     const held = BigInt(free[a]) / MILLI_TO_PLANCK - plain.reserveMilli; const funded = Date.parse(claimState()?.[a]?.lastFundedAt ?? '');
-    const dear = feePlan(Math.max(mult, 100), SPEND_POLICY, fees); const rise = dear.ok ? dear.reserveMilli + refundHold(due4refund[a] ?? [], Math.max(mult, 100)) - plain.reserveMilli : 0n;
-    const purse = { milli: held, openMilli: dear.ok ? dear.openMilli : plain.openMilli, riseMilli: rise > 0n ? rise : 0n, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now() + POLICY.betweenMs) / (POLICY.sessionLaneMs + POLICY.betweenMs)) : 1 };
+    const purse = { milli: held, openMilli: plain.openMilli, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now() + POLICY.betweenMs) / (POLICY.sessionLaneMs + POLICY.betweenMs)) : 1 };
     const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
