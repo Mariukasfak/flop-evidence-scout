@@ -7,9 +7,17 @@
 //
 // The faucet pays 200 wallets in one transaction, one after the other, so its account's nonce says in which
 // blocks to look: a few dozen reads in place of the events of several hundred blocks.
+import fs from 'node:fs';
 import { rpcRetry, blockBefore, withHistory } from './settle-find.mjs';
 
 export const FAUCET_SIGNER = '5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw';
+
+/**
+ * The chain that account pays on, whatever network the caller's surroundings name. 2026-12-28: the hourly claims task sets
+ * no FLOP_NETWORK_FILE, and network.json beside the program still says devnet. There Scribe's payment was looked for twice,
+ * "no payment on the chain" was the answer both times, and the grant got a time five hours too late.
+ */
+export const faucetChain = () => JSON.parse(fs.readFileSync(new URL('./network.testnet.json', import.meta.url), 'utf8'));
 
 /** The payment of the faucet to address among one block's events: { planck, index } or null. */
 export function grantEvent(events, address, from = FAUCET_SIGNER) {
@@ -38,9 +46,18 @@ export async function findGrant(api, address, fromMs, { spanMs = 10 * 60_000 } =
   const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
   const lo = await blockBefore(api, fromMs);
   const hi = Math.min(head, lo + Math.ceil(spanMs / 1000)); // a block takes over a second
-  if (hi <= lo) return null;
   const at = async (n) => { const hash = await api.rpc.chain.getBlockHash(n); return { hash, state: await api.at(hash) }; };
-  const blocks = await stepBlocks((n) => rpcRetry(async () => (await (await at(n)).state.query.system.account(FAUCET_SIGNER)).nonce.toNumber()), lo, hi);
+  // The public address is several nodes. One that has not come to the end of that time yet cannot say that nothing was paid.
+  const nothing = async () => {
+    const seen = hi < head ? Infinity : await rpcRetry(async () => Number((await (await at(head)).state.query.timestamp.now()).toBigInt()));
+    if (seen < Math.min(fromMs + spanMs, Date.now()) - 60_000) throw new Error('the node asked is behind the time of the payment');
+    return null;
+  };
+  if (hi <= lo) return nothing();
+  const signed = (n) => rpcRetry(async () => (await (await at(n)).state.query.system.account(FAUCET_SIGNER)).nonce.toNumber());
+  const upTo = await signed(hi);
+  if (!upTo) throw new Error('the faucet has never paid on this chain'); // the wrong place to look says nothing about a payment
+  const blocks = await stepBlocks(signed, lo, hi, null, upTo);
   for (const n of blocks) {
     const hit = await rpcRetry(async () => {
       const { hash, state } = await at(n);
@@ -51,15 +68,20 @@ export async function findGrant(api, address, fromMs, { spanMs = 10 * 60_000 } =
     });
     if (hit) return hit;
   }
-  return null;
+  return nothing();
 }
 
-/** findGrant on a connection of its own, at most maxMs long: its answer, null when there is no payment, { error } when the chain cannot be asked. */
-export async function paidOnChain(address, fromMs, { spanMs = undefined, maxMs = 4 * 60_000, find = findGrant } = {}) {
+/**
+ * findGrant on a connection of its own, at most maxMs long: its answer, null when there is no payment, { error } when the chain
+ * cannot be asked. genesis: the chain the claim was signed for, which must be the one asked.
+ */
+export async function paidOnChain(address, fromMs, { spanMs = undefined, maxMs = 4 * 60_000, genesis = null, find = findGrant, connectTo = null } = {}) {
   let timer;
   try {
-    const { connect, networkConfig } = await import('./net.mjs');
-    return await Promise.race([withHistory(() => connect(networkConfig()), (api) => find(api, address, fromMs, { spanMs }), { tries: 3 }),
+    const cfg = faucetChain();
+    if (genesis && cfg.genesis !== genesis) throw new Error('network.testnet.json names another chain than the claim');
+    const connect = connectTo ?? (await import('./net.mjs')).connect;
+    return await Promise.race([withHistory(() => connect(cfg), (api) => find(api, address, fromMs, { spanMs }), { tries: 3 }),
       new Promise((_, no) => { timer = setTimeout(() => no(new Error(`no answer in ${maxMs / 1000} s`)), maxMs); })]);
   } catch (err) { return { error: String(err?.message ?? err).slice(0, 160) }; } finally { clearTimeout(timer); }
 }

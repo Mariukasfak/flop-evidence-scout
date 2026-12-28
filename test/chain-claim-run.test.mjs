@@ -29,7 +29,7 @@ const ANSWERS = {
 };
 
 /** One run: a copy of the program with the faucet's address, the clock, the keys and the pauses replaced. */
-async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', health = 'x', posts = [], reads = [], rest = 'busy', capFree = null, paid = null, paidLater = null } = {}) {
+async function claimRun(t, { agent = 'scribe', before = null, chain = [], limits = 'o', health = 'x', posts = [], reads = [], rest = 'busy', capFree = null, paid = null, paidLater = null, foundAtLook = 1 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-run-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const stateFile = path.join(dir, 'data', 'local', 'flop-testnet-claim-state.json');
@@ -80,7 +80,7 @@ export async function getJson(url) { const r = await fetch(url); const text = aw
 export const agentSigner = async (a) => ({ address: '5Made-up-' + a, sign: (m) => Uint8Array.from(m.slice(0, 64)) });
 export const logLine = (f, o) => fs.appendFileSync(path.join(DATA, 'data', 'local', f), JSON.stringify({ at: new Date().toISOString(), ...o }) + '\\n');\n`);
   // What the look at the chain finds; every look is counted.
-  fs.writeFileSync(path.join(dir, 'grant-find.mjs'), `export const paidOnChain = async (address, fromMs) => { console.log('chain asked for ' + address + ' from ' + new Date(fromMs).toISOString()); const later = ${JSON.stringify(paidLater)}; globalThis.asked = (globalThis.asked ?? 0) + 1; if (later && Date.now() - fromMs < 9.9 * 60_000) return null; return later ? { ...later, at: new Date(fromMs + 284_000).toISOString() } : ${JSON.stringify(paid)}; };\n// A look given up that still waits: the program must end all the same.\nsetTimeout(() => {}, 60_000);\n`);
+  fs.writeFileSync(path.join(dir, 'grant-find.mjs'), `export const paidOnChain = async (address, fromMs, o) => { if (o.genesis !== '${GENESIS}') return { error: 'the chain of the claim was not named' }; console.log('chain asked for ' + address + ' from ' + new Date(fromMs).toISOString()); const later = ${JSON.stringify(paidLater)}; globalThis.asked = (globalThis.asked ?? 0) + 1; if (globalThis.asked < ${foundAtLook}) return null; if (later && Date.now() - fromMs < 9.9 * 60_000) return null; return later ? { ...later, at: new Date(fromMs + 284_000).toISOString() } : ${JSON.stringify(paid)}; };\n// A look given up that still waits: the program must end all the same.\nsetTimeout(() => {}, 60_000);\n`);
   const child = spawn(process.execPath, [path.join(dir, 'program.mjs'), '--agent', agent, '--max-posts', '56'], { cwd: dir });
   let out = ''; child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
   const code = await new Promise((ok) => child.on('close', ok));
@@ -287,4 +287,9 @@ test('claim run: ten minutes after a 202 the chain is asked in the same run, als
   // The faucet's own 200 comes hours after the payment: the time of the payment counts.
   const paidAt = new Date(Date.now() - 2 * 3600_000).toISOString(); const takenAt = new Date(Date.now() - 2 * 3600_000 - 284_000).toISOString();
   r = await claimRun(t, { before: waitingSince(2.2, { takenAt }), paid: { error: 'away' }, posts: ['paid'] }); assert.equal(r.state.result, 'funded'); assert.notEqual(r.state.doneAt, paidAt); assert.equal(r.state.look, undefined);
+  // The look at the start of the run saw no payment (a node behind the others): the faucet's 200 says there is one, so it is looked for once more.
+  r = await claimRun(t, { before: waitingSince(2.2, { takenAt }), paid: { block: 7, at: paidAt, amount: 100, txHash: TX }, foundAtLook: 2, posts: ['busy', 'paid'] });
+  assert.equal((r.out.match(/chain asked/g) ?? []).length, 2, r.out); assert.equal(r.state.doneAt, paidAt); assert.equal(r.state.lastFundedAt, paidAt); assert.deepEqual(r.grants.map((g) => g.at), [paidAt]);
+  // Another payment than the one the faucet names now is not its time.
+  r = await claimRun(t, { before: waitingSince(2.2, { takenAt }), paid: { block: 7, at: paidAt, amount: 100, txHash: `0x${'34'.repeat(32)}` }, foundAtLook: 2, posts: ['busy', 'paid'] }); assert.equal(r.state.result, 'funded'); assert.notEqual(r.state.doneAt, paidAt);
 });

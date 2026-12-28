@@ -109,7 +109,7 @@ async function payment(endMs, mostMs = 2 * 60_000) {
   if (!look || maxMs < 60_000) return null;
   // At most half an hour of blocks: after a long trouble with the nodes a look at all of it would never end in time.
   const last = Date.parse(look.to) + LANDED_MS; const from = Math.max(Date.parse(look.from), last - 3 * LANDED_MS);
-  const paid = await paidOnChain(address, from, { spanMs: Math.min(now, last) - from, maxMs });
+  const paid = await paidOnChain(address, from, { spanMs: Math.min(now, last) - from, maxMs, genesis: GENESIS });
   if (paid?.at) return paid;
   lookAgain = Date.now() + LANDED_MS;
   console.log(`${agent} ${address}: taken in at ${look.from}; ${paid?.error ? `the chain could not be asked (${paid.error})` : 'no payment on the chain'}`);
@@ -283,10 +283,12 @@ const amount = Number(body?.amount) > 0 ? Number(body.amount) : null;
 // Turned down only when the faucet itself names a reason (claimRefused); address_cooldown among them: this wallet
 // was already paid in the last 24 h (an earlier claim).
 const result = error ? 'sent' : status >= 200 && status < 300 && txHash ? 'funded' : claimRefused(answer, plain) ? 'refused' : 'sent';
-// A 200 may come hours after the payment (the same nonce let in once more): the refill counts from the payment.
+// A 200 may come hours after the payment (the same nonce let in once more): the refill counts from the payment. It is looked
+// for again also when an earlier look saw none: the faucet has just said that there is one.
+if (result === 'funded' && takenAt) look ??= { from: takenAt, to: takenAt };
 const late = result === 'funded' && look && Date.now() - Date.parse(look.from) > 3 * 60_000 ? await payment(until + 120_000) : null;
 if (result === 'funded') look = null;
-const now = late?.txHash === txHash ? late.at : new Date().toISOString();
+const now = late?.txHash === txHash ? late.at : new Date(answeredAt).toISOString(); // the look itself takes up to two minutes
 // 503 for retryAtFor: a claim that stays open keeps whatever pause was named to it, a 409's and a refused look's too.
 saveMine({ at: firstAt, nonce, address, result, status, txHash, ...(result === 'funded' ? { amount } : {}), reason, queue: body?.queue ?? null, retryAfterSeconds: body?.retryAfterSeconds ?? null, ...(result === 'sent' ? marks() : look ? { look } : {}),
   doneAt: ['funded', 'refused'].includes(result) ? now : null, retryAt: result === 'sent' ? retryAtFor(503, { ...body, retryAfterSeconds: body?.retryAfterSeconds ?? answer.retryAfter }, answeredAt) : null });

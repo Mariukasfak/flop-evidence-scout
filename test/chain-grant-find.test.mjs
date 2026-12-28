@@ -1,6 +1,8 @@
 // grant-find.mjs: a payment of the faucet found by its account's nonce. No network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 let lib = null; try { lib = await import('../chain/grant-find.mjs'); } catch { /* chain/node_modules is not installed */ }
 const skip = !lib && 'chain/node_modules is not installed';
 const ME = '5CTfeRiyivtoWQEMveB8CKqKDXdXW1JwnM5XJoMK3oKNgV6A';
@@ -26,6 +28,25 @@ test('findGrant: the payment after the claim, and only the one to us', { skip },
   // Two payments a block apart, the last finalized block, and none at all.
   assert.equal((await lib.findGrant(chain({ pays: [500, 501], ours: 501 }).api, ME, c.time(450))).block, 501);
   assert.equal((await lib.findGrant(chain({ pays: [1000], ours: 1000 }).api, ME, c.time(900))).block, 1000);
-  assert.equal(await lib.findGrant(chain({ pays: [] }).api, ME, c.time(450)), null);
+  assert.equal(await lib.findGrant(chain({ pays: [100] }).api, ME, c.time(450)), null);
+  await assert.rejects(lib.findGrant(chain({ pays: [] }).api, ME, c.time(450)), /never paid on this chain/, 'a chain without the faucet says nothing');
   assert.equal(await lib.findGrant(chain({ pays: [500], ours: 500, from: '5Stranger' }).api, ME, c.time(450)), null, 'FLOP from somebody else is no grant');
+  // A node that has not come that far says nothing about the payment: 300 blocks are ten minutes.
+  for (const head of [440, 460, 710]) await assert.rejects(lib.findGrant(chain({ head, pays: [100, 455] }).api, ME, c.time(450)), /is behind/, `${head}`);
+  assert.equal(await lib.findGrant(chain({ head: 725, pays: [100, 455] }).api, ME, c.time(450)), null, 'half a minute behind is every node');
+  assert.equal((await lib.findGrant(chain({ head: 460, pays: [100, 455], ours: 455 }).api, ME, c.time(450))).block, 455, 'what it does show counts');
+});
+
+test('paidOnChain: the chain the claim was signed for is asked, whatever network the surroundings name (2026-12-28)', { skip }, async () => {
+  // The hourly claims task names no network, and network.json beside the program says devnet: the payment of 04:57:35 was not found there.
+  const genesis = /const GENESIS = '(0x[0-9a-f]{64})'/.exec(fs.readFileSync(new URL('../chain/testnet-agent-claim.mjs', import.meta.url), 'utf8'))[1];
+  const devnet = fileURLToPath(new URL('../chain/network.devnet.json', import.meta.url)); const before = process.env.FLOP_NETWORK_FILE; process.env.FLOP_NETWORK_FILE = devnet;
+  try {
+    const c = chain({ pays: [380, 512], ours: 512 }); const asked = []; const connectTo = async (cfg) => { asked.push(cfg); return { api: c.api }; };
+    assert.equal((await lib.paidOnChain(ME, c.time(450), { genesis, connectTo })).block, 512);
+    assert.equal(asked.length, 1); assert.equal(asked[0].network, 'testnet'); assert.equal(asked[0].genesis, genesis); assert.match(asked[0].rpc, /testnet/);
+    // The faucet's file and the claim disagree, or the faucet is not known where we look: no answer, and never "no payment".
+    assert.match((await lib.paidOnChain(ME, c.time(450), { genesis: JSON.parse(fs.readFileSync(devnet, 'utf8')).genesis, connectTo })).error, /another chain/); assert.equal(asked.length, 1);
+    assert.match((await lib.paidOnChain(ME, c.time(450), { genesis, connectTo: async () => ({ api: chain({ pays: [] }).api }) })).error, /never paid on this chain/);
+  } finally { if (before === undefined) delete process.env.FLOP_NETWORK_FILE; else process.env.FLOP_NETWORK_FILE = before; }
 });
