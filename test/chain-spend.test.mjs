@@ -519,6 +519,7 @@ test('killedSessionRow: a killed session after its start becomes a failure the g
   // One that broke off by a fault of its own says nothing about the miner; the gate counts it all the same (2026-12-28).
   const own = killedSessionRow([start], 'scribe', { miner: 'M', maxFlop: 2000000000000000000n, ms: 35 * 60_000, status: 1 }, now);
   assert.match(own.error, /broke off without a result \(exit 1\)/); assert.equal(avoidMiners([start, own], now).has('M'), false); assert.equal(spendGate([start, own], 'scribe', now).ok, false);
+  assert.equal('close' in row, false); assert.deepEqual(killedSessionRow([start], 'scribe', { miner: 'M', maxFlop: 1n, ms: 1, share: 4 }, now).close, { share: 4 });
 });
 
 test('forced settlements (2026-12-14): posted, not paid; the miner is avoided and failures still count', () => {
@@ -1145,6 +1146,25 @@ test('plainTerms: a session without a signed offer costs what the list says for 
   assert.ok(e69(15).maxTurns > 90 && e69(15).maxTurns <= 100, `${e69(15).maxTurns}`); assert.equal(Number(e69(15).minEscrowFlop), Number((6 + 0.02 * e69(15).maxTurns).toFixed(3))); assert.equal(e69(4).maxTurns, 60); assert.equal(e69(3).maxTurns, 20);
   assert.equal(e69(15, { withoutSignedOffer: PLAIN }).maxTurns, 60, 'no more than the list sells'); assert.equal(e69(15, { withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns: 40 } } }).session_gflops, 8478); assert.equal(e69(12, { places: 14 }).session_gflops, 8478);
   for (const o of [{ baseFlop: 'x' }, { perAnswerFlop: null }, { maxTurns: 0 }, { maxDurationBlocks: undefined }]) assert.equal(plainTerms({ ...e58, withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, ...o } } }, at), null);
+});
+
+test('settlesEarly: that a miner settles as soon as the work is covered is taken from our own last sessions only (2026-12-28)', async () => {
+  const { settlesEarly, plainTerms, bestLanes } = await import('../chain/spend-lib.mjs'); const { sessionLoad } = await import('../chain/multi-turn.mjs');
+  const row = (close = {}, o = {}) => ({ event: 'settled', operator: 'tensormesh', channelId: '0x1', minerPaid: '8', close: { handed: 1000, covered: 1700, settled: 1730, share: 5, ...close }, ...o }); const good = row();
+  assert.deepEqual([[], [good], [good, good], [good, good, good, good, good]].map((j) => settlesEarly(j)), [false, false, true, true]);
+  // One that came late, never, or by force takes it back until four newer ones are good; so does one killed before anything was handed over.
+  const late = row({ settled: 1926 }); const lost = row({ settled: undefined }, { event: 'failed', minerPaid: undefined }); const killed = { event: 'failed', operator: 'tensormesh', channelId: '0x2', error: 'direct-session killed after 125 min without a result', close: { share: 5 } }; const forced = row({}, { minerPaid: null });
+  for (const bad of [late, lost, killed, forced]) { assert.equal(settlesEarly([good, good, good, bad]), false, JSON.stringify(bad)); assert.equal(settlesEarly([bad, good, good, good]), false); assert.equal(settlesEarly([bad, good, good, good, good]), true); }
+  assert.equal(settlesEarly([good, row({ settled: 1925 })]), true, 'half of the 450 blocks kept for it');
+  // What says nothing about it: handed over hardly before the allowance held the work, or settled for less before that; the miner with 64 places; another operator; no channel; the rows before that day.
+  for (const none of [row({ handed: 1461 }), row({ settled: 1690 }), row({ share: 4, settled: 2087 }), row({ settled: 2600 }, { operator: 'other' }), { ...killed, channelId: null }, { ...killed, close: { share: 4 } }, { ...killed, close: undefined }, { ...killed, error: 'direct-session broke off without a result (exit 1)' }, row({}, { close: undefined }), row({ covered: undefined })]) { assert.equal(settlesEarly([good, none]), false, JSON.stringify(none)); assert.equal(settlesEarly([good, none, good, none]), true, JSON.stringify(none)); }
+  // What follows from it: 270 blocks more of the same window, and the answers for them, at a miner with few places.
+  const fast = edge(53, M91, { session_gflops: 10_438, cap_gflops: 292_264, places: 28, in_progress: 12, capacity_free_slots: 11, minEscrowFlop: '19', withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns: 120 } } }); const at = { blockSeconds: 2.0, seconds: 7320 };
+  const [usual, more] = [false, true].map((early) => bestLanes({ data: [fast] }, 12_000n, new Set(), { ...at, early, known: new Set([M91]) })[0]); assert.deepEqual([usual, more].map((l) => [l.via, l.load.turns, l.floor, l.load.closeShare, l.load.coverShare]), [['force', 106, 8.12, 5, 5], ['force', 117, 8.34, 5, 8]]);
+  assert.ok(Math.abs(more.load.gn - usual.load.gn - 270 * 62_628 * 0.99) < 2, `${more.load.gn} ${usual.load.gn}`); assert.ok(more.value > 1.05 * usual.value, `${usual.value} ${more.value}`);
+  // The miner with 64 places keeps a quarter as before, and a miner that sells only 60 answers gets no more of them.
+  const big = { ...fast, places: 64, in_progress: 61, capacity_free_slots: 3 }; assert.deepEqual(plainTerms(big, { ...at, early: true }), plainTerms(big, at)); assert.deepEqual(sessionLoad(big, { ...at, early: true }), sessionLoad(big, at));
+  assert.equal(plainTerms({ ...fast, withoutSignedOffer: { otherwise: PLAIN.otherwise } }, { ...at, early: true }).maxTurns, 60);
 });
 
 test('answersToBuy: what the balance holds is bought in as many sessions as settle the most (2026-12-28)', async () => {

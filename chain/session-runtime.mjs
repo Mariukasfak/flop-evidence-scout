@@ -32,7 +32,7 @@
  *   goes the same way. 2026-12-26 20:00 UTC, 0x582ee3f5: 525 blocks for the one, 539 for the other, where
  *   closeBlocks keeps 240 (multi-turn.mjs nextTurn).
  */
-import { isBehind, isHeld } from './steady-rpc.mjs';
+import { isRefused } from './steady-rpc.mjs';
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (err) => String(err?.message ?? err);
@@ -134,7 +134,15 @@ export function tuneRuntime(rt, {
   // The SDK counts the allowance from authoredOpenedAt: from the first block on it holds all that the whole window may settle.
   // Only until the close has begun: a forced settle after it is still not sent before its time.
   let over = false; rt.closeNow = () => { over = true; };
-  rt.snapshot = async (id) => { const s = await look(id); return over && s.channel ? { ...s, channel: { ...s.channel, authoredOpenedAt: 0n } } : s; };
+  // A look that fails then is made again, as while the settlement is awaited: the SDK would go for a forced settle, which is off, and nothing would reach the miner.
+  rt.snapshot = async (id) => {
+    for (let since = null; ;) {
+      try { const s = await look(id); return over && s.channel ? { ...s, channel: { ...s.channel, authoredOpenedAt: 0n } } : s; } catch (err) {
+        since ??= now(); if (!over || now() - since > chainFaultMs) throw err;
+        await sleep(6000);
+      }
+    }
+  };
 
   if (deliverClose && findOutcome) {
     rt.close = async (claim, key, fromBlock) => {
@@ -235,7 +243,7 @@ export async function signingBlock(api, { looks = 3, maxLag = 5, back = 0 } = {}
  * nobody knew of (0xbeb5fff4).
  *
  * A call every node refuses because it does not know that block, or still holds the one before it (steady-rpc.mjs
- * isBehind and isHeld: sent six times by then), lies in no pool: .dead at once, and no reason to offer more.
+ * isRefused: sent six times by then), lies in no pool: .dead at once, and no reason to offer more.
  */
 export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
   let missed = 0;
@@ -254,7 +262,7 @@ export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, ev
       let over = false;
       // @polkadot/api answers a send only with the first status, which over HTTPS is the final one.
       const sent = send((r) => { if (r.status?.isFinalized) { over = true; missed = 0; } report(r); });
-      sent.catch((err) => { if (!over && (isBehind(err) || isHeld(err))) prepare.dead = { death, tip, nonce, refused: true }; over = true; });
+      sent.catch((err) => { if (!over && isRefused(err)) prepare.dead = { death, tip, nonce, refused: true }; over = true; });
       (async () => {
         while (!over) {
           await sleep(everyMs);

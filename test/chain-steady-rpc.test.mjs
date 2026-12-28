@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SteadyHttpProvider, rpcError, isPassing, isBehind, isHeld } from '../chain/steady-rpc.mjs';
+import { SteadyHttpProvider, rpcError, isPassing, isBehind, isHeld, isFull, isRefused } from '../chain/steady-rpc.mjs';
 
 /** A node behind fetch: blocks grow by one per finalized-head question once a transaction is known. */
 function fakeNode({ onSubmit = () => ({ result: '0xhash' }), includeAt = 12, fail = () => null } = {}) {
@@ -94,6 +94,11 @@ test('a node a block behind the one a call was signed on refuses it; the same by
   const held = { error: { code: 1014, message: 'Priority is too low: (80000000000000000 vs 80000000000000000)', data: 'The transaction has too low priority to replace another transaction already in the pool.' } };
   const soon = fakeNode({ onSubmit: (i) => (i < 3 ? held : i === 3 ? ban : { result: '0xhash' }), includeAt: 15 }); assert.equal((await watch(make(soon))).at(-1).finalized !== undefined, true);
   const never = fakeNode({ onSubmit: () => held }); await assert.rejects(watch(make(never)), (e) => isHeld(e) && !isBehind(e) && /Priority is too low/.test(e.message)); assert.equal(isHeld(new Error('1010: Invalid Transaction')), false);
+  // The waiting line of a node is full (2026-12-28 16:05 UTC, 8,192 calls): the same bytes are taken a moment later, or by another node.
+  const full = { error: { code: 1016, message: 'Immediately Dropped', data: "The transaction couldn't enter the pool because of the limit" } };
+  const room = fakeNode({ onSubmit: (i) => (i < 4 ? full : { result: '0xhash' }), includeAt: 15 }); assert.deepEqual(await watch(make(room)), [{ finalized: '0xh15' }]); assert.deepEqual([room.submitted.length, new Set(room.submitted).size], [4, 1]);
+  const packed = fakeNode({ onSubmit: () => full }); await assert.rejects(watch(make(packed)), (e) => isFull(e) && isRefused(e) && !isHeld(e) && !isBehind(e) && /because of the limit/.test(e.message)); assert.equal(packed.submitted.length, 6);
+  for (const m of ['1010: Invalid Transaction: Inability to pay some fees', '1012: Transaction is temporarily banned', '1013: Transaction is already imported', '10160: x']) assert.equal(isRefused(new Error(m)), false, m);
 });
 
 test('a transaction nobody includes is handed over again', async () => {

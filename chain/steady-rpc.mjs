@@ -40,6 +40,14 @@ export const isBehind = (err) => /^(?:Error: )?1010\b.*(?:ancient birth block|ba
  * the one before, dead on the finalized chain while the node has not seen that block yet. It lets go of it with its next ones.
  */
 export const isHeld = (err) => /^(?:Error: )?1014\b/.test(String(err?.message ?? err));
+/**
+ * Refused because the waiting line of the node that answered is full ("Immediately Dropped ... because of the limit"): it kept nothing of the call.
+ * 2026-12-28 16:05 UTC, 8,192 calls waiting: such an answer ended an opening of ours, and the search for a miner began anew. A moment later
+ * there is room again, or another node takes the same bytes.
+ */
+export const isFull = (err) => /^(?:Error: )?1016\b/.test(String(err?.message ?? err));
+/** One of the three: nothing of the call is in the network by this answer, and it may be sent again. */
+export const isRefused = (err) => isBehind(err) || isHeld(err) || isFull(err);
 
 const BY_HASH = new Set(['chain_getHeader', 'chain_getBlock', 'chain_getBlockHash']);
 
@@ -162,9 +170,9 @@ export class SteadyHttpProvider {
     for (let i = 0; ; i++) {
       if (sub.stopped) return; // forgotten between two sends: the next call has this one's nonce
       try { await this.send('author_submitExtrinsic', [hex]); break; } catch (err) {
-        if (isBehind(err) || isHeld(err)) refusal = err;
+        if (isRefused(err)) refusal = err;
         // A node that refused the bytes for being behind bans them for half an hour (1012): it says nothing new, another node may take them.
-        if (!err.rpc || isPassing(err) || isBehind(err) || isHeld(err) || (refusal && err.code === 1012)) { // no answer: it may be in the pool already
+        if (!err.rpc || isPassing(err) || isRefused(err) || (refusal && err.code === 1012)) { // no answer: it may be in the pool already
           unsure ||= !err.rpc;
           if (i < 5) { await this.opts.sleep(Math.min(8000, 700 * 2 ** i)); continue; }
           if (!unsure) throw refusal ?? err;

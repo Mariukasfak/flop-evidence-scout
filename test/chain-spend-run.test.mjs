@@ -75,7 +75,7 @@ const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sess
 // A look at the chain's fees comes first: above those the caller planned with it signs nothing and leaves no row.
 if (kind === 'refused' || !(fees() <= Number(opt('max-fee-mult')))) { event({ agent, what: 'refused' }); console.log('chain fee multiplier ' + fees() + ' is above the allowed ' + opt('max-fee-mult') + ': nothing signed'); process.exit(1); }
 if (!args.includes('--work') || !args.includes('--shelf')) { console.log('nothing to read'); process.exit(1); }
-const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), turns: Number(opt('max-turns')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
+const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), cover: Number(opt('cover-share')), turns: Number(opt('max-turns')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
 if (kind === 'gone') { await pause(60_000); event({ agent, what: 'open', cost: escrow + 790 }); throw new Error('Cannot read properties of null'); }
 const failed = (error, more = {}) => { row({ event: 'failed', error, causes: [], channelId: null, freeAfter: String(free(agent)), ...more }); console.log('FAILED ' + error); event({ agent, what: 'failed' }); process.exit(2); };
 if (kind === 'nothing') { await pause(30_000); failed('the offer expired. No channel was submitted'); }
@@ -160,6 +160,14 @@ test('six places of a small edge: up to 100 answers at the listed price, and the
   assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x.miner, y.miner], [NEXT, NEXT], r.out);
   for (const e of [x, y]) { assert.ok(e.turns >= 60 && e.turns <= 100, `${e.turns} answers`); assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
   assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
+});
+
+test('two sessions of ours that settled as soon as their work was covered: the next one gives its work more of the window (2026-12-28)', async (t) => {
+  const list = [[0, [row(NEXT, 'edge-53', { session_gflops: 1000, cap_gflops: 292_264, places: 28, in_progress: 12, capacity_free_slots: 11, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 120, maxDurationBlocks: 3600 } } })]]];
+  const was = (h, settled) => [h, { event: 'settled', miner: NEXT, channelId: `0x${h}`, minerPaid: '7', aggregateGn: '5000000', close: { handed: 100, covered: 800, settled, share: 5 } }];
+  const runs = await Promise.all([[was(3, 830), was(2, 825)], [was(3, 830), was(2, 1100)]].map((journal) => spendRun(t, { list, journal, store: 900, grants: { scout: [[0, 9300]] } })));
+  const [x, y] = runs.map((r) => r.of('scout', 'begin')[0]); assert.deepEqual([x?.share, x?.cover, y?.share, y?.cover], [5, 8, 5, 5], runs.map((r) => r.out).join('\n----\n'));
+  assert.match(runs[0].out, /a part in 8 of them for the settle/); assert.ok(runs.every((r) => r.of('scout', 'settled').length === 1));
 });
 
 test('a small balance goes into as many sessions of 60 answers as it holds, not into one of 12 FLOP (2026-12-28)', async (t) => {
@@ -361,7 +369,7 @@ test('a start that no lock names: nothing opens over it, and the next run looks 
 
 test('a session that hangs is ended with its channel in the journal, the one beside it is not touched', async (t) => {
   const r = await spendRun(t, { grants: rich, sessions: { scribe: ['hang'] } });
-  const row = r.journal.find((e) => e.event === 'failed'); assert.equal(row.agent, 'scribe', r.out); assert.match(row.error, /killed after 125 min/); assert.match(row.channelId, /^0xb+00$/);
+  const row = r.journal.find((e) => e.event === 'failed'); assert.equal(row.agent, 'scribe', r.out); assert.match(row.error, /killed after 125 min/); assert.match(row.channelId, /^0xb+00$/); assert.deepEqual(row.close, { share: 5 });
   const [y] = r.of('scout', 'begin'); const waited = y.t - r.of('scribe', 'begin')[0].t; assert.ok(waited >= 24 && waited < 36, `25 minutes without an answer, then the other one opens: ${waited}`); assert.equal(r.of('scout', 'settled').length, 1);
 });
 

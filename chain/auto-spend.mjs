@@ -51,7 +51,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
-import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -375,12 +375,14 @@ try {
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
     const kept = promiseKept(j); const refused = plainRefusals(j);
+    // Sessions that were settled as soon as the allowance held their work let the next ones carry more.
+    const early = settlesEarly(j);
     // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
     const sizeOf = (minMilli, via) => sizeSession({ escrow: via === 'force' ? forceEscrow : all, reach, minMilli, grown, openMilli: (via === 'force' ? plain : plan).openMilli });
     // What the agent holds for the route without an offer, and how many sessions the hours until its next grant hold (an unknown grant: one).
     const held = BigInt(free[a]) / MILLI_TO_PLANCK - plain.reserveMilli; const funded = Date.parse(claimState()?.[a]?.lastFundedAt ?? '');
     const purse = { milli: held, openMilli: plain.openMilli, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now() + POLICY.betweenMs) / (POLICY.sessionLaneMs + POLICY.betweenMs)) : 1 };
-    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse });
+    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse, early });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
     // Beside the other agent's session the look begins anew then, as long as one more session fits into the run: the
@@ -512,7 +514,7 @@ try {
       await later(LOOK_AGAIN_MS); continue;
     }
     const cost = pick.via === 'force' ? plain : plan;
-    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(cost.openMilli) / 1000}, reserve ${Number(cost.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${check ? ' (check only, nothing signed)' : ''}`);
+    console.log(`${a}: free ${flop(free[a])} FLOP, ${plan.why} (open about ${Number(cost.openMilli) / 1000}, reserve ${Number(cost.reserveMilli) / 1000}) -> escrow ${Number(sent) / 1000} FLOP${sent < part ? ' (first session on this miner or route: probe)' : part < escrow ? ` (one session of a split ${Number(escrow) / 1000} FLOP)` : ''} via ${pick.via} to ${pick.miner} ${pick.endpoint} ${pick.model} max-tokens ${sessionTokens(pick.maxTokens)}, up to ${load.turns} turns of ${load.turnTokens} tokens in ${load.window} blocks${load.coverShare > load.closeShare ? `, a part in ${load.coverShare} of them for the settle` : ''}${check ? ' (check only, nothing signed)' : ''}`);
     if (check) continue;
     // The prompt goes as a file (direct-session --prompt-file): the journal rows in it outgrow
     // the Windows command line. The lock is renewed so a long run is not taken for a stale one.
@@ -539,7 +541,7 @@ try {
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),
       '--max-fee-mult', plan.planMult.toFixed(2), '--prompt-file', promptPath, '--work', '--shelf', '--max-turns', String(load.turns),
-      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--close-share', String(load.closeShare), '--plan-gn', String(load.gn), ...(load.rate ? ['--plan-rate', String(load.rate)] : []), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
+      '--first-tokens', String(load.firstTokens), '--turn-tokens', String(load.growTokens), '--window', String(load.window), '--close-share', String(load.closeShare), '--cover-share', String(load.coverShare), '--plan-gn', String(load.gn), ...(load.rate ? ['--plan-rate', String(load.rate)] : []), '--time-limit', String(Math.floor(limitMs / 1000)), ...(fastFail(sent, free[a], { mult }) ? ['--fast-fail'] : [])
     ], { timeout: limitMs, hear: (said) => { if (/ turn 0: \d+ G_n/.test(said)) mine.end(); } });
     doing.set(a, 'looking'); clearTimeout(late); mine.end();
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/);
@@ -547,7 +549,7 @@ try {
     try { fs.appendFileSync(path.join(HERE, 'direct-session-full.log'), `=== ${new Date().toISOString()} ${a} exit ${r.status}${r.error ? ` (${r.error.message})` : ''}\n${out.join('\n')}\n`); } catch { /* diagnosis only */ }
     // Ended here, or broken off by a fault of its own: either way it may have left no result.
     if (r.status !== 0) {
-      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs, status: r.status });
+      const row = killedSessionRow(journal(), a, { miner: pick.miner, maxFlop: BigInt(sent) * MILLI_TO_PLANCK, ms: limitMs, status: r.status, share: load.closeShare });
       // Its settle may still land (2026-12-26 20:48 UTC, 0x582ee3f5: eleven minutes later): with the
       // channel's id in the row the next runs see that, or refund it after its window. A session ended
       // before it could say its channel is searched for on chain (channel-opened.mjs), and the row is

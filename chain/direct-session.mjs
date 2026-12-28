@@ -48,7 +48,7 @@ import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
 import { tuneRuntime, closeDelivery, quickSigner } from './session-runtime.mjs';
-import { installExtraTurns, runExtraTurns, pauseMs, TURN_POLICY } from './multi-turn.mjs';
+import { installExtraTurns, runExtraTurns, pauseMs, sharesOf, TURN_POLICY } from './multi-turn.mjs';
 import { workQueue, shelfOf } from './work-queue.mjs';
 import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
 
@@ -75,14 +75,14 @@ const promptFile = opt('prompt-file');
 const sessionLog = path.join(DATA, 'data/local', `session-${agent}.log`);
 const say = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); try { fs.appendFileSync(sessionLog, `${l}\n`); } catch { /* only for looking */ } };
 const maxTurns = Number(opt('max-turns', '1'));
-if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
+if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.earlyTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.earlyTurns}`); process.exit(1); }
 const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 39_000) { console.log(`--${name} must be 1000..39000`); process.exit(1); } return n; };
 const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
 const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);
 const window = opt('window') === undefined ? null : Number(opt('window'));
 if (window !== null && !(Number.isSafeInteger(window) && window >= 300)) { console.log('--window must be 300 blocks or more'); process.exit(1); }
-const closeShare = opt('close-share') === undefined ? null : Number(opt('close-share'));
-if (closeShare !== null && !(Number.isSafeInteger(closeShare) && closeShare >= 3 && closeShare <= 15)) { console.log('--close-share must be 3..15'); process.exit(1); }
+const share = (name) => { const n = opt(name) === undefined ? null : Number(opt(name)); if (n !== null && !(Number.isSafeInteger(n) && n >= 3 && n <= 15)) { console.log(`--${name} must be 3..15`); process.exit(1); } return n; };
+const closeShare = share('close-share'); const coverShare = share('cover-share');
 const timeLimit = opt('time-limit') === undefined ? null : Number(opt('time-limit'));
 if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must be 600 seconds or more'); process.exit(1); }
 // --plan-gn: what the caller expects to settle, --plan-rate: the G_n a block it counts with, for the journal (spend-lib promiseKept compares).
@@ -177,7 +177,7 @@ try {
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
     maxTurns, log: say, notTaken: () => quick?.dead ?? null, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
-    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = blocks; }
+    findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = { ...blocks, ...(closeShare === null ? {} : { share: closeShare }) }; }
   });
   // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
   quick = quickSigner(api, signer, { era: 2 * CALL_LIFE, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
@@ -202,7 +202,7 @@ try {
         next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
         done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
       }
-    }, closeShare === null ? TURN_POLICY : { ...TURN_POLICY, closeShare: BigInt(closeShare) }); } finally { rt.closeNow(); }
+    }, sharesOf(closeShare, coverShare)); } finally { rt.closeNow(); }
     say(`${live.turnsVerified()} turns, ${live.aggregateGn()} G_n: ${ended}`);
   }, say);
   const session = runDirectSession(options, rt);

@@ -773,11 +773,11 @@ export const openedId = (printed) => /channel (0x[0-9a-f]{64}) is on the chain/i
  * channel was acked but never attested, refunded by timeout). null when a result exists. status: the
  * exit code of one that broke off by itself.
  */
-export function killedSessionRow(journal, agent, { miner, maxFlop, ms, status = null }, now = Date.now()) {
+export function killedSessionRow(journal, agent, { miner, maxFlop, ms, status = null, share = null }, now = Date.now()) {
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event !== 'start') return null;
-  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: status === null ? `direct-session killed after ${Math.round(ms / 60_000)} min without a result` : `direct-session broke off without a result (exit ${status})`, channelId: null, freeAfter: null };
+  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: status === null ? `direct-session killed after ${Math.round(ms / 60_000)} min without a result` : `direct-session broke off without a result (exit ${status})`, ...(share === null ? {} : { close: { share } }), channelId: null, freeAfter: null };
 }
 
 /**
@@ -1062,6 +1062,19 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
   const places = (e) => (Number(e.rate) > 0 && Number(e.planRate) > 0 ? Math.min(1, Number(e.rate) / Number(e.planRate)) : 1);
   const promised = (rows) => { const chance = rows.filter((e) => places(e) < 0.6).length < 2; return sum(rows, (e) => Number(e.planGn) * (chance ? places(e) : 1)); };
   return new Map([...by].map(([k, rows]) => [k, sum(rows, (e) => Number(e.aggregateGn ?? 0)) / promised(rows)]).map(([k, part]) => [k, part >= 0.6 && by.get(k).length < 3 ? 1 : Math.min(1, Math.max(0.1, part))]));
+}
+
+/**
+ * Is a session whose settlement went to the miner ahead of the allowance settled as soon as that holds its work? By our own last
+ * four of them at this operator's miners (the journal's close: the blocks at which it was handed over, covered and settled): two at
+ * least, and each within half of the part of the window a session keeps for it then (multi-turn earlyShare). One that came later or not
+ * at all takes that back until four newer ones are good. 2026-12-28: 18 of 18 such sessions of others were settled, 6 to 41 blocks after
+ * it at two small edges, 42 to 387 at the one with 64 places, whose sessions keep more (share under 5) and do not count here.
+ */
+export function settlesEarly(journal, { operator = 'tensormesh', least = 2, last = 4, ahead = 240, late = 225 } = {}) {
+  const told = journal.filter((e) => e.close && !(e.close.share < 5) && ((e.event === 'failed' && e.channelId && /direct-session killed after/.test(String(e.error)))
+    || (['settled', 'failed'].includes(e.event) && e.operator === operator && e.close.covered - e.close.handed >= ahead && !(e.close.settled < e.close.covered)))).slice(-last);
+  return told.length >= least && told.every((e) => isPaidSettle(e) && e.close.settled - e.close.covered <= late);
 }
 
 /**

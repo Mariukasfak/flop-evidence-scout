@@ -236,7 +236,7 @@ test('the session program reads from its agent\'s shelf, as the run fills it', (
   assert.match(fs.readFileSync(new URL('../chain/auto-spend.mjs', import.meta.url), 'utf8'), /'--work', '--shelf',/);
   // Its chain calls (session-runtime quickSigner, tuneRuntime): 8 blocks to live, signed on one 8 before the best; an open begins only while the offer lasts for two of them.
   assert.match(src, /const CALL_LIFE = 8;/); assert.match(src, /landTries: 12, offerRoom: 2 \* CALL_LIFE,/); assert.match(src, /quickSigner\(api, signer, \{ era: 2 \* CALL_LIFE, life: CALL_LIFE, sameTip: Infinity,/);
-  assert.match(src, /release: \(job, why, failed\) => queue\.release\(job, why, \{ failed \}\)\s+\}\s+\}, closeShare === null \? TURN_POLICY : \{ \.\.\.TURN_POLICY, closeShare: BigInt\(closeShare\) \}\);/, 'the part of the window the run asked to keep');
+  assert.match(src, /release: \(job, why, failed\) => queue\.release\(job, why, \{ failed \}\)\s+\}\s+\}, sharesOf\(closeShare, coverShare\)\);/, 'the part of the window the run asked to keep');
 });
 
 // A help site: n questions, one a day, each with two answers; from the newest on, 100 a page.

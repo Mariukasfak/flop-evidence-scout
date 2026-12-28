@@ -38,6 +38,13 @@ export const TURN_POLICY = Object.freeze({
   closeShare: 5n,
   crowdShare: 4n,
   crowd: 40,
+  // What the miner proved before the allowance held it needs only its settle behind that block: an eighth of the window, 450 blocks of 3,600,
+  // twelve minutes of the caller's clock (of 261 stretches of 900 blocks on 2026-12-27/28 nine in ten ended 3 minutes later than their pace
+  // before had said, the worst 7) and answers for what more it carries. Only while our own sessions show it (spend-lib settlesEarly), never at
+  // the miner with 64 places. Six places of a fast small edge settle 193M G_n then, 177M before.
+  earlyShare: 8n,
+  earlyMs: 12 * 60_000,
+  earlyTurns: 117,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
   // How far the questions may run ahead of the allowance. Until 2026-12-28 each one waited until its work could be settled when it
@@ -113,22 +120,25 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
  * What one session with this miner can carry. m: its row on the operator's list (GET /api/miners:
  * maxTurns, maxDurationBlocks, session_gflops = G_n a block for one session, cap_gflops = G_n a
  * second of the whole miner, in_progress), or null when it is not listed. seconds: how long the
- * caller lets the session run. closeShare is the part of the window kept for the settle, for the session (--close-share).
+ * caller lets the session run. early: our last sessions were settled as soon as the allowance held their work.
+ * closeShare is the part of the window kept for the proof and the settle, coverShare the part behind the block at which the
+ * allowance holds the work, both for the session (--close-share, --cover-share).
  * The miner's speed is shared with about half of the sessions beside ours, the others wait for their
  * allowance: edge-03 with 16-23 of them read 12,700-15,100 G_n a second of ours, a tenth of its
  * capacity (2026-12-22). turnTokens is what that lets us expect; the session measures every turn and
  * goes up to growTokens (runExtraTurns), the most a turn may read at a miner whose limits we know.
- * Returns { turns, window (blocks), closeShare, firstTokens, turnTokens, growTokens, gn (what should settle), rate (G_n a block that counts with), tokens (reading it takes) }.
+ * Returns { turns, window (blocks), closeShare, coverShare, firstTokens, turnTokens, growTokens, gn (what should settle), rate (G_n a block that counts with), tokens (reading it takes) }.
  */
-export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
+export function sessionLoad(m, { blockSeconds = null, seconds = null, early = false } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
-  const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
+  const soon = early && num(m?.session_gflops) !== null && !(num(m?.places) >= policy.crowd) && !(num(m?.cap_gflops) < 2 * num(m.session_gflops));
+  const turns = Math.min(soon ? policy.earlyTurns : policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
   const speed = num(blockSeconds) ?? policy.slowBlock;
   const window = Math.floor(num(m?.maxDurationBlocks) ?? policy.minWindow);
-  const closeShare = (num(m?.in_progress) ?? 0) >= policy.crowd ? policy.crowdShare : policy.closeShare;
+  const closeShare = (num(m?.in_progress) ?? 0) >= policy.crowd ? policy.crowdShare : policy.closeShare; const coverShare = soon ? policy.earlyShare : closeShare;
   // The last turn ends where the settle begins, by the channel's window or by the clock of whoever ends us.
-  const byClock = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / speed)) - Math.ceil(policy.settleMs / 1000 / speed);
-  const usable = Math.max(0, Math.min(window - Number(closing(0n, BigInt(window), { ...policy, closeShare })), byClock) - Number(policy.turnBlocks));
+  const byClock = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / speed)) - Math.ceil((soon ? policy.earlyMs : policy.settleMs) / 1000 / speed);
+  const usable = Math.max(0, Math.min(window - Number(closing(0n, BigInt(window), { ...policy, closeShare: coverShare })), byClock) - Number(policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
   const most = cap === null ? policy.turnTokens : tokensFor(cap / ((num(m.in_progress) ?? 0) / 2 + 1) * policy.turnSeconds, policy);
@@ -137,12 +147,34 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const firstTokens = Math.min(turnTokens, policy.mostFirstTokens, Math.max(policy.firstTokens, Math.round(turnTokens * policy.firstShare)));
   const first = promptGn(firstTokens, policy); const each = promptGn(turnTokens, policy);
   const gn = Math.round(Math.min(allowed, first + (turns - 1) * each));
-  return { turns, window, closeShare: Number(closeShare), firstTokens, turnTokens, growTokens, gn, rate, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
+  return { turns, window, closeShare: Number(closeShare), coverShare: Number(coverShare), firstTokens, turnTokens, growTokens, gn, rate, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
 /** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or the window's closeShare, or half as many again as the miner's answer to our open took (landing), at most two fifths. */
 const lasting = (channel, window) => (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
 export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), lasts / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
+/**
+ * Milliseconds a block takes, by the looks at the chain so far ([{ block, at }], each 100 blocks or more after the one before it): the
+ * middle one of the last nine stretches. So a chain that stands still for some minutes is not taken for a slow one, one that has changed
+ * its pace soon is, and two looks at nodes that are far apart say little.
+ */
+export const paceOf = (marks, policy = TURN_POLICY) => {
+  const usual = policy.slowBlock * 1000; const l = marks.slice(-10);
+  const each = l.slice(1).map((m, i) => (m.at - l[i].at) / Number(m.block - l[i].block)).sort((x, y) => x - y);
+  return each.length ? Math.min(Math.max(each[each.length >> 1], usual / 2), 1.15 * usual) : usual;
+};
+/**
+ * Nothing is asked ahead of the allowance: the miner refused that once, or our channel holds half of its capacity or more, and a fall
+ * of that capacity would leave the work without a settle.
+ */
+const tied = (channel, paced) => paced || (typeof channel?.snapshotCap === 'bigint' && typeof channel.currentCap === 'bigint' && channel.currentCap < 2n * channel.snapshotCap);
+/** How many of them lie behind the block at which the allowance holds the work: as many, or coverShare's part when the miner has proved it by then (it answers ahead of the allowance). */
+const covering = (landing, lasts, onTime, policy) => closing(landing, lasts, onTime || !policy.coverShare ? policy : { ...policy, closeShare: policy.coverShare });
+/** The policy of one session: the two parts of its window that its caller planned with (sessionLoad), null for the usual ones. */
+export const sharesOf = (closeShare = null, coverShare = null, policy = TURN_POLICY) => {
+  const close = closeShare === null ? policy.closeShare : BigInt(closeShare); const cover = coverShare === null ? close : BigInt(coverShare);
+  return { ...policy, closeShare: close, coverShare: cover, coverMs: cover > close ? policy.earlyMs : policy.coverMs };
+};
 
 /**
  * May one more turn of about estGn start? { go, ahead: blocks until the allowance holds it } | { wait: blocks } | { stop: why }.
@@ -160,10 +192,11 @@ export function nextTurn({ block, channel, aggregateGn, turns, estGn, basePerTur
   if (basePerTurn * BigInt(turns + 1) + total * (channel.pricePerGn ?? 0n) > channel.escrow) return { stop: 'the escrow covers no further turn' };
   const allowedAt = channel.authoredOpenedAt + ceilDiv(total, rate);
   const lasts = lasting(channel, window); const end = channel.openedAt + lasts;
-  const doneAt = block + policy.turnBlocks > allowedAt ? block + policy.turnBlocks : allowedAt;
-  if (doneAt + closing(landing, lasts, policy) > end) return { stop: 'the window leaves no room for another turn and the settle' };
+  // The proof takes its time from the last answer on, the settle its own from the allowance on.
+  const onTime = tied(channel, paced);
+  if (block + policy.turnBlocks + closing(landing, lasts, policy) > end || allowedAt + covering(landing, lasts, onTime, policy) > end) return { stop: 'the window leaves no room for another turn and the settle' };
   if (coverBy !== null && allowedAt > coverBy) return { stop: 'the clock leaves no room for another turn and the settle' };
-  const early = allowedAt - policy.turnBlocks - block; const wait = early - (paced ? 0n : policy.aheadBlocks);
+  const early = allowedAt - policy.turnBlocks - block; const wait = early - (onTime ? 0n : policy.aheadBlocks);
   return wait > 0n ? { wait: Number(wait) } : { go: true, ahead: early > 0n ? Number(early) : 0 };
 }
 
@@ -180,9 +213,9 @@ export function turnFault(err) {
 }
 
 /** G_n the channel can still settle by the end of the window, or by coverBy, at its own rate. */
-export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, coverBy = null }, policy = TURN_POLICY) {
+export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, coverBy = null, paced = false }, policy = TURN_POLICY) {
   if (channel?.state !== 'Open' || channel.snapshotCap === null || channel.currentCap === null) return 0;
-  const lasts = lasting(channel, window); const last = channel.openedAt + lasts - closing(landing, lasts, policy);
+  const lasts = lasting(channel, window); const last = channel.openedAt + lasts - covering(landing, lasts, tied(channel, paced), policy);
   const blocks = (coverBy !== null && coverBy < last ? coverBy : last) - channel.authoredOpenedAt;
   return Math.max(0, Number(min(channel.snapshotCap, channel.currentCap) * policy.capPct / 100n * blocks - aggregateGn));
 }
@@ -201,13 +234,11 @@ export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, co
  * refusals: how many questions the miner sent back unread so far; the runtime sends those again by itself (session-runtime.mjs).
  */
 export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, refusals = () => 0, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
-  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; let start = null;
-  // The pace counts from 100 blocks on, and a chain that stands still for a while is not taken for a slow one.
-  const coverBy = ({ block }) => {
+  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; const marks = [];
+  const coverBy = ({ block, channel }) => {
     if (endsAt === null) return null;
-    start ??= { block, at: now() }; const passed = Number(block - start.block); const usual = policy.slowBlock * 1000;
-    const pace = passed >= 100 ? Math.min((now() - start.at) / passed, 1.15 * usual) : usual;
-    return block + BigInt(Math.max(0, Math.floor((endsAt - policy.coverMs - now()) / pace)));
+    if (!marks.length || block - marks.at(-1).block >= 100n) marks.push({ block, at: now() });
+    return block + BigInt(Math.max(0, Math.floor((endsAt - (tied(channel, paced) ? TURN_POLICY.coverMs : policy.coverMs) - now()) / paceOf(marks, policy))));
   };
   const learn = (receipt, tokens, seconds) => {
     const real = Number(receipt.promptTokens ?? 0n);
@@ -223,7 +254,7 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     const turns = session.turnsVerified();
     if (turns >= maxTurns) return `turn limit ${maxTurns}`;
     const most = Math.min(top, speeds.length ? tokensFor(Math.max(...speeds) * limit, policy) : Infinity);
-    const here = await snapshot(); const by = coverBy(here); const room = tokensFor(roomLeft({ ...here, aggregateGn: session.aggregateGn(), window, coverBy: by }, policy), { ...policy, gnPerToken: base });
+    const here = await snapshot(); const by = coverBy(here); const room = tokensFor(roomLeft({ ...here, aggregateGn: session.aggregateGn(), window, coverBy: by, paced }, policy), { ...policy, gnPerToken: base });
     const job = await work.next(scale, Math.max(policy.leastTokens, Math.min(most, room)));
     if (!job) return 'nothing unread is left';
     const estGn = BigInt(promptGn(job.tokens * scale, { ...policy, gnPerToken: base }));
@@ -245,8 +276,8 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       });
     } catch (err) {
       const same = session.turnsVerified() === turns; const fault = same ? turnFault(err) : null; const took = (now() - began) / 1000;
-      // Refused ahead of the allowance: for that alone, unless it names the length, or says that the count of turns is another or the end has come.
-      const said = String(err.message); const early = fault ? faults > 0 || (fault === 'size' && !/context|length|too (?:long|large)/i.test(said)) : /\/session\/turn → 4\d\d\b/.test(said) && !/index|clos/i.test(said);
+      // Refused ahead of the allowance: for that alone, unless it names the question's length. Taken for it wrongly, a refusal costs one wait; the other way round, the session.
+      const said = String(err.message); const early = fault ? faults > 0 || (fault === 'size' && !/context|length|token|prompt|payload|entity/i.test(said)) : /\/session\/turn → 4\d\d\b/.test(said);
       if (!paced && same && v.ahead > 0 && early) {
         paced = true; faults = 0; work.release(job, err.message, false);
         log(`turn ${turns} failed ${v.ahead} blocks ahead of the allowance: ${String(err.message).slice(0, 200)}; from here on each waits for it`);

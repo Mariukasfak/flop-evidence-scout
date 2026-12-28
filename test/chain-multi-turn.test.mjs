@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, closing, TURN_POLICY } from '../chain/multi-turn.mjs';
+import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, closing, sharesOf, paceOf, TURN_POLICY } from '../chain/multi-turn.mjs';
 import { openedId } from '../chain/spend-lib.mjs';
 import { tuneRuntime, refusedEarly, worthResending, closeDelivery } from '../chain/session-runtime.mjs';
 import { workQueue, estTokens } from '../chain/work-queue.mjs';
 
-const channel = (o = {}) => ({ state: 'Open', snapshotCap: 6500n, currentCap: 6600n, pricePerGn: 0n, escrow: 10n ** 18n, authoredOpenedAt: 1000n, openedAt: 1003n, maxDuration: 1200n, ...o });
+const channel = (o = {}) => ({ state: 'Open', snapshotCap: 6500n, currentCap: 26_000n, pricePerGn: 0n, escrow: 10n ** 18n, authoredOpenedAt: 1000n, openedAt: 1003n, maxDuration: 1200n, ...o });
 
 test('nextTurn: a turn starts so far ahead of the allowance at most, and never when its work is settleable only in the last blocks', () => {
   const ask = (o, policy = { aheadBlocks: 0n }) => nextTurn({ block: 1100n, aggregateGn: 300_000n, turns: 1, estGn: 470_000n, maxTurns: 12, ...o, channel: channel(o.channel) }, { ...TURN_POLICY, capPct: 88n, ...policy });
@@ -19,6 +19,8 @@ test('nextTurn: a turn starts so far ahead of the allowance at most, and never w
   // Since 2026-12-28 the questions run ahead of it; one the miner refused so early is asked again when it is covered (paced).
   assert.deepEqual(ask({}, {}), { go: true, ahead: 5 }); assert.deepEqual(ask({ paced: true }, {}), { wait: 5 });
   const far = { block: 1010n, aggregateGn: 6_500_000n, channel: { maxDuration: 3600n } }; assert.deepEqual(ask(far, {}), { wait: 1219 - 30 - 10 - 900 }); assert.deepEqual(ask({ ...far, block: 1300n }, {}), { go: true, ahead: 1219 - 30 - 300 });
+  // A miner whose channel holds half of its capacity or more is asked nothing ahead: were that capacity to fall, the work would find no settle.
+  assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 12_999n } }, {}), { wait: 1219 - 30 - 10 }); assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 13_000n } }, {}), ask(far, {}));
   // The allowance has to hold the work by coverBy too, however early it is asked for.
   assert.deepEqual(ask({ coverBy: 1135n }, {}), { go: true, ahead: 5 }); assert.match(ask({ coverBy: 1134n }, {}).stop, /the clock leaves no room/);
   assert.match(ask({ turns: 12 }).stop, /turn limit 12/);
@@ -37,6 +39,36 @@ test('promptGn follows the measured turns and tokensFor is its inverse', () => {
   // Channels settled on qwen3-14b, 2026-12-22/23.
   for (const [tokens, gn] of [[9000, 313_236], [13_000, 468_684], [16_000, 593_871], [20_000, 772_257], [26_000, 1_064_411]]) assert.ok(Math.abs(promptGn(tokens) / gn - 1) < 0.02, `${tokens}: ${promptGn(tokens)}`);
   for (const n of [1000, 13_000, 36_000]) assert.ok(Math.abs(tokensFor(promptGn(n)) - n) <= 1);
+});
+
+test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves more of the window for work (2026-12-28)', () => {
+  const e53 = { maxTurns: 120, maxDurationBlocks: 3600, places: 28, session_gflops: 62_628, cap_gflops: 292_276, in_progress: 12 }; const at = { blockSeconds: 2, seconds: 7320 };
+  const usual = sessionLoad(e53, at); const early = sessionLoad(e53, { ...at, early: true }); const blocks = (l) => Math.round(l.gn / (62_628 * Number(TURN_POLICY.capPct) / 100));
+  assert.deepEqual([usual.turns, usual.closeShare, usual.coverShare, blocks(usual)], [106, 5, 5, 2850]); assert.deepEqual([early.turns, early.closeShare, early.coverShare, blocks(early)], [117, 5, 8, 3120]);
+  assert.ok(promptGn(early.firstTokens) + 116 * promptGn(TURN_POLICY.mostTokens) > 1.02 * early.gn, 'the answers paid for suffice'); assert.equal(sessionLoad({ ...e53, maxTurns: 100 }, { ...at, early: true }).turns, 100);
+  // Slow blocks: the clock ends it, twelve minutes before the end instead of twenty.
+  const slow = { blockSeconds: 2.4, seconds: 7320 }; assert.deepEqual([blocks(sessionLoad(e53, slow)), blocks(sessionLoad(e53, { ...slow, early: true }))], [3050 - 500 - 30, 3050 - 300 - 30]);
+  // The miner with 64 places, however many are taken, and one that is not on the list: as before.
+  for (const m of [{ ...e53, places: 64, in_progress: 60 }, { ...e53, places: 64 }, { ...e53, cap_gflops: 125_255 }, null]) assert.deepEqual(sessionLoad(m, { ...at, early: true }), sessionLoad(m, at));
+  assert.deepEqual(sharesOf(), { ...TURN_POLICY, coverShare: 5n }); assert.deepEqual(sharesOf(4, 4), { ...TURN_POLICY, closeShare: 4n, coverShare: 4n }); assert.deepEqual(sharesOf(4), sharesOf(4, 4)); assert.deepEqual(sharesOf(5, 8), { ...TURN_POLICY, coverShare: 8n, coverMs: TURN_POLICY.earlyMs });
+  // The allowance holds the work by block 3,150 of 3,600 then; the last question is still asked by 2,850, and where nothing is answered ahead a fifth is kept.
+  const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 3600n, snapshotCap: 100_000n, currentCap: 400_000n, escrow: 10n ** 21n }); const rate = 99_000n;
+  const ask = (block, covered, policy, o = {}) => nextTurn({ block: 1000n + block, channel: c, aggregateGn: rate * covered - 1_700_000n, turns: 90, estGn: 1_700_000n, maxTurns: 117, ...o }, policy);
+  assert.ok(ask(2500n, 2880n, sharesOf(5, 5)).go); assert.match(ask(2500n, 2881n, sharesOf(5, 5)).stop, /the window/); assert.ok(ask(2500n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2500n, 3151n, sharesOf(5, 8)).stop, /the window/);
+  assert.ok(ask(2850n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2851n, 3150n, sharesOf(5, 8)).stop, /the window/); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), { paced: true }).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), { paced: true }).stop, /the window/);
+  const room = (policy, paced) => roomLeft({ channel: c, aggregateGn: 0n, paced }, policy); assert.deepEqual([room(sharesOf(5, 5)), room(sharesOf(5, 8)), room(sharesOf(5, 8), true)], [2880, 3150, 2880].map((n) => 99_000 * n));
+  // A miner whose channel holds more than half of its capacity is asked nothing ahead, so a fifth is kept there too.
+  const full = (o) => ({ channel: { ...c, currentCap: 199_999n }, ...o }); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), full()).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), full()).stop, /the window/); assert.equal(roomLeft(full({ aggregateGn: 0n }), sharesOf(5, 8)), 99_000 * 2880);
+});
+
+test('paceOf: the middle one of the last nine stretches of blocks (2026-12-28)', () => {
+  // seconds: what each stretch of 100 blocks took.
+  const marks = (...seconds) => { const l = [{ block: 1000n, at: 0 }]; for (const s of seconds) l.push({ block: l.at(-1).block + 100n, at: l.at(-1).at + s * 1000 }); return l; }; const usual = TURN_POLICY.slowBlock * 1000; const pace = (...s) => paceOf(marks(...s));
+  assert.equal(paceOf([]), usual); assert.equal(pace(), usual); assert.equal(pace(210), 2100);
+  // Ten minutes without a block are one stretch, wherever they lie; a slower chain is one after five of them, and what was before the last nine is forgotten.
+  assert.equal(pace(210, 810, 210, 210), 2100); assert.equal(pace(190, 190, 190, 190, 190, 190, 230, 230, 230, 230), 1900); assert.equal(pace(190, 190, 190, 190, 190, 230, 230, 230, 230, 230), 2300); assert.equal(pace(...Array(9).fill(250), ...Array(9).fill(190)), 1900);
+  // Never beyond a seventh slower than usual, nor twice as quick: the first looks may have gone to two nodes far apart.
+  assert.equal(pace(900), 1.15 * usual); assert.deepEqual([pace(0), pace(1)], [usual / 2, usual / 2]);
 });
 
 test('sessionLoad: a session is as large as the miner it goes to allows (list of 2026-12-23)', () => {
@@ -59,7 +91,7 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
   const gc = sessionLoad({ maxTurns: 4, maxDurationBlocks: 3600, session_gflops: 24477, cap_gflops: 146_862, in_progress: 1 }, at);
   assert.equal(gc.turns, 4); assert.equal(gc.turnTokens, TURN_POLICY.mostTokens); assert.equal(gc.window, 3600); assert.ok(gc.tokens <= 3 * TURN_POLICY.mostTokens + TURN_POLICY.mostFirstTokens);
   // Not on the list, or the pace unknown: careful numbers. Little time left: less work, the same channel.
-  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, closeShare: 5, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), rate: null, tokens: 48_000 }); assert.equal(e11.rate, 14886);
+  assert.deepEqual(sessionLoad(null), { turns: 4, window: 1200, closeShare: 5, coverShare: 5, firstTokens: 9000, turnTokens: 13_000, growTokens: 13_000, gn: promptGn(9000) + 3 * promptGn(13_000), rate: null, tokens: 48_000 }); assert.equal(e11.rate, 14886);
   const short = sessionLoad({ maxTurns: 20, maxDurationBlocks: 2400, session_gflops: 14886, cap_gflops: 491265, in_progress: 16 }, { ...at, seconds: 2400 }); assert.equal(short.window, 2400); assert.ok(short.gn > 0.45 * e11.gn && short.gn < 0.5 * e11.gn, JSON.stringify(short));
   // More time than an hour is used, up to the end of the miner's own window (2026-12-26), whichever comes first (2026-12-28).
   const e58 = { maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }; const long = sessionLoad(e58, { blockSeconds: 1.757, seconds: 6720 });
@@ -75,7 +107,7 @@ async function turnsAt(took, { fail = () => {}, turns = 8, first = 16_000, chan 
   let clock = 0; const asked = []; const strikes = []; const lines = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0);
   const ended = await runExtraTurns({
     session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, now: () => clock, log: (l) => lines.push(l),
-    snapshot: async () => ({ block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 60_000n, ...chan }) }), pause: async (blocks) => { clock += blocks * 1700; },
+    snapshot: async () => ({ block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 240_000n, ...chan }) }), pause: async (blocks) => { clock += blocks * 1700; },
     chatTurn: async (request) => { const size = Number(request.messages[0].content); n++; clock += took(size, n) * 1000; fail(size, n); done++; const g = BigInt(promptGn(size)); gn += g; return { gN: g, promptTokens: BigInt(size) }; },
     work: { next: (scale, most) => { const tokens = Math.round(Math.min(TURN_POLICY.mostTokens, most) / scale); asked.push(tokens); return { prompt: String(tokens), tokens }; }, done: () => {}, release: (_j, _w, failed) => strikes.push(failed) }
   });
@@ -118,7 +150,7 @@ test('tuneRuntime: an offer that is gone for a moment is asked for again, a wron
 
 test('runExtraTurns: the turns fill what the channel itself may settle, no more', async () => {
   // Window 1,200 blocks less 240 for the settle, 99% of 21,000 G_n a block: 20M; twice the rate gives twice that.
-  const at = (rate) => turnsAt(() => 16, { turns: 60, window: 1200, chan: { snapshotCap: rate, currentCap: rate, openedAt: 1000n } });
+  const at = (rate) => turnsAt(() => 16, { turns: 60, window: 1200, chan: { snapshotCap: rate, currentCap: 4n * rate, openedAt: 1000n } });
   const one = await at(21_000n); const two = await at(42_000n);
   assert.match(one.ended, /no room for another turn/); assert.ok(one.gn > 18.7e6 && one.gn <= 20e6, `${one.gn}`); assert.ok(two.gn > 38e6 && two.gn <= 40e6, `${two.gn}`);
   const left = roomLeft({ channel: channel({ snapshotCap: 21_000n, currentCap: 20_000n, openedAt: 1000n }), aggregateGn: 1_000_000n, window: 1000 });
@@ -130,7 +162,7 @@ test('runExtraTurns: a short question does not make the next ones shorter (2026-
   const run = async (short) => {
     const asked = []; let done = 1; let gn = 1_000_000n; let n = 0;
     await runExtraTurns({ session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: 700_000n, promptTokens: 14_400n }, firstTokens: 16_000, firstSeconds: 10, basePerTurn: 0n, maxTurns: 6, now: () => 0,
-      snapshot: async () => ({ block: 1010n + BigInt(done * 200), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 60_000n }) }), pause: async () => {},
+      snapshot: async () => ({ block: 1010n + BigInt(done * 200), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 240_000n }) }), pause: async () => {},
       chatTurn: async (request) => { const t = Number(request.messages[0].content); done++; const real = t === short ? Math.round(t * 1.25) : Math.round(t * 0.9); gn += BigInt(promptGn(real)); return { gN: BigInt(promptGn(real)), promptTokens: BigInt(real) }; },
       work: { next: (scale, most) => { const t = ++n === 2 ? short : Math.round(Math.min(TURN_POLICY.mostTokens, most) / scale); asked.push(t); return { prompt: String(t), tokens: t }; }, done: () => {}, release: () => {} } });
     return asked.map((t) => (t === short ? t : Math.round(t * 0.9)));
@@ -158,14 +190,17 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   const long = await turnsAt(() => 16, { fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } });
   assert.equal(long.ended, 'turn limit 8'); assert.deepEqual(long.strikes, [false]); assert.ok(long.asked.at(-1) > 31_000 && long.asked.at(-1) < 33_000, `${long.asked}`);
   // Ahead of the allowance (2026-12-28): a refusal says that it is too early, not that the text is bad, and so do two answers in a row that did not come; a prompt that is too long is only that.
-  const early = { turns: 10, chan: { snapshotCap: 30_000n, currentCap: 30_000n } }; const waits = (r) => r.lines.filter((l) => /from here on each waits for it/.test(l)).length; const refuse = () => { throw new Error('miner rejected the turn before serving it (HTTP 403): not covered'); };
+  const early = { turns: 10, chan: { snapshotCap: 30_000n, currentCap: 120_000n } }; const waits = (r) => r.lines.filter((l) => /from here on each waits for it/.test(l)).length; const refuse = () => { throw new Error('miner rejected the turn before serving it (HTTP 403): not covered'); };
   const no = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) refuse(); } }); assert.equal(no.ended, 'turn limit 10'); assert.deepEqual([no.strikes, waits(no)], [[false], 1]); assert.ok(full(no).every(Boolean), `${no.asked}`);
   const slow = await turnsAt(() => 50, { ...early, fail: (_t, n) => { if (n === 3 || n === 4) broke(); } }); assert.equal(slow.ended, 'turn limit 10'); assert.deepEqual([slow.strikes, waits(slow)], [[true, false], 1]); assert.ok(full(slow).every(Boolean), `${slow.asked}`);
   const size = await turnsAt(() => 16, { ...early, fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } }); assert.equal(size.ended, 'turn limit 10'); assert.deepEqual([size.strikes, waits(size)], [[false], 0]);
   const both = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3 || n === 4) throw new Error('https://edge/session/turn → 413 payload too large'); } }); assert.equal(both.ended, 'turn limit 10'); assert.deepEqual([both.strikes, waits(both)], [[false, false], 1]);
-  // Refused when it is covered too: that ends the session as before. So does at once what says that the miner counts otherwise.
+  // However it is worded: only a refusal that names the question's length is about that.
+  const words = ['409 {"error":"turn index 5 is ahead of the allowance"}', '409 {"error":"would exceed what the channel may settle at close"}', '400 {"error":"aggregate G_n too large for the elapsed blocks"}', '400 not yet', '425 {"turnIndex":3}'].map((w) => `https://edge/session/turn → ${w}`);
+  for (const m of words) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) throw new Error(m); } }); assert.equal(r.ended, 'turn limit 10', m); assert.deepEqual([r.strikes, waits(r)], [[false], 1], m); assert.ok(full(r).every(Boolean), `${m}: ${r.asked}`); }
+  // Refused when it is covered too: that ends the session as before, and so does at once what is no refusal of a question.
   const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.deepEqual([never.strikes, waits(never)], [[false, true], 1]);
-  for (const m of ['https://edge/session/turn → 409 turn index', 'https://edge/session/turn → 409 channel close is in progress', 'https://edge/session/ack → 401 unauthorized', 'turn 5 timed out after 255000ms', 'receipt signature invalid']) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), 0, m); }
+  for (const [m, waited] of [['https://edge/session/turn → 409 turn index', 1], ['https://edge/session/turn → 409 channel close is in progress', 1], ['https://edge/session/ack → 401 unauthorized', 0], ['turn 5 timed out after 255000ms', 0], ['receipt signature invalid', 0]]) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), waited, m); }
   const dead = await turnsAt(() => 5, { fail: late }); assert.match(dead.ended, /^turn 1 failed: .*deadline exceeded/); assert.equal(dead.strikes.length, TURN_POLICY.turnFaults + 1);
   // Anything else ends the session at once: our own limit, a receipt that does not check, a counted turn.
   for (const text of ['turn 5 timed out after 255000ms', 'receipt signature invalid', 'https://edge/session/turn → 409 turn index', 'https://edge/session/ack → 401 unauthorized', 'turn tariff exceeds escrow']) assert.equal(turnFault(new Error(text)), null, text);
@@ -226,7 +261,7 @@ test('a miner whose answer to our open took long to land gets as long for the se
   // 2026-12-28: edge-58 settled 580 blocks after the last turn, and twice not at all in 310: a long window keeps a fifth of itself.
   assert.equal(closing(0n, 3360n), 672n); assert.equal(closing(12n, 3600n), 720n); assert.equal(closing(523n, 3600n), 784n);
   const quarter = { ...TURN_POLICY, closeShare: TURN_POLICY.crowdShare }; assert.equal(closing(12n, 3600n, quarter), 900n); assert.equal(closing(523n, 3600n, quarter), 900n); assert.equal(closing(1200n, 3600n, quarter), 1440n);
-  const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2078n, snapshotCap: 31_702n, currentCap: 31_702n, escrow: 10n ** 19n }); const ask = (landing, block) => nextTurn({ block, channel: c, aggregateGn: 1_000_000n, turns: 3, estGn: 1_600_000n, maxTurns: 40, landing });
+  const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2078n, snapshotCap: 31_702n, currentCap: 2_028_936n, escrow: 10n ** 19n }); const ask = (landing, block) => nextTurn({ block, channel: c, aggregateGn: 1_000_000n, turns: 3, estGn: 1_600_000n, maxTurns: 40, landing });
   assert.ok(ask(523n, 2200n).go); assert.match(ask(523n, 2300n).stop, /the window leaves no room/); assert.ok(ask(0n, 2600n).go); assert.match(ask(0n, 2700n).stop, /the window leaves no room/); assert.ok(roomLeft({ channel: c, aggregateGn: 0n, landing: 523n }) < roomLeft({ channel: c, aggregateGn: 0n }));
 });
 
@@ -251,7 +286,7 @@ test('a call of ours that no block took is signed again, an offer only while it 
 
 test('runExtraTurns ends sooner when the miner was slow to answer our open', async () => {
   const run = async (landing, policy = {}) => {
-    let block = 1000n; let turns = 1; let gn = 0n; const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2000n, snapshotCap: 30_000n, currentCap: 30_000n, escrow: 10n ** 19n });
+    let block = 1000n; let turns = 1; let gn = 0n; const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2000n, snapshotCap: 30_000n, currentCap: 120_000n, escrow: 10n ** 19n });
     const chatTurn = async (_r, check) => { const r = { gN: 1_300_000n, promptTokens: 30_000n }; check?.(r); block += 40n; turns++; gn += r.gN; return r; };
     const why = await runExtraTurns({ session: { turnsVerified: () => turns, aggregateGn: () => gn }, chatTurn, request: {}, first: { gN: 1_300_000n, promptTokens: 30_000n }, firstTokens: 30_000, firstSeconds: 60, snapshot: async () => ({ block, channel: c, landing }), pause: async (n) => { block += BigInt(Math.ceil(n)); }, basePerTurn: 0n, maxTurns: 90,
       work: { next: () => ({ prompt: 'x', tokens: 30_000 }), done: () => {}, release: () => {} }, now: () => Number(block) * 2000 }, { ...TURN_POLICY, ...policy });
@@ -349,11 +384,12 @@ const MINER = '5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX';
 const AGENT = '5DMQF6PjNxdN5aqAteoku7Br23cVuCkr1QPBraHQTMN2BYtR';
 
 // offer: { maxTurns, maxDuration } opens on the miner's signed offer with these terms, else by force with ours.
-async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, endsAt = null, settleTakes = 60_000, closeEarly = true, early = 'proves', reach = null, sendsBack = '409 {"error":"the channel allowance does not hold this turn"}', policy = {}, slower = 1, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
+async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer = null, lostClose = 0, badAcks = [], window = 1200n, limit = null, share = 5, cover = null, endsAt = null, settleTakes = 60_000, closeEarly = true, early = 'proves', reach = null, sendsBack = '409 {"error":"the channel allowance does not hold this turn"}', policy = {}, slower = 1, still = null, blind = 0, cap = 6500n, turns = 16, firstTokens = 9000, turnTokens = 13_000, speed = 17_000 } = {}) {
   const sdk = await load(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-work-'));
   let clock = 0; const calls = []; const until = (at) => new Promise((ok) => calls.push([at, ok])); // a request of ours that is still open at the miner
   const sleep = async (ms) => { clock += ms; for (const c of calls.splice(0)) { if (c[0] <= clock) c[1](); else calls.push(c); } await new Promise((r) => setImmediate(r)); };
-  const block = () => 5000n + BigInt(Math.floor(clock / 1900 / slower));
+  // still: no blocks between these two moments; blind: so long after the last question no look at the chain succeeds.
+  let dark = null; const block = () => 5000n + BigInt(Math.floor((still ? clock - Math.max(0, Math.min(clock, still[1]) - still[0]) : clock) / 1900 / slower));
   const enclave = sdk.SessionKey.generate(); const fill = (n) => new Uint8Array(32).fill(n);
   const identity = { requestedSlug: 'qwen/qwen3-14b', registryModel: 'Qwen3-14B', registryVersion: '1', modelHash: fill(1), measuredRoot: fill(2), decodePolicyHash: fill(3), precision: 1 };
   const advertised = { ...identity, backendModelName: 'qwen3-14b' };
@@ -372,13 +408,13 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
         const { decodeAddress } = await import(new URL('../../../@polkadot/util-crypto/index.js', SDK).href);
         const channelId = sdk.channelIdV1(fill(9), decodeAddress(AGENT), decodeAddress(MINER), o.nonce);
         clock += 20_000;
-        ch = { state: 'Open', miner: MINER, agentKey: o.agentKey, enclaveKey: enclave.publicKey, modelHash: o.modelHash, measuredRoot: o.measuredRoot, decodePolicyHash: o.decodePolicyHash, precision: o.precision, escrow: o.escrow, openedAt: block(), maxDuration: o.maxDuration, authoredOpenedAt: block(), snapshotCap: cap, currentCap: cap, pricePerGn: 2n * 10n ** 10n, maxTurns: o.maxTurns };
+        ch = { state: 'Open', miner: MINER, agentKey: o.agentKey, enclaveKey: enclave.publicKey, modelHash: o.modelHash, measuredRoot: o.measuredRoot, decodePolicyHash: o.decodePolicyHash, precision: o.precision, escrow: o.escrow, openedAt: block(), maxDuration: o.maxDuration, authoredOpenedAt: block(), snapshotCap: cap, currentCap: 4n * cap, pricePerGn: 2n * 10n ** 10n, maxTurns: o.maxTurns };
         host = new sdk.MinerSessionHost(channelId, enclave, sdk.arch, 1, o.agentKey, () => BigInt(clock), undefined, o.decodePolicyHash, 0n, advertised);
         return { channelId, ackDeadline: block() + 600n };
       },
       timeout: async () => { ch.state = 'Closed'; }, expireForceOpen: async () => {}
     },
-    snapshot: async () => { land(); return { block: block(), channel: { ...ch } }; },
+    snapshot: async () => { if (dark !== null && clock < dark) throw new Error('RPC HTTP 502'); land(); return { block: block(), channel: { ...ch } }; },
     pause: async () => {}, info: async () => ({ minerAddress: MINER, enclaveKey: enclave.publicKey, isReady: true, modelIdentity: advertised, maxUnackedGn: 0n }),
     open: async () => {}, close: async () => { throw new Error('the SDK\'s own close must not run'); },
     transport: () => ({
@@ -418,7 +454,7 @@ async function rehearse({ offer = null, texts = 400, failTurn = null, lostAnswer
     live = session;
     const done = (job, r, turn) => queue.done(job, { answer: new TextDecoder().decode(r.output), turn });
     done(first, receipt, 0);
-    try { ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, log: (l) => log.push(l), basePerTurn: 1n, maxTurns: turns, window: limit, endsAt, refusals: () => rt.refusals, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } }, { ...TURN_POLICY, closeShare: BigInt(share), ...policy }); } finally { if (closeEarly) rt.closeNow(); }
+    try { ended = await runExtraTurns({ session, chatTurn, request, first: receipt, firstTokens: first.tokens, firstSeconds: seconds, now: () => clock, log: (l) => log.push(l), basePerTurn: 1n, maxTurns: turns, window: limit, endsAt, refusals: () => rt.refusals, snapshot: () => rt.snapshot(), pause: (blocks) => sleep(pauseMs(blocks)), work: { next: (scale, most) => { const j = queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }); if (j) asked.push(j.prompt); return j; }, done, release: (j, why, failed) => queue.release(j, why, { failed }) } }, sharesOf(share, cover, { ...TURN_POLICY, ...policy })); } finally { if (blind) dark = clock + blind; if (closeEarly) rt.closeNow(); }
   }, () => {}, () => clock);
   try {
     const r = await sdk.runDirectSession({ api: null, signer: { address: AGENT }, miner: MINER, model: 'qwen/qwen3-14b', maxFlop: 10n ** 19n, maxTokens: 384, via: offer ? 'offer' : 'force', prompt: first.prompt, maxFeeMultiplierRaw: 0n }, rt);
@@ -511,6 +547,29 @@ test('a session on the SDK itself: answers ahead of the allowance and the settle
   const read = strict.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
 });
 
+test('a session on the SDK itself: one that settles as soon as the allowance holds its work uses 270 blocks more of the window (2026-12-28)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const m = { maxTurns: 120, maxDurationBlocks: 3600, places: 28, session_gflops: 62_628, cap_gflops: 292_276, in_progress: 12 }; const plan = (early, blockSeconds = 2.1) => sessionLoad(m, { blockSeconds, seconds: 7320, early });
+  const run = (load, o) => rehearse({ texts: 52_000, window: BigInt(load.window), cap: 62_628n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 75_000, slower: 2.1 / 1.9, limit: load.window, share: load.closeShare, cover: load.coverShare, endsAt: 125 * 60_000, settleTakes: 17 * 60_000, ...o });
+  const gn = (s) => Number(s.r.settlement.aggregateGn); const min = (s) => s.clock / 60_000; const [usual, early] = [plan(false), plan(true)];
+  const s = await run(early, {}); const before = await run(usual, {}); assert.equal(gn(s), Number(s.live.aggregateGn())); assert.ok(gn(s) > 0.99 * early.gn && gn(s) > 1.08 * gn(before), `${gn(before)} and ${gn(s)} G_n of ${early.gn} planned`);
+  assert.ok(s.close.covered - s.ch.authoredOpenedAt.toString() <= 3150 && s.close.covered - s.close.handed > 480 && s.close.settled - s.close.covered <= 2, JSON.stringify(s.close)); assert.ok(min(s) < 113, `${min(s)} min`);
+  // A miner that answers nothing ahead of the allowance proves only after it: such a session keeps a fifth of its window, whatever was planned.
+  const strict = await run(early, { reach: 60, early: 'refuses' }); assert.ok(Math.abs(gn(strict) / gn(before) - 1) < 0.02, `${gn(strict)} ${gn(before)}`); assert.ok(strict.blocks < 3600 - 100 && min(strict) < 125, `${strict.blocks} blocks, ${min(strict)} min`);
+  // Blocks of 2.4 s: the clock covers it twelve minutes before the end.
+  const slow = await run(plan(true, 2.4), { slower: 2.4 / 1.9 }); assert.match(slow.ended, /the clock leaves no room/); assert.ok(min(slow) > 110 && min(slow) < 114, `${min(slow)} min`); assert.equal(gn(slow), Number(slow.live.aggregateGn()));
+});
+
+test('a session on the SDK itself: a chain that stands still or cannot be read for some minutes costs no more than that time (2026-12-28)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
+  const load = sessionLoad({ maxTurns: 60, maxDurationBlocks: 3600, places: 64, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }, { blockSeconds: 2.1, seconds: 7320 }); const min = 60_000;
+  const run = (o) => rehearse({ texts: 24_000, window: BigInt(load.window), cap: 31_702n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 80_000, slower: 2.1 / 1.9, limit: load.window, share: load.closeShare, cover: load.coverShare, endsAt: 125 * min, settleTakes: 11 * min, ...o }); const gn = (s) => Number(s.r.settlement.aggregateGn);
+  const usual = await run({}); assert.ok(gn(usual) > 0.97 * load.gn, `${gn(usual)} of ${load.gn}`);
+  // Ten minutes without a block early or late in it: the work still fits before the clock's end, and by the mean pace a twentieth of it was given up.
+  for (const from of [10, 40]) { const s = await run({ still: [from * min, (from + 10) * min] }); assert.ok(gn(s) > 0.965 * gn(usual), `${gn(s)} of ${gn(usual)}`); assert.equal(gn(s), Number(s.live.aggregateGn())); assert.ok(s.clock < 125 * min, `${s.clock / min} min`); }
+  // The looks fail right after the last question, when the settlement was to go out: made again until one succeeds.
+  for (const blind of [15_000, 5 * min]) { const s = await run({ blind }); assert.equal(gn(s), gn(usual)); assert.ok(s.handed.length > 3 && s.clock < usual.clock + min, `${s.handed.length} hand-overs, ${s.clock / min} min`); }
+  await assert.rejects(run({ blind: 12 * min }), /on-chain recovery failed/);
+});
+
 test('a session on the SDK itself: one place at edge-58 for the whole 3,600 blocks (2026-12-26)', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   const load = sessionLoad({ maxTurns: 60, maxDurationBlocks: 3600, session_gflops: 31_702, cap_gflops: 2_028_936, in_progress: 64 }, { blockSeconds: 2.1, seconds: 7320 });
   const long = { texts: 24_000, window: BigInt(load.window), cap: 31_702n, turns: load.turns, firstTokens: load.firstTokens, turnTokens: load.growTokens, speed: 25_000, slower: 2.1 / 1.9, limit: load.window, share: load.closeShare, endsAt: 125 * 60_000 };
@@ -550,6 +609,8 @@ test('a call every node refused because it did not know the block yet is dead at
   const w = world([behind, '1010: Invalid Transaction: Transaction has a bad signature', null]); assert.equal((await w.rt.chain.forceOpen({})).channelId.length, 66); assert.equal(signed, 3); assert.deepEqual(tips, Array(3).fill(8n * 10n ** 16n), 'the tip was not the reason');
   // Refused because the node still holds the one before it (2026-12-28): the same, it lets go of that one with its next blocks.
   signed = 0; const held = world(['1014: Priority is too low: (Priority(5), Priority(5))', null]); assert.equal((await held.rt.chain.forceOpen({})).channelId.length, 66); assert.equal(signed, 2); assert.equal(tips.at(-1), 8n * 10n ** 16n);
+  // Refused because the node's waiting line is full (2026-12-28 16:05 UTC): the same.
+  signed = 0; const full = world(['1016: Immediately Dropped: The transaction couldn\'t enter the pool because of the limit', null]); assert.equal((await full.rt.chain.forceOpen({})).channelId.length, 66); assert.equal(signed, 2); assert.equal(tips.at(-1), 8n * 10n ** 16n);
   // Refused for a reason of its own: as before, nobody signs a second one.
   signed = 0; const poor = world(['1010: Invalid Transaction: Inability to pay some fees (e.g. account balance too low)', null]); await assert.rejects(poor.rt.chain.forceOpen({}), /outcome unknown/); assert.equal(signed, 1); assert.equal(poor.quick.dead, null);
   signed = 0; const never = world(Array(9).fill(behind)); await assert.rejects(never.rt.chain.forceOpen({}), /outcome unknown/); assert.equal(signed, 6); assert.ok(looks > 0);
