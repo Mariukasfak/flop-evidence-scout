@@ -87,7 +87,7 @@ try {
           const events = r.events.map(({ event }) => `${event.section}.${event.method} ${JSON.stringify(event.data.toJSON())}`);
           unsub?.(); resolve({ txHash: r.txHash.toHex(), blockHash: r.status.asFinalized.toHex(), events });
         }
-      }).then((u) => { unsub = u; }, reject);
+      }).then((u) => { unsub = u; }, (err) => { if (quick.dead) status = 'notdue'; reject(err); }); // no node knew the block it was signed on: nothing paid either
     });
     console.log(JSON.stringify(res, null, 1));
     const free = (await api.query.system.account(signer.address)).data.free.toString();

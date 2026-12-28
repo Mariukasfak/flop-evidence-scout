@@ -28,4 +28,8 @@ test('findNotes: by hours and by kind', () => {
 test('noteTotals: turns, issues, notes and the turns that gave none', () => {
   assert.deepEqual(noteTotals(rows, { hours: 24, now }), { turns: 4, issues: 4, notes: 4, empty: 1, kinds: { limit: 1, failure: 2, fix: 1 } });
   assert.equal(noteTotals([], {}).turns, 0);
+  // A turn that read three trackers is one turn, and empty only when its answer held no note at all.
+  const at = '2026-12-23T11:40:00Z'; const three = (first, more = {}) => [{ at, part: 1, issues: [1, 2], notes: first, ...more }, { at, part: 2, repo: 'a/b', issues: [1], notes: [] }, { at, part: 3, repo: 'c/d', issues: [9], notes: first.length ? [{ issue: 9, kind: 'fix', note: 'long enough' }] : [] }];
+  assert.deepEqual(noteTotals([...three([{ issue: 1, kind: 'fix', note: 'long enough' }]), ...three([], { raw: 'no json' })], { hours: 24, now }), { turns: 2, issues: 4, notes: 2, empty: 1, kinds: { fix: 2 } });
+  assert.equal(noteTotals([{ at, part: 1, issues: [1], notes: [] }, { at, part: 2, repo: 'a/b', issues: [1], notes: [{ issue: 1, kind: 'fix', note: 'long enough' }] }], { now }).empty, 0);
 });

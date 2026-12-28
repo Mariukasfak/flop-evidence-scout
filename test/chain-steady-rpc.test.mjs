@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SteadyHttpProvider, rpcError, isPassing } from '../chain/steady-rpc.mjs';
+import { SteadyHttpProvider, rpcError, isPassing, isBehind } from '../chain/steady-rpc.mjs';
 
 /** A node behind fetch: blocks grow by one per finalized-head question once a transaction is known. */
 function fakeNode({ onSubmit = () => ({ result: '0xhash' }), includeAt = 12, fail = () => null } = {}) {
@@ -70,6 +70,26 @@ test('a definite refusal of the first copy rejects, and nothing is searched for'
   const n = fakeNode({ onSubmit: () => ({ error: { code: 1010, message: 'Invalid Transaction', data: 'Inability to pay some fees' } }) });
   await assert.rejects(watch(make(n)), /1010: Invalid Transaction: Inability to pay some fees/);
   assert.equal(n.posts.some((q) => JSON.stringify(q.body).includes('chain_getBlock"')), false);
+});
+
+test('a node a block behind the one a call was signed on refuses it; the same bytes go again (2026-12-28, 08:03 UTC)', async () => {
+  const behind = { error: { code: 1010, message: 'Invalid Transaction', data: 'Transaction has an ancient birth block' } };
+  for (const e of [behind, { error: { code: 1010, message: 'Invalid Transaction', data: 'Transaction has a bad signature' } }]) {
+    const n = fakeNode({ onSubmit: (i) => (i < 3 ? e : { result: '0xhash' }), includeAt: 15 });
+    assert.deepEqual(await watch(make(n)), [{ finalized: '0xh15' }]); assert.equal(n.submitted.length, 3); assert.equal(new Set(n.submitted).size, 1);
+  }
+  // Six nodes that all refuse it: it lies in no pool, and the caller hears why.
+  const n = fakeNode({ onSubmit: () => behind }); const slept = []; await assert.rejects(watch(make(n, { sleep: async (ms) => { slept.push(ms); } })), (e) => isBehind(e) && /ancient birth block/.test(e.message));
+  assert.equal(n.submitted.length, 6); assert.ok(slept.reduce((a, b) => a + b, 0) < 20_000, `${slept}`);
+  // The one that refused it bans it: asked again it says so, and another may still take it. All of them: the first reason is told.
+  const ban = { error: { code: 1012, message: 'Transaction is temporarily banned' } }; const next = fakeNode({ onSubmit: (i) => (i === 1 ? behind : i < 5 ? ban : { result: '0xhash' }), includeAt: 15 });
+  assert.deepEqual(await watch(make(next)), [{ finalized: '0xh15' }]); assert.equal(next.submitted.length, 5);
+  const all = fakeNode({ onSubmit: (i) => (i === 1 ? behind : ban) }); await assert.rejects(watch(make(all)), (e) => isBehind(e)); assert.equal(all.submitted.length, 6);
+  const other = fakeNode({ onSubmit: () => ban }); await assert.rejects(watch(make(other)), /temporarily banned/); assert.equal(other.submitted.length, 1, 'banned for a reason of its own: as before');
+  // One of the six got no answer: that copy may lie in a pool, so the blocks are searched.
+  const lost = fakeNode({ fail: (_i, list) => (list[0].method === 'author_submitExtrinsic' && !lost.gone ? (lost.gone = true, lost.submitted.push(list[0].params[0]), new TypeError('fetch failed')) : null), onSubmit: () => behind, includeAt: 14 });
+  assert.deepEqual(await watch(make(lost)), [{ finalized: '0xh14' }]);
+  for (const m of ['1010: Invalid Transaction: Transaction is outdated', '1010: Invalid Transaction: Inability to pay some fees', '1012: Transaction is temporarily banned', '1002: Verification Error: bad signature']) assert.equal(isBehind(new Error(m)), false, m);
 });
 
 test('a transaction nobody includes is handed over again', async () => {

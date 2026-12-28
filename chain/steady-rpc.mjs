@@ -29,6 +29,13 @@ export function isPassing(err) {
   return /rate limit|Too many|-32999|UnknownBlock|unknown Block|Header was not found|not found in the database/i.test(m);
 }
 
+/**
+ * A signed call refused because the node that answered does not know the block it was signed on yet: that block is the
+ * one after its own, or later. The same bytes are good in a moment. 2026-12-28 08:03 UTC: such an answer to an open
+ * ended the try ("Transaction has an ancient birth block"), and the search for a miner began anew.
+ */
+export const isBehind = (err) => /^(?:Error: )?1010\b.*(?:ancient birth block|bad signature)/i.test(String(err?.message ?? err));
+
 const BY_HASH = new Set(['chain_getHeader', 'chain_getBlock', 'chain_getBlockHash']);
 
 export class SteadyHttpProvider {
@@ -143,13 +150,15 @@ export class SteadyHttpProvider {
    */
   async #submit(hex, sub, cb) {
     const from = await this.#height(await this.send('chain_getFinalizedHead', []));
-    let unsure = false;
+    let unsure = false; let behind = null;
     for (let i = 0; ; i++) {
       try { await this.send('author_submitExtrinsic', [hex]); break; } catch (err) {
-        if (!err.rpc || isPassing(err)) { // no answer: it may be in the pool already
+        if (isBehind(err)) behind = err;
+        // A node that refused the bytes for being behind bans them for half an hour (1012): it says nothing new, another node may take them.
+        if (!err.rpc || isPassing(err) || isBehind(err) || (behind && err.code === 1012)) { // no answer: it may be in the pool already
           unsure ||= !err.rpc;
           if (i < 5) { await this.opts.sleep(Math.min(8000, 700 * 2 ** i)); continue; }
-          if (!unsure) throw err;
+          if (!unsure) throw behind ?? err;
           break;
         }
         if (err.code === 1013) break; // already in the pool

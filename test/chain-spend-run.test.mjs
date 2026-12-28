@@ -19,9 +19,9 @@ const START = Date.parse('2026-12-28T00:00:00Z');
 const BEST = '5DAG35W6WybCbQDUrjTdkPR8KAJBacWQm2ywkWqXfcZMtEdk';
 const POOR = '5FCwis1yFDHgxMAzRZaNxjJVCfV8wDFzwJ4oLrGSzoZWUuD9'; const NEXT = '5GsnKHvLBJsWSyCGQFe8YzFwqTHqGJyqNkW1fd9i6eYJ6fUx';
 // As the operator's list showed edge-58 on 2026-12-27 21:57 UTC, at a twentieth of its speed: a session then reads
-// 60 texts and not a thousand.
+// 60 texts and not a thousand. Three free places: a visit is planned with one (spend-lib.mjs plainTerms).
 const row = (miner, name, more = {}) => ({ miner, endpoint: `https://${name}.f.tensornet.app`, model: 'qwen/qwen3-14b', ready: true, minEscrowFlop: '19', maxTurns: 20, maxDurationSeconds: 7152, name, operator: 'TensorNet', acceptingNow: true, maxDurationBlocks: 3600,
-  cap_gflops: 2028936, session_gflops: 1585, places: 64, in_progress: 58, capacity_free_slots: 6, capacity_fits: true, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 60, maxDurationBlocks: 3600 } }, ...more });
+  cap_gflops: 2028936, session_gflops: 1585, places: 64, in_progress: 61, capacity_free_slots: 3, capacity_fits: true, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 60, maxDurationBlocks: 3600 } }, ...more });
 
 const CLOCK = `import os from 'node:os'; os.uptime = () => Number(process.env.T_UP); const Real = Date; const later = globalThis.setTimeout; const K = Number(process.env.T_SPEED); const [r0, v0] = [Number(process.env.T_REAL), Number(process.env.T_FROM)];
 const now = () => v0 + (Real.now() - r0) * K; import fs from 'node:fs'; const { rmSync, readFileSync } = fs; let busy = process.env.T_BUSY && process.argv[1].includes('auto-spend');
@@ -74,7 +74,7 @@ const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sess
 // A look at the chain's fees comes first: above those the caller planned with it signs nothing and leaves no row.
 if (kind === 'refused' || !(fees() <= Number(opt('max-fee-mult')))) { event({ agent, what: 'refused' }); console.log('chain fee multiplier ' + fees() + ' is above the allowed ' + opt('max-fee-mult') + ': nothing signed'); process.exit(1); }
 if (!args.includes('--work') || !args.includes('--shelf')) { console.log('nothing to read'); process.exit(1); }
-const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
+const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), turns: Number(opt('max-turns')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
 if (kind === 'gone') { await pause(60_000); event({ agent, what: 'open', cost: escrow + 790 }); throw new Error('Cannot read properties of null'); }
 const failed = (error, more = {}) => { row({ event: 'failed', error, causes: [], channelId: null, freeAfter: String(free(agent)), ...more }); console.log('FAILED ' + error); event({ agent, what: 'failed' }); process.exit(2); };
 if (kind === 'nothing') { await pause(30_000); failed('the offer expired. No channel was submitted'); }
@@ -148,9 +148,17 @@ test('both agents have FLOP: two long sessions at the same time, each with texts
   const r = await spendRun(t, { grants: rich });
   assert.equal(r.code, 0, r.out);
   for (const a of ['scout', 'scribe']) { assert.equal(r.of(a, 'begin').length, 1, r.out); assert.equal(r.of(a, 'settled').length, 1); assert.ok(r.of(a, 'read').length > 15, `${a} read ${r.of(a, 'read').length} times`); }
-  const [x, y] = r.events.filter((e) => e.what === 'begin'); const first = r.of(x.agent, 'first answer')[0];
+  const [x, y] = r.events.filter((e) => e.what === 'begin'); const first = r.of(x.agent, 'first answer')[0]; assert.deepEqual([x.share, y.share], [4, 4], 'with 61 sessions there a quarter of the window is kept for the settle');
   assert.ok(first.t < y.t && y.t < first.t + 15, `the second opens soon after the first answer: ${first.t}, ${y.t}`); assert.doesNotMatch(r.out, /too little left/, 'no look that comes to nothing');
   assert.ok(y.t < r.of(x.agent, 'settled')[0].t - 60, 'side by side'); assert.ok(r.took > 100);
+});
+
+test('six places of a small edge: up to 100 answers at the listed price, and the second agent finds what the first one left', async (t) => {
+  const hundred = { withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } }; const small = { session_gflops: 400, cap_gflops: 10_000, places: 25, in_progress: 10, ...hundred };
+  const r = await spendRun(t, { grants: rich, store: 900, list: [[0, [row(BEST, 'edge-58', { session_gflops: 1000, ...hundred }), row(NEXT, 'edge-69', { ...small, capacity_free_slots: 15 }), row(POOR, 'edge-53', { ...small, capacity_free_slots: 5 })]], [6, [row(BEST, 'edge-58', { session_gflops: 1000, ...hundred }), row(NEXT, 'edge-69', { ...small, capacity_free_slots: 9 }), row(POOR, 'edge-53', { ...small, capacity_free_slots: 5 })]]] });
+  assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x.miner, y.miner], [NEXT, NEXT], r.out);
+  for (const e of [x, y]) { assert.ok(e.turns >= 60 && e.turns <= 100, `${e.turns} answers`); assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
+  assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
 });
 
 test('a grant that comes while the other agent works is spent in the same run', async (t) => {

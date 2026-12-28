@@ -12,7 +12,11 @@
  * - info, open, ack, checkpoint: a 401 (the miner's challenge changed), a 5xx or a timeout ended the
  *   session at once. The same signed facts can be sent again, so they are.
  * - close: the SDK hands the settlement to the miner once and then only watches. Six sessions sat out
- *   their window that way (12.85 and 4.96 FLOP among them). Here it is handed over again. The outcome
+ *   their window that way (12.85 and 4.96 FLOP among them). Here it is handed over again. The miner proves
+ *   and settles while it works on a hand-over, and a hand-over beside one it still works on costs nothing
+ *   (409 "channel close is in progress", 50 times by 2026-12-28, those sessions settled). Until then we waited
+ *   three minutes after one that took longer than ours to answer: at edge-58 (0x2883597a) the proofs stood
+ *   still from 03:56:37 to the next hand-over at 03:58:25, and the settle came 16 minutes after the last turn. The outcome
  *   is read from the Settled event: the SDK reads the outer utility.forceBatch call and always lost
  *   it ("isSome"), and with it the answer we had paid for.
  * - snapshot: a miner between two calibrations has no capacity for a moment; the SDK then refunded
@@ -25,6 +29,8 @@
  *   goes the same way. 2026-12-26 20:00 UTC, 0x582ee3f5: 525 blocks for the one, 539 for the other, where
  *   closeBlocks keeps 240 (multi-turn.mjs nextTurn).
  */
+import { isBehind } from './steady-rpc.mjs';
+
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (err) => String(err?.message ?? err);
 
@@ -38,7 +44,7 @@ const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
-  redeliverMs = 180_000, redeliverErrorMs = 30_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000,
+  redeliverMs = 60_000, redeliverSlowMs = 15_000, redeliverErrorMs = 10_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000,
   notTaken = () => null, landTries = 6, offerRoom = 24, offerTries = 8, offerMs = 12_000
 } = {}) {
   // notTaken: quickSigner's dead, set only when the call was not included and never can be: nothing was
@@ -124,7 +130,9 @@ export function tuneRuntime(rt, {
 
   if (deliverClose && findOutcome) {
     rt.close = async (claim, key, fromBlock) => {
-      const faults = []; let busy = false; let due = 0; let deliveries = 0; let blindSince = null;
+      const faults = []; let busy = false; let due = 0; let deliveries = 0; let blindSince = null; let said = null;
+      // The same answer again is told only every tenth time.
+      const tell = (m) => { const kind = m.replace(/0x[0-9a-f]+/gi, '0x'); if (kind !== said || deliveries % 10 === 0) log(`settlement handed over (${deliveries}): ${m.slice(0, 160)}`); said = kind; };
       const lost = (message, code) => Object.assign(new Error(message, { cause: faults.length ? new Error(faults.slice(-3).join(' | ')) : undefined }), { code });
       for (;;) {
         let seen;
@@ -150,8 +158,9 @@ export function tuneRuntime(rt, {
           busy = true; deliveries++;
           // Not awaited: the miner may answer only after its settle is final, or never.
           deliverClose(claim, key, peer?.[2]).then(
-            (r) => { due = now() + (r === null ? redeliverErrorMs : redeliverMs); if (r === null) faults.push('miner has no cooperative chain submitter'); },
-            (err) => { const m = text(err); faults.push(m); const slow = /accepted retirement|timeout|timed out|aborted/i.test(m); due = now() + (slow ? redeliverMs : redeliverErrorMs); log(`settlement handed over (${deliveries}): ${m.slice(0, 160)}`); }
+            // Settled by its word: the chain shows it in a moment. null: it has nobody to submit it just now.
+            (r) => { due = now() + (r === null ? redeliverSlowMs : redeliverMs); if (r === null) faults.push('miner has no cooperative chain submitter'); },
+            (err) => { const m = text(err); faults.push(m); const slow = /accepted retirement|timeout|timed out|aborted|in progress/i.test(m); due = now() + (slow ? redeliverSlowMs : redeliverErrorMs); tell(m); }
           ).finally(() => { busy = false; });
         }
         await rt.pause();
@@ -204,12 +213,15 @@ export async function signingBlock(api, { looks = 3, maxLag = 5 } = {}) {
  * is several nodes, one was a period behind, and the block read from it after signing gave a death 16 s
  * after the signature. The open was called dead, then included 43 blocks later: 6.66 FLOP in a channel
  * nobody knew of (0xbeb5fff4).
+ *
+ * A call every node refuses because it does not know that block (steady-rpc.mjs isBehind has sent it six times by
+ * then) lies in no pool: .dead at once, and no reason to offer more.
  */
 export function quickSigner(api, signer, { era = 32, everyMs = 3000, sleep = sleepMs, log = () => {} } = {}) {
   let missed = 0;
   const prepare = async (tx) => {
     // The top moves with a runtime's weights: after two calls that were not taken the next offers twice as much.
-    const last = prepare.dead; prepare.dead = null; if (last) missed++;
+    const last = prepare.dead; prepare.dead = null; if (last && !last.behind) missed++;
     const waiting = await api.rpc.author.pendingExtrinsics().then((l) => l.length, () => 'unknown');
     const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - 1, 0), 2));
     const born = await signingBlock(api);
@@ -221,7 +233,7 @@ export function quickSigner(api, signer, { era = 32, everyMs = 3000, sleep = sle
       let over = false;
       // @polkadot/api answers a send only with the first status, which over HTTPS is the final one.
       const sent = send((r) => { if (r.status?.isFinalized) over = true; report(r); });
-      sent.catch(() => { over = true; });
+      sent.catch((err) => { if (!over && isBehind(err)) prepare.dead = { death, tip, nonce, behind: true }; over = true; });
       (async () => {
         while (!over) {
           await sleep(everyMs);

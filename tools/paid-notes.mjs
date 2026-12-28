@@ -39,7 +39,9 @@ export function findNotes(rows, titles = {}, { words = [], hours = null, kind = 
 export function noteTotals(rows, { hours = null, now = Date.now() } = {}) {
   const r = rows.filter((x) => hours === null || now - Date.parse(x?.at) <= hours * 3600_000);
   const kinds = {}; for (const x of r) for (const n of x.notes ?? []) kinds[n.kind] = (kinds[n.kind] ?? 0) + 1;
-  return { turns: r.length, issues: new Set(r.flatMap((x) => (x.issues ?? []).map((i) => `${x.repo ?? HOME_REPO}#${i}`))).size, notes: Object.values(kinds).reduce((a, b) => a + b, 0), empty: r.filter((x) => !x.notes?.length).length, kinds };
+  // A turn that read several trackers left a row for each (part 1, 2 …); raw says that its answer held no note at all.
+  const turns = r.filter((x) => !(x.part > 1));
+  return { turns: turns.length, issues: new Set(r.flatMap((x) => (x.issues ?? []).map((i) => `${x.repo ?? HOME_REPO}#${i}`))).size, notes: Object.values(kinds).reduce((a, b) => a + b, 0), empty: turns.filter((x) => !x.notes?.length && (x.part === undefined || x.raw !== undefined)).length, kinds };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

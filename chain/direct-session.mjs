@@ -16,8 +16,9 @@
  * --max-turns N (default 1) opens the channel for N turns and --work fills them with unread public
  * text (work-queue.mjs), the first one included, --shelf with that on the agent's own shelf; --prompt is used when nothing unread is left. The
  * session then takes most of its window for the one open fee (multi-turn.mjs). --first-tokens and
- * --turn-tokens (1,000-38,000) say how much text the first and each later turn carries, --window N
- * after how many blocks we mean to be done when an offer keeps the channel open for longer, and
+ * --turn-tokens (1,000-39,000) say how much text the first and each later turn carries, --window N
+ * after how many blocks we mean to be done when an offer keeps the channel open for longer,
+ * --close-share N which part of the window stays free for the settle (5: a fifth), and
  * --time-limit N after how many seconds the caller ends this process, settled or not.
  *
  * Network comes from net.mjs (network.json beside the script, env FLOP_FAUCET /
@@ -75,11 +76,13 @@ const sessionLog = path.join(DATA, 'data/local', `session-${agent}.log`);
 const say = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); try { fs.appendFileSync(sessionLog, `${l}\n`); } catch { /* only for looking */ } };
 const maxTurns = Number(opt('max-turns', '1'));
 if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
-const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 38_000) { console.log(`--${name} must be 1000..38000`); process.exit(1); } return n; };
+const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 39_000) { console.log(`--${name} must be 1000..39000`); process.exit(1); } return n; };
 const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
 const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);
 const window = opt('window') === undefined ? null : Number(opt('window'));
 if (window !== null && !(Number.isSafeInteger(window) && window >= 300)) { console.log('--window must be 300 blocks or more'); process.exit(1); }
+const closeShare = opt('close-share') === undefined ? null : Number(opt('close-share'));
+if (closeShare !== null && !(Number.isSafeInteger(closeShare) && closeShare >= 3 && closeShare <= 15)) { console.log('--close-share must be 3..15'); process.exit(1); }
 const timeLimit = opt('time-limit') === undefined ? null : Number(opt('time-limit'));
 if (timeLimit !== null && !(timeLimit >= 600)) { console.log('--time-limit must be 600 seconds or more'); process.exit(1); }
 // --plan-gn: what the caller expects to settle, for the journal (spend-lib promiseKept compares).
@@ -195,7 +198,7 @@ try {
         next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
         done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
       }
-    });
+    }, closeShare === null ? TURN_POLICY : { ...TURN_POLICY, closeShare: BigInt(closeShare) });
     say(`${live.turnsVerified()} turns, ${live.aggregateGn()} G_n: ${ended}`);
   }, say);
   const session = runDirectSession(options, rt);

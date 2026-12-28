@@ -17,6 +17,10 @@ export const WORK_POLICY = Object.freeze({
   // Tokens of reading per turn, unless the caller names a number (auto-spend does, by the miner:
   // multi-turn.mjs sessionLoad).
   turnTokens: 13_000,
+  // Trackers in one question. Until 2026-12-28 it ended where the tracker changed: of 1,322 questions after a
+  // session's second 89 held under 8,000 tokens and 135 under 25,000 of the 37,500 a turn may read, and a miner's
+  // offer counts 20 turns, long or short.
+  parts: 4,
   maxTries: 2,                 // a text two miners could not read is left out
   waitingTokens: 180_000       // fetch more when fewer unread tokens than this are waiting
 });
@@ -59,11 +63,17 @@ const task = (repo) => (!repo ? HOME : /^arxiv\.org\b/.test(repo) ? PAPER(repo) 
 /** Titles are kept per issue; other trackers count their issues from 1 too. */
 const titleKey = (x) => (x.repo ? `${x.repo}#${x.issue}` : x.issue);
 
-/** Reading items of one tracker as one prompt. */
+const numbers = (items) => [...new Set(items.map((x) => x.issue))];
+/** The texts of a question by tracker, each tracker once, in the order they come. */
+const byTracker = (items) => { const m = new Map(); for (const x of items) m.set(x.repo ?? '', [...(m.get(x.repo ?? '') ?? []), x]); return [...m.values()]; };
+
+/** Reading items as one prompt: each tracker's texts under its own task, one set of notes for all. */
 export function workPrompt(items, titles = {}) {
-  const nums = [...new Set(items.map((x) => x.issue))].join(', '); const repo = items[0]?.repo;
-  return [task(repo), '', ...items.flatMap((x) => [head(x, x.title ?? titles[titleKey(x)]), x.text, '']),
-    `NOTES on ${words(repo)?.all ?? 'issues'} ${nums}. One JSON object per line, at most 7 lines, the most useful first, only what ${repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" ("failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
+  const parts = byTracker(items); const mixed = parts.length > 1; const repo = items[0]?.repo;
+  const named = parts.map((p) => `${words(p[0].repo)?.all ?? 'issues'} ${numbers(p).join(', ')}${mixed ? ` of ${p[0].repo ?? 'flop-labs/network'}` : ''}`).join('; ');
+  const kinds = mixed ? '"failure", "fix", "official", "limit", "change" or "miner"' : `"failure", "fix", "official", "limit" or "${repo ? 'change' : 'miner'}"`;
+  return [...parts.flatMap((p, i) => [`${i ? 'NEXT SOURCE. ' : ''}${task(p[0].repo)}`, '', ...p.flatMap((x) => [head(x, x.title ?? titles[titleKey(x)]), x.text, ''])]),
+    `NOTES on ${named}. One JSON object per line, at most 7 lines, the most useful first, only what ${mixed || repo ? 'such a client' : 'a buyer'} can use. Fields: "issue" (number), "kind" (${kinds}), "note" (at most 30 words, with the numbers and names that matter). After the last note write END.`,
     ANSWER_START].join('\n');
 }
 
@@ -121,16 +131,19 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
     /** The next job of at most tokens, or null when everything was read. */
     next({ tokens = policy.turnTokens } = {}) {
       const { offset } = state(); const titles = readJson('titles.json', {});
-      const items = []; let end = offset; let sum = 250;
+      const items = []; let end = offset; let sum = 250; const places = new Set(); const owner = new Map();
       for (const l of lines(offset)) {
-        const cost = l.item ? estTokens(l.item.text) + 40 : 0;
-        // One tracker a job: the task and the issue numbers are the tracker's.
-        if (items.length && (sum + cost > tokens || (l.item && l.item.repo !== items[0].repo))) break;
-        if (l.item) { items.push(l.item); sum += cost; }
+        const repo = l.item?.repo ?? ''; const next = l.item && items.length > 0 && !places.has(repo); // another tracker brings its own task
+        const cost = l.item ? estTokens(l.item.text) + 40 + (next ? estTokens(task(l.item.repo)) + 10 : 0) : 0;
+        // A note names its text by the number alone: two trackers that both have it do not share a question.
+        const twice = l.item && owner.has(l.item.issue) && owner.get(l.item.issue) !== repo;
+        if (items.length && (sum + cost > tokens || twice || (next && places.size >= policy.parts))) break;
+        if (l.item) { items.push(l.item); sum += cost; places.add(repo); owner.set(l.item.issue, repo); }
         end = l.end;
       }
       if (!items.length) return null;
-      return { items, tokens: sum, offset, end, ...(items[0].repo ? { repo: items[0].repo } : {}), issues: [...new Set(items.map((x) => x.issue))], prompt: workPrompt(items, titles) };
+      const parts = byTracker(items).map((p) => ({ ...(p[0].repo ? { repo: p[0].repo } : {}), issues: numbers(p) }));
+      return { items, tokens: sum, offset, end, ...(parts.length > 1 ? { parts } : parts[0]), issues: numbers(items), prompt: workPrompt(items, titles) };
     },
     /** Tokens waiting to be read, estimated from the unread bytes (one token is about 3.4 of them). */
     waiting() {
@@ -140,8 +153,9 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
     done(job, { answer = '', ...meta } = {}) {
       const s = state();
       if (s.offset !== job.offset) { log('the queue moved on meanwhile; this answer is kept, its place is not'); } else save({ offset: job.end, tries: 0, read: s.read + job.items.length });
-      const notes = readNotes(answer, job.issues);
-      fs.appendFileSync(f('notes.jsonl'), `${JSON.stringify({ at: now(), ...meta, ...(job.repo ? { repo: job.repo } : {}), issues: job.issues, notes, ...(notes.length ? {} : { raw: String(answer).slice(0, 1500) }) })}\n`);
+      // One row a tracker: whoever reads the notes later finds the text by its tracker and number.
+      const notes = readNotes(answer, job.issues); const parts = job.parts ?? [{ ...(job.repo ? { repo: job.repo } : {}), issues: job.issues }];
+      fs.appendFileSync(f('notes.jsonl'), parts.map((p, i) => `${JSON.stringify({ at: now(), ...meta, ...(job.parts ? { part: i + 1 } : {}), ...p, notes: notes.filter((n) => p.issues.includes(n.issue)), ...(notes.length || i ? {} : { raw: String(answer).slice(0, 1500) }) })}\n`).join(''));
       return notes.length;
     },
     release(job, why, { failed = false } = {}) {

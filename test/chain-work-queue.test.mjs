@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, paperRound, toQuestion, toPaper, stackGet, arxivGet, githubGet, FEED_POLICY, QUESTION_POLICY, PAPER_POLICY, QUESTIONS, PAPERS, TRACKERS } from '../chain/issue-feed.mjs';
-import { workQueue, shelfOf, stock, estTokens, workPrompt, readNotes, refill, ANSWER_START } from '../chain/work-queue.mjs';
+import { workQueue, shelfOf, stock, estTokens, workPrompt, readNotes, refill, ANSWER_START, WORK_POLICY } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
 const body = (n) => `Message ${n}: the session never settled and the escrow stayed locked. `.repeat(3);
@@ -107,8 +107,8 @@ test('feedRound: a tracker with more comments than GitHub pages is read from the
   assert.equal((await round()).items.length, 12, 'the new ones at the next look'); assert.equal((await round()).why, 'everything read');
 });
 
-test('a job holds texts of one tracker, titles and notes name it', () => {
-  const dir = fresh(); const q = workQueue(dir, { now: () => 'now' }); const away = items(4, 60).map((x) => ({ ...x, repo: 'polkadot-js/api', title: `Socket ${x.issue}` }));
+test('a job may hold texts of one tracker: titles and notes name it', () => {
+  const dir = fresh(); const q = workQueue(dir, { now: () => 'now', policy: { ...WORK_POLICY, parts: 1 } }); const away = items(4, 60).map((x) => ({ ...x, repo: 'polkadot-js/api', title: `Socket ${x.issue}` }));
   q.add([...items(3, 60), ...away, { ...away[0], id: 'c1', kind: 'comment', issue: 60, text: 'The provider lost the subscription after a reconnect. '.repeat(3) }]);
   const a = q.next({ tokens: 9000 }); assert.equal(a.items.length, 3); assert.equal(a.repo, undefined); assert.match(a.prompt, /^You read the public issue tracker of FLOP Network/); q.done(a, { answer: 'none' });
   const b = q.next({ tokens: 9000 }); assert.equal(b.repo, 'polkadot-js/api'); assert.equal(b.items.length, 5);
@@ -118,6 +118,32 @@ test('a job holds texts of one tracker, titles and notes name it', () => {
   const rows = fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(rows[0].repo, undefined); assert.equal(rows[1].repo, 'polkadot-js/api'); assert.equal(rows[1].notes.length, 1);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('a question goes on with the next tracker, each under its own task, and the notes know which (2026-12-28)', () => {
+  const dir = fresh(); const q = workQueue(dir, { now: () => 'now' }); const of = (repo, n, from) => items(n, from).map((x) => ({ ...x, repo, title: `${repo ?? 'home'} ${x.issue}` }));
+  // As they come from the feed: a few of ours, then of two others, and ours again.
+  q.add([...of(undefined, 3, 60), ...of('polkadot-js/api', 2, 900), ...of('vllm-project/vllm', 2, 5000), ...of(undefined, 1, 40)]);
+  const a = q.next({ tokens: 20_000 }); assert.equal(a.items.length, 8); assert.equal(a.repo, undefined); assert.deepEqual(a.issues, [60, 59, 58, 900, 899, 5000, 4999, 40]);
+  assert.deepEqual(a.parts, [{ issues: [60, 59, 58, 40] }, { repo: 'polkadot-js/api', issues: [900, 899] }, { repo: 'vllm-project/vllm', issues: [5000, 4999] }]);
+  const p = a.prompt; assert.match(p, /^You read the public issue tracker of FLOP Network/); assert.equal(p.split('NEXT SOURCE. You read the public issue tracker of').length, 3);
+  const order = ['issue 60', '### Issue 40', 'tracker of polkadot-js/api', '### Issue 899', 'tracker of vllm-project/vllm', '### Issue 4999', 'NOTES on'].map((s) => p.toLowerCase().indexOf(s.toLowerCase())); assert.ok(order.every((x, i) => x > (order[i - 1] ?? -1)), `${order}`);
+  assert.match(p, /NOTES on issues 60, 59, 58, 40 of flop-labs\/network; issues 900, 899 of polkadot-js\/api; issues 5000, 4999 of vllm-project\/vllm\. One JSON/); assert.match(p, /"limit", "change" or "miner"/); assert.ok(p.endsWith(ANSWER_START));
+  assert.ok(Math.abs(estTokens(p) - a.tokens) < 0.2 * a.tokens, `${estTokens(p)} for ${a.tokens}`);
+  assert.equal(q.done(a, { answer: '900, "kind": "fix", "note": "subscribe again after the provider reconnects"}\n{"issue": 60, "kind": "miner", "note": "the miner refused the turn"}\nEND', turn: 3 }), 2);
+  const rows = () => fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(rows().map((r) => [r.turn, r.part, r.repo, r.issues.length, r.notes.map((n) => n.issue), r.raw]), [[3, 1, undefined, 4, [60], undefined], [3, 2, 'polkadot-js/api', 2, [900], undefined], [3, 3, 'vllm-project/vllm', 2, [], undefined]]);
+  assert.equal(q.next(), null, 'all of it is read');
+  // Both trackers have an issue 58: a note could mean either, so the question ends before the second one.
+  q.add([...of(undefined, 3, 60), ...of('polkadot-js/api', 4, 59)]); const b = q.next({ tokens: 20_000 }); assert.deepEqual(b.issues, [60, 59, 58]); assert.equal(b.parts, undefined); q.done(b, { answer: 'nothing in form' });
+  assert.equal(rows().at(-1).raw, 'nothing in form'); assert.equal(rows().at(-1).part, undefined); assert.deepEqual(q.next({ tokens: 20_000 }).issues, [59, 58, 57, 56]);
+  // No more than four, and never more than asked for, the other tasks counted.
+  const two = fresh(); const r = workQueue(two); r.add(['a/a', 'b/b', 'c/c', 'd/d', 'e/e', 'f/f'].flatMap((repo, i) => of(repo, 1, 100 * (i + 1))).map((x) => ({ ...x, text: 'The miner refused the turn.' }))); const c = r.next({ tokens: 38_500 }); assert.equal(c.parts.length, WORK_POLICY.parts); assert.ok(Math.abs(estTokens(c.prompt) / c.tokens - 1) < 0.25, `${estTokens(c.prompt)} for ${c.tokens}, the four tasks counted`); r.done(c, { answer: 'nothing in form' });
+  assert.deepEqual(fs.readFileSync(path.join(two, 'notes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).raw), ['nothing in form', undefined, undefined, undefined], 'kept once');
+  assert.deepEqual(r.next({ tokens: 38_500 }).parts.map((x) => x.repo), ['e/e', 'f/f']);
+  const three = fresh(); const s = workQueue(three); s.add([...items(4, 60), ...of('a/a', 30, 9000), ...of('b/b', 30, 7000), ...of('c/c', 60, 5000)]);
+  const seen = []; for (let j = s.next({ tokens: 9_000 }); j; j = s.next({ tokens: 9_000 })) { assert.ok(j.tokens <= 9_000 && estTokens(j.prompt) < 9_900, `${j.tokens} ${estTokens(j.prompt)}`); seen.push(...j.items.map((x) => `${x.repo ?? ''}#${x.issue}`)); s.done(j, {}); }
+  assert.equal(seen.length, 124); assert.equal(new Set(seen).size, 124); for (const d of [dir, two, three]) fs.rmSync(d, { recursive: true });
 });
 
 test('estTokens stays near the Qwen tokenizer (counts from qwen2.5:3b on the mini PC, 2026-12-22)', () => {
@@ -208,6 +234,7 @@ test('the session program reads from its agent\'s shelf, as the run fills it', (
   const src = fs.readFileSync(new URL('../chain/direct-session.mjs', import.meta.url), 'utf8');
   assert.match(src, /const queue = args\.includes\('--shelf'\) \? shelfOf\(path\.join\(DATA, 'data\/local\/work'\), agent, \{ log: say \}\) : args\.includes\('--work'\) \? workQueue\(path\.join\(DATA, 'data\/local\/work'\), /);
   assert.match(fs.readFileSync(new URL('../chain/auto-spend.mjs', import.meta.url), 'utf8'), /'--work', '--shelf',/);
+  assert.match(src, /release: \(job, why, failed\) => queue\.release\(job, why, \{ failed \}\)\s+\}\s+\}, closeShare === null \? TURN_POLICY : \{ \.\.\.TURN_POLICY, closeShare: BigInt\(closeShare\) \}\);/, 'the part of the window the run asked to keep');
 });
 
 // A help site: n questions, one a day, each with two answers; from the newest on, 100 a page.

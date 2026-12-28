@@ -29,9 +29,15 @@ export const TURN_POLICY = Object.freeze({
   // Blocks kept free before the window ends. A settle lands 13-150 blocks after it is allowed; when the
   // miner's answer to our open took long to land, so will the settle (closing). A longer window keeps a fifth
   // of itself: 2026-12-28 edge-58 settled one session 16 minutes after its last turn, and two more (93.7M and
-  // 94.7M G_n) not at all in the 310 blocks that were left them; its settles go through one queue.
+  // 94.7M G_n) not at all in the 310 blocks that were left them. A miner proves and settles all its sessions through
+  // one account, and that one carries 64 at a time, the next largest 24: at `crowd` or more a quarter is kept. Of the
+  // 371 long sessions edge-58 had to prove that day and the day before, 38% were settled 10 minutes after the first
+  // proof, 67% after 21, 78% after 30. By them a reserve of 720 blocks settles 59M G_n a session, 850 to 1,000 settle
+  // 61M, 1,300 58M, and one that follows the miner's latest settles no more than a fixed one.
   closeBlocks: 240n,
   closeShare: 5n,
+  crowdShare: 4n,
+  crowd: 40,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
   // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
@@ -39,10 +45,11 @@ export const TURN_POLICY = Object.freeze({
   // and a session planned in blocks alone would have been ended before its settle.
   settleMs: 7 * 60_000,
   // Share of the capacity we plan with: a recalibration may lower it before the settle, and the
-  // blocks that pass until then make up for some of that. Was 88; at edge-11, 16 and 58 other buyers
-  // settle 92-99% of theirs (2026-12-23).
-  capPct: 95n,
-  maxTurns: 60,
+  // blocks that pass until then make up for that. Was 88, then 95; at edge-58 the busiest buyer had 98% of what
+  // its channel may settle when the miner's first proof came (the middle one of 271 settled sessions, one in ten
+  // over 102%), and no settle comes less than a minute later (2026-12-28).
+  capPct: 99n,
+  maxTurns: 100,               // what the list sells without an offer since 2026-12-28 09:24 UTC; 60 before
   unknownTurns: 4,             // a miner that is not on the list: the lowest limit seen there
   // G_n of a prompt token on qwen3-14b, until the session's own turns tell. It grows with the
   // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.
@@ -64,14 +71,15 @@ export const TURN_POLICY = Object.freeze({
   // brought 3.8, 5.4 and 5.9M G_n of 30M planned. None of some 1,050 later turns ran out of time, up to 240 s;
   // the SDK gives up at 255. The allowance of one place lets a full turn go every 100 to 180 s anyway. The
   // context is 40,960 tokens, answer included, and our own count of a text is up to a fifth off; from
-  // the second turn on it is corrected by what the miner counted (then 90% are within 2%, the worst
-  // of 219 was 9.5% over). The first turn is smaller: when it fails the whole session is lost.
-  turnSeconds: 40,
+  // the second turn on it is corrected by what the miner counted (of 1,004 full questions the middle one held
+  // 1.5% less than asked for, one in ten 1.6% more or beyond, the worst 9.1%; none was refused, up to 40,901
+  // tokens). The first turn is smaller: when it fails the whole session is lost.
+  turnSeconds: 55,             // 40 until 2026-12-28: 29 full questions at edge-36 took 51 s in the mean, 33,000 G_n a second where the list's figures gave 24,700
   mostSeconds: 170,
   turnFaults: 3,               // failed turns a session may ask again
   turnTokens: 13_000,
   leastTokens: 6_000,
-  mostTokens: 37_500,
+  mostTokens: 38_500,          // was 37,500 until 2026-12-28
   firstTokens: 9_000,
   mostFirstTokens: 16_000,
   firstShare: 0.5
@@ -90,19 +98,20 @@ export const tokensFor = (gn, p = TURN_POLICY) => Math.floor((Math.sqrt(p.gnPerT
  * What one session with this miner can carry. m: its row on the operator's list (GET /api/miners:
  * maxTurns, maxDurationBlocks, session_gflops = G_n a block for one session, cap_gflops = G_n a
  * second of the whole miner, in_progress), or null when it is not listed. seconds: how long the
- * channel may stay open.
+ * channel may stay open. closeShare is the part of the window kept for the settle, for the session (--close-share).
  * The miner's speed is shared with about half of the sessions beside ours, the others wait for their
  * allowance: edge-03 with 16-23 of them read 12,700-15,100 G_n a second of ours, a tenth of its
  * capacity (2026-12-22). turnTokens is what that lets us expect; the session measures every turn and
  * goes up to growTokens (runExtraTurns), the most a turn may read at a miner whose limits we know.
- * Returns { turns, window (blocks), firstTokens, turnTokens, growTokens, gn (what should settle), tokens (reading it takes) }.
+ * Returns { turns, window (blocks), closeShare, firstTokens, turnTokens, growTokens, gn (what should settle), tokens (reading it takes) }.
  */
 export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, policy = TURN_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
   const pace = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
   const window = Math.floor(Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace));
-  const usable = Math.max(0, window - Number(closing(0n, BigInt(window), policy) + policy.turnBlocks));
+  const closeShare = (num(m?.in_progress) ?? 0) >= policy.crowd ? policy.crowdShare : policy.closeShare;
+  const usable = Math.max(0, window - Number(closing(0n, BigInt(window), { ...policy, closeShare }) + policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
   const most = cap === null ? policy.turnTokens : tokensFor(cap / ((num(m.in_progress) ?? 0) / 2 + 1) * policy.turnSeconds, policy);
@@ -111,10 +120,10 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const firstTokens = Math.min(turnTokens, policy.mostFirstTokens, Math.max(policy.firstTokens, Math.round(turnTokens * policy.firstShare)));
   const first = promptGn(firstTokens, policy); const each = promptGn(turnTokens, policy);
   const gn = Math.round(Math.min(allowed, first + (turns - 1) * each));
-  return { turns, window, firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
+  return { turns, window, closeShare: Number(closeShare), firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
-/** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or a fifth of the window, or half as many again as the miner's answer to our open took (landing), at most two fifths. */
+/** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or the window's closeShare, or half as many again as the miner's answer to our open took (landing), at most two fifths. */
 const lasting = (channel, window) => (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
 export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), lasts / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
 
@@ -170,13 +179,14 @@ export function roomLeft({ channel, aggregateGn, window = null, landing = 0n }, 
  * A failed turn is asked again, smaller, while turnFault allows; then what is verified gets settled.
  */
 export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
-  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = [];
+  let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null;
   const learn = (receipt, tokens, seconds) => {
     const real = Number(receipt.promptTokens ?? 0n);
     if (!(real > 0)) return;
     // The price of a token at this length, less what the length itself adds: the next turn may be longer.
     base = Math.max(1, Number(receipt.gN) / real - policy.gnSlope * real);
-    if (tokens > 0) scale = Math.min(2, Math.max(0.6, real / tokens));
+    // A short question says little about how far off our count is: after one of 2,231 tokens the next was cut to 30,125.
+    if (tokens >= policy.leastTokens / 2) scale = Math.min(2, Math.max(0.6, real / tokens));
     if (seconds > 0) speeds = [...speeds, Number(receipt.gN) / seconds].slice(-3);
   };
   learn(first, firstTokens, firstSeconds);
@@ -210,8 +220,12 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       const why = `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
       if (!fault || ++faults > policy.turnFaults) return why;
       // A turn that ran into the miner's own deadline was too long for it, for good; one that took over
-      // twice the time such a turn takes there met a stall, and the same length may go again.
-      const stall = took < 20 || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
+      // twice the time such a turn takes there met a stall, and the same length may go again. So may one its engine
+      // broke down on, unless the next one fails too: 2026-12-28 edge-36 answered 31 questions of 37,600 tokens, one
+      // with "Inference (openai) error 500", and got only half as long ones from then on; edge-58 answered the same
+      // length right after each of its three.
+      const broke = !/deadline/i.test(String(err.message)) && failedAt !== turns; failedAt = turns;
+      const stall = broke || took < 20 || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
       if (fault === 'size') top = job.tokens * scale * 0.85;
       else if (!stall) { top = job.tokens * scale * 0.75; limit = Math.min(limit, took * 0.85); }
       log(`${why}; asked again`);

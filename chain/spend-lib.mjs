@@ -122,6 +122,9 @@ export const SPEND_POLICY = Object.freeze({
   plainStrikes: 2,
   // So many paid sessions of that kind per lost open make a miner proven there: it rests plainRestMs, not a day.
   plainProven: 4,
+  // The most places one visit without an offer is given, and the most G_n a block they come to (plainTerms).
+  plainPlaces: 6,
+  plainRate: 100_000,
   // Unread text kept waiting for the turns: a session of 60 reads 2.2 million tokens and a grant of 100
   // FLOP pays for a dozen in a row, 27 million. Between two sessions 40 pages come in, 1 to 2 million
   // (issue-feed.mjs), so the store takes in a whole night's reading while there is nothing to spend.
@@ -964,29 +967,33 @@ const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, size
  * most 60 answers, up to 3600 blocks". By 14:00 UTC that day others had opened 458 channels at exactly
  * those prices and every one was acknowledged: 404 settled, 42 open, 12 refunded. Ours of 12-23 (0 of 17
  * acknowledged) had paid 4 FLOP. On offers the same miners sold 20 answers for 6.4 to 13.5 FLOP.
- * How many answers: an edge with more than 14 places gave each of 45 visits of 60 answers two places
- * (edge-58: 108M G_n each), those with ten places up to three until about 11:30 UTC and one since; they are
- * asked for all they take. At the others one place is all there is, so only what it can settle is paid for.
- * 2026-12-25: a crowded edge gives one place too. Of 500 channels at edge-58 from 04:35 to 08:33 UTC two got
- * more than one, ours (7.2 FLOP, 61 of 64 places taken) settled 32.3M, not 99M. So two are planned
- * only while half of its places are free, as they were on 12-24.
+ * How many answers, and how many places they get: on 12-24 a visit of 60 answers was given two places at an
+ * edge with more than 14. 2026-12-28: of 607 visits of 60 answers that the busiest buyer made at 84 edges in ten
+ * hours, 451 were given exactly the free places less one, six at most, and 550 that or one more or less; ours got four
+ * and three. The one with 14 places gave one, whatever was free. Nobody got more than 95,106 G_n a block (three places of
+ * edge-58). With six places of 6,500 to 10,500 a block 433 of 437 of those sessions settled, 86M G_n in the mean, all
+ * that 60 answers hold; one place at edge-58, with 64 of 64 taken, brought us 47M. So the free places count, less one
+ * more for whoever opens before us, and up to the 100 answers the list sells since that morning. For one place only
+ * what it can settle is paid for.
  */
-export function plainTerms(m, time = {}) {
+export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const o = m?.withoutSignedOffer?.otherwise; const one = num(m?.session_gflops); const places = num(m?.places) ?? 0;
   const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
   if ([base, each, most, blocks, one].includes(null)) return null;
-  const two = places > 14 && most >= 60 && 2 * Number(m?.capacity_free_slots) >= places;
+  const given = places > 14 && most >= 60 ? Math.max(1, Math.min(policy.plainPlaces, Math.floor(policy.plainRate / one), (num(m?.capacity_free_slots) ?? 0) - 2)) : 1;
   // direct-session asks for at most 3,600 blocks.
-  const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * (two ? 2 : 1) };
+  const row = { ...m, maxTurns: most, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: one * given };
   const load = sessionLoad(row, time);
-  const turns = two || places === 10 ? load.turns : Math.min(load.turns, Math.max(20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
+  // Several places are for visits of 60 answers or more.
+  const turns = Math.min(load.turns, Math.max(given > 1 ? 60 : 20, Math.ceil(1.2 * load.gn / promptGn(TURN_POLICY.mostTokens))));
   return { ...row, maxTurns: turns, minEscrowFlop: (Math.ceil(Math.round((base + each * turns) * 1e6) / 1000) / 1000).toFixed(3) };
 }
 
 /**
  * Per lane (miner and route), how much of the G_n we planned with its last three sessions brought, 0.1
- * to 3. 2026-12-23: edge-45 promised 29.6M twice, brought 7.9M and 0.6M and was chosen a third time.
+ * to 1. 2026-12-23: edge-45 promised 29.6M twice, brought 7.9M and 0.6M and was chosen a third time.
+ * Until 12-28 up to 3, for the miners that gave more places than we planned with: plainTerms counts them now.
  * Sessions that ended because we had nothing left to read say nothing about the miner.
  */
 export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000) {
@@ -996,7 +1003,7 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
     by.set(laneKey(e), [...(by.get(laneKey(e)) ?? []), e].slice(-3));
   }
   const sum = (rows, f) => rows.reduce((n, e) => n + Number(e[f] ?? 0), 0);
-  return new Map([...by].map(([k, rows]) => [k, Math.min(3, Math.max(0.1, sum(rows, 'aggregateGn') / sum(rows, 'planGn')))]));
+  return new Map([...by].map(([k, rows]) => [k, Math.min(1, Math.max(0.1, sum(rows, 'aggregateGn') / sum(rows, 'planGn')))]));
 }
 
 /**
