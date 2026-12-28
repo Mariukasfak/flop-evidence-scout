@@ -72,14 +72,14 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
 
 // Turns against a miner whose time a turn is took(tokens, n); fail(tokens, n) may throw.
 async function turnsAt(took, { fail = () => {}, turns = 8, first = 16_000, chan = {}, window = null } = {}) {
-  let clock = 0; const asked = []; const strikes = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0);
+  let clock = 0; const asked = []; const strikes = []; const lines = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0);
   const ended = await runExtraTurns({
-    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, now: () => clock,
+    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, now: () => clock, log: (l) => lines.push(l),
     snapshot: async () => ({ block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 60_000n, ...chan }) }), pause: async (blocks) => { clock += blocks * 1700; },
     chatTurn: async (request) => { const size = Number(request.messages[0].content); n++; clock += took(size, n) * 1000; fail(size, n); done++; const g = BigInt(promptGn(size)); gn += g; return { gN: g, promptTokens: BigInt(size) }; },
     work: { next: (scale, most) => { const tokens = Math.round(Math.min(TURN_POLICY.mostTokens, most) / scale); asked.push(tokens); return { prompt: String(tokens), tokens }; }, done: () => {}, release: (_j, _w, failed) => strikes.push(failed) }
   });
-  return { ended, asked, strikes, gn: Number(gn) };
+  return { ended, asked, strikes, lines, gn: Number(gn) };
 }
 
 test('runExtraTurns: a turn is as long as the miner reads in time, and a queue does not shrink it', async () => {
@@ -122,7 +122,7 @@ test('runExtraTurns: the turns fill what the channel itself may settle, no more'
   const one = await at(21_000n); const two = await at(42_000n);
   assert.match(one.ended, /no room for another turn/); assert.ok(one.gn > 18.7e6 && one.gn <= 20e6, `${one.gn}`); assert.ok(two.gn > 38e6 && two.gn <= 40e6, `${two.gn}`);
   const left = roomLeft({ channel: channel({ snapshotCap: 21_000n, currentCap: 20_000n, openedAt: 1000n }), aggregateGn: 1_000_000n, window: 1000 });
-  assert.equal(left, 19_800 * 760 - 1_000_000); assert.equal(roomLeft({ channel: channel({ currentCap: null }), aggregateGn: 0n }), 0);
+  assert.equal(left, 19_800 * 760 - 1_000_000); const by = (coverBy) => roomLeft({ channel: channel({ snapshotCap: 21_000n, currentCap: 20_000n, openedAt: 1000n }), aggregateGn: 1_000_000n, window: 1000, coverBy }); assert.deepEqual([by(1500n), by(1760n), by(3000n), by(900n)], [19_800 * 500 - 1_000_000, left, left, 0]); assert.equal(roomLeft({ channel: channel({ currentCap: null }), aggregateGn: 0n }), 0);
 });
 
 test('runExtraTurns: a short question does not make the next ones shorter (2026-12-28)', async () => {
@@ -157,6 +157,15 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   // Our count of a text was too low and the prompt too long: not the text's fault.
   const long = await turnsAt(() => 16, { fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } });
   assert.equal(long.ended, 'turn limit 8'); assert.deepEqual(long.strikes, [false]); assert.ok(long.asked.at(-1) > 31_000 && long.asked.at(-1) < 33_000, `${long.asked}`);
+  // Ahead of the allowance (2026-12-28): a refusal says that it is too early, not that the text is bad, and so do two answers in a row that did not come; a prompt that is too long is only that.
+  const early = { turns: 10, chan: { snapshotCap: 30_000n, currentCap: 30_000n } }; const waits = (r) => r.lines.filter((l) => /from here on each waits for it/.test(l)).length; const refuse = () => { throw new Error('miner rejected the turn before serving it (HTTP 403): not covered'); };
+  const no = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) refuse(); } }); assert.equal(no.ended, 'turn limit 10'); assert.deepEqual([no.strikes, waits(no)], [[false], 1]); assert.ok(full(no).every(Boolean), `${no.asked}`);
+  const slow = await turnsAt(() => 50, { ...early, fail: (_t, n) => { if (n === 3 || n === 4) broke(); } }); assert.equal(slow.ended, 'turn limit 10'); assert.deepEqual([slow.strikes, waits(slow)], [[true, false], 1]); assert.ok(full(slow).every(Boolean), `${slow.asked}`);
+  const size = await turnsAt(() => 16, { ...early, fail: (t) => { if (t > 33_000) throw new Error('miner rejected the turn before serving it (HTTP 400): maximum context length is 40960 tokens'); } }); assert.equal(size.ended, 'turn limit 10'); assert.deepEqual([size.strikes, waits(size)], [[false], 0]);
+  const both = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3 || n === 4) throw new Error('https://edge/session/turn → 413 payload too large'); } }); assert.equal(both.ended, 'turn limit 10'); assert.deepEqual([both.strikes, waits(both)], [[false, false], 1]);
+  // Refused when it is covered too: that ends the session as before. So does at once what says that the miner counts otherwise.
+  const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.deepEqual([never.strikes, waits(never)], [[false, true], 1]);
+  for (const m of ['https://edge/session/turn → 409 turn index', 'https://edge/session/turn → 409 channel close is in progress', 'https://edge/session/ack → 401 unauthorized', 'turn 5 timed out after 255000ms', 'receipt signature invalid']) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), 0, m); }
   const dead = await turnsAt(() => 5, { fail: late }); assert.match(dead.ended, /^turn 1 failed: .*deadline exceeded/); assert.equal(dead.strikes.length, TURN_POLICY.turnFaults + 1);
   // Anything else ends the session at once: our own limit, a receipt that does not check, a counted turn.
   for (const text of ['turn 5 timed out after 255000ms', 'receipt signature invalid', 'https://edge/session/turn → 409 turn index', 'https://edge/session/ack → 401 unauthorized', 'turn tariff exceeds escrow']) assert.equal(turnFault(new Error(text)), null, text);
@@ -291,13 +300,13 @@ test('close: the settlement goes to the miner again soon, whatever it answered, 
 
 test('close: handed over before the allowance holds the work, again every minute whatever the miner says, and at once in the block that covers it (2026-12-28)', async () => {
   const run = async (answer, o = {}) => {
-    let t = 0; const at = []; const lines = []; const told = []; const from = []; const block = () => 1100n + BigInt(Math.floor(t / 2000)); const closed = () => block() >= 1420n; // 6,500 G_n a block since 1,000: 2.6M are held at 1,400
-    const rt = tuneRuntime(plainRuntime({ snapshot: async () => ({ block: block(), channel: channel({ state: closed() ? 'Closed' : 'Open', ...o }) }) }),
+    let t = 0; let reads = 0; const at = []; const lines = []; const told = []; const from = []; const block = () => 1100n + BigInt(Math.floor(t / 2000)); const closed = () => block() >= 1420n; // 6,500 G_n a block since 1,000: 2.6M are held at 1,400
+    const rt = tuneRuntime(plainRuntime({ snapshot: async () => { reads++; return { block: block(), channel: channel({ state: closed() ? 'Closed' : 'Open', ...o }) }; } }),
       { sleep: async (ms) => { t += ms; await new Promise((r) => setImmediate(r)); }, now: () => t, log: (l) => lines.push(l), onClose: (b) => told.push(b), findOutcome: async (_id, since) => { from.push(since); return { method: 'Settled', cooperative: true, aggregateGn: 2_600_000n, minerPaid: 1n, burned: 0n, txHash: '0xcc', block: 1420 }; }, deliverClose: async () => { at.push([t, block()]); return answer(); } });
     // The SDK waits until the allowance holds the work; once the turns are over it is told that it does, until the close begins.
     assert.equal((await rt.snapshot('c')).channel.authoredOpenedAt, 1000n); rt.closeNow(); assert.equal((await rt.snapshot('c')).channel.authoredOpenedAt, 0n); assert.equal((await rt.snapshot('c')).channel.openedAt, 1003n);
     const r = await rt.close({ channelId: 'c', aggregateGn: 2_600_000n }, 'key', 1100n); assert.equal(r.txHash, '0xcc'); assert.equal((await rt.snapshot('c')).channel.authoredOpenedAt, 1000n, 'a forced settle waits for its time');
-    assert.ok(from[0] > 1410n && from[0] < 1420n, `${from}`); return { at, lines, told };
+    assert.ok(from[0] > 1410n && from[0] < 1420n, `${from}`); assert.ok(reads < 110, `the chain was read ${reads} times in ${t / 1000} s`); return { at, lines, told };
   };
   const fail = (m) => () => { throw new Error(m); };
   for (const answer of [fail('https://e/session/close → 409 not settleable yet'), fail('The operation was aborted due to timeout'), fail('https://e/session/close → 503 busy'), () => null, () => ({ txHash: null })]) {
@@ -459,7 +468,7 @@ test('a session on the SDK itself: blocks that come slower than planned end it b
 test('a session on the SDK itself: a failed later turn, a changed challenge and a lost hand-over still settle what was read', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   // The first two are asked ahead of the allowance; a miner that fails twice in a row there is given time until it holds the turn, and then the usual four tries.
   const s = await rehearse({ failTurn: [4, 5, 6, 7, 8, 9], badAcks: [1, 2], lostClose: 1 });
-  assert.match(s.ended, /^turn 4 failed: .*deadline exceeded/); assert.equal(s.log.filter((l) => /blocks ahead of the allowance: .*from here on each waits for it/.test(l)).length, 1, s.log.join('\n'));
+  assert.match(s.ended, /^turn 4 failed: .*deadline exceeded/); assert.equal(s.log.filter((l) => /blocks ahead of the allowance: .*from here on each waits for it/.test(l)).length, 1, s.log.join('\n')); assert.equal(s.log.filter((l) => /^turn 4 failed: .*asked again/.test(l)).length, 4, s.log.join('\n'));
   assert.equal(s.live.turnsVerified(), 4); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn());
   assert.ok(s.closes >= 2 && s.handed.length === s.closes - 1, `${s.closes}`);
   // One failure costs one turn: the next one is asked in its place.
@@ -511,7 +520,7 @@ test('a session on the SDK itself: one place at edge-58 for the whole 3,600 bloc
   const read = s.notes.flatMap((n) => n.issues); assert.equal(new Set(read).size, read.length, 'no text is read twice');
   // Blocks a quarter slower than planned, and an hour in the miner's challenge changes: the clock ends the turns, twenty minutes before we are ended.
   const slow = await rehearse({ ...long, slower: 2.65 / 1.9, badAcks: [40, 41] }); assert.match(slow.ended, /the clock leaves no room/);
-  assert.equal(slow.r.settlement.aggregateGn, slow.live.aggregateGn()); assert.ok(slow.clock < 108 * 60_000, `${Math.round(slow.clock / 60_000)} min: ${slow.ended}`); assert.ok(slow.r.settlement.aggregateGn > 74_000_000n, `${slow.r.settlement.aggregateGn} G_n`);
+  assert.equal(slow.r.settlement.aggregateGn, slow.live.aggregateGn()); assert.ok(slow.clock < 108 * 60_000, `${Math.round(slow.clock / 60_000)} min: ${slow.ended}`); assert.ok(slow.r.settlement.aggregateGn > 74_900_000n, `${slow.r.settlement.aggregateGn} G_n: the last question is cut to the time`);
   // Nine settles in ten take up to 17 minutes. Where the miner proves nothing before the allowance holds the work they all lie behind that: a quarter of an hour was too little.
   const late = (coverMs, early) => rehearse({ ...long, share: 5, slower: 2.34 / 1.9, settleTakes: 17 * 60_000, early, policy: { coverMs } }); const [short, enough, proved] = [await late(15 * 60_000, 'refuses'), await late(TURN_POLICY.coverMs, 'refuses'), await late(TURN_POLICY.coverMs, 'proves')];
   assert.match(enough.ended, /the clock leaves no room/); assert.ok(short.clock > long.endsAt, `the case is real: ${short.clock / 60_000} min`); assert.ok(enough.clock < long.endsAt, `${enough.clock / 60_000} min`);
