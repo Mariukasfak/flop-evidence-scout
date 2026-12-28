@@ -722,6 +722,21 @@ test('avoidMiners and minerRecords: a refunded failure at 100x benches its miner
   assert.deepEqual([r.settled, r.failed, r.failingNow], [5, 1, false]);
 });
 
+test('minerRecords: two sessions side by side that miss the same settle are one bad spell, a third one after them is not (edge-58, 2026-12-28)', () => {
+  const now = Date.parse('2026-12-28T08:00:00Z'); const row = (agent, event, at, o = {}) => ({ agent, event, at: `2026-12-28T${at}Z`, miner: 'E58', maxFlop: '7200000000000000000', ...o });
+  const lost = { error: 'cooperative settlement outcome unknown; inspect finalized history before recovery', freeAfter: '84970640946072083079' }; const paid = { minerPaid: '6120000000000000000' };
+  const j = [row('scout', 'start', '02:30:43'), row('scout', 'settled', '04:09:36', { ...paid, channelId: '0xa1' }), row('scout', 'start', '04:10:45'), row('scribe', 'start', '05:01:35'), row('scribe', 'settled', '06:03:47', { ...paid, channelId: '0xa2' }),
+    row('scout', 'settled', '06:11:07', { ...paid, channelId: '0xa3' }), row('scout', 'settled', '06:11:08', { ...paid, channelId: '0xa4' }),
+    row('scribe', 'start', '06:11:34', { freeBefore: '93101778392642083079' }), row('scout', 'start', '06:13:22', { freeBefore: '15309875483424213732' }), row('scribe', 'failed', '07:47:14', { ...lost, channelId: '0xb1' }), row('scout', 'failed', '07:51:30', { ...lost, freeAfter: '2378738036854213732', channelId: '0xb2' })];
+  const r = minerRecords(j, now).get('E58'); assert.deepEqual([r.settled, r.failed, r.failingNow], [4, 2, false]); assert.deepEqual([...avoidMiners(j, now)], []);
+  // Both agents busy all the time, each opening before the other has failed: the third failure benches it all the same.
+  const chainOf = [...j, row('scribe', 'start', '07:49:00', { freeBefore: '84970640946072083079' }), row('scribe', 'failed', '07:58:00', { ...lost, freeAfter: '77000000000000000000', channelId: '0xb4' })];
+  assert.equal(minerRecords(chainOf.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), now).get('E58').failingNow, true);
+  // The next one there fails as well, opened after both were over: now it is failing.
+  const third = [...j, row('scribe', 'start', '07:55:00', { freeBefore: '90698571000327083079' }), row('scribe', 'failed', '07:59:00', { ...lost, freeAfter: '82000000000000000000', channelId: '0xb3' })];
+  assert.equal(minerRecords(third, now).get('E58').failingNow, true); assert.deepEqual([...avoidMiners(third, now)], ['E58']);
+});
+
 test('minerRecords: opens no block took cost nothing and make no miner "failing" (edge-58, 2026-12-26)', () => {
   const now = Date.parse('2026-12-27T07:47:00Z'); const t = (h) => new Date(now - h * 3600_000).toISOString();
   const row = (event, h, o = {}) => ({ at: t(h), agent: 'scribe', event, miner: 'E58', ...o });

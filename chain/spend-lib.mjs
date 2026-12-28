@@ -818,21 +818,27 @@ const paidChannels = (journal) => new Set(journal.filter((e) => isPaidSettle(e) 
  * channel was later found settled counts once, as the settle. 2026-12-26 21:13 UTC: two opens no block took
  * made edge-58 "failing now", 17 paid settles or not; its bench for an earlier failure came back, and for ten
  * hours 32 FLOP went to miners that settled 4 to 31M G_n a session where edge-58 gave 39 to 54M.
+ * Failures in a row means that a later session was opened after the first of them had failed. Side by side both
+ * agents meet the same bad quarter of an hour: 2026-12-28 07:47 and 07:51 UTC, edge-58 again, three settles before.
  */
 export function minerRecords(journal, now = Date.now(), windowMs = 48 * 3600_000) {
   const paid = paidChannels(journal);
-  const results = [];
+  const results = []; const started = {};
   for (const e of journal) {
+    if (e?.event === 'start') started[e.agent] = Date.parse(e.at);
+    const from = started[e?.agent]; // one start, one result: a row without a start of its own counts from its end
+    if (['settled', 'failed'].includes(e?.event) && !e.failedAt) delete started[e.agent];
     const t = Date.parse(e?.failedAt ?? e?.at);
     if (!e?.miner || !(now - t < windowMs)) continue;
     if (isPaidSettle(e)) results.push({ miner: e.miner, t, ok: true });
-    else if (e.event === 'failed' && !isFeeGate(e.error) && !notTheMiner(e) && !costNothing(journal, e) && !paid.has(channelKey(e))) results.push({ miner: e.miner, t, ok: false });
+    else if (e.event === 'failed' && !isFeeGate(e.error) && !notTheMiner(e) && !costNothing(journal, e) && !paid.has(channelKey(e))) results.push({ miner: e.miner, t, ok: false, from: from ?? t });
   }
   const out = new Map();
   for (const r of results.sort((x, y) => x.t - y.t)) {
-    const m = out.get(r.miner) ?? { miner: r.miner, settled: 0, failed: 0, last: 0, lastFail: 0, failingNow: false, prevFailed: false };
+    const m = out.get(r.miner) ?? { miner: r.miner, settled: 0, failed: 0, last: 0, lastFail: 0, failingNow: false, prevFailed: false, firstFail: 0 };
+    if (!r.ok && !m.prevFailed) m.firstFail = r.t; // of the failures since the last settle
+    m.failingNow = !r.ok && m.prevFailed && r.from >= m.firstFail;
     if (r.ok) { m.settled++; m.last = r.t; } else { m.failed++; m.lastFail = r.t; }
-    m.failingNow = !r.ok && m.prevFailed;
     m.prevFailed = !r.ok;
     out.set(r.miner, m);
   }

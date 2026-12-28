@@ -101,7 +101,7 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const num = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : null);
   const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
   const pace = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
-  const window = Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace);
+  const window = Math.floor(Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace));
   const usable = Math.max(0, window - Number(closing(0n, BigInt(window), policy) + policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
