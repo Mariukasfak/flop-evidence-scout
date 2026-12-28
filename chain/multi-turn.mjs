@@ -27,8 +27,11 @@
  */
 export const TURN_POLICY = Object.freeze({
   // Blocks kept free before the window ends. A settle lands 13-150 blocks after it is allowed; when the
-  // miner's answer to our open took long to land, so will the settle (closing).
+  // miner's answer to our open took long to land, so will the settle (closing). A longer window keeps a fifth
+  // of itself: 2026-12-28 edge-58 settled one session 16 minutes after its last turn, and two more (93.7M and
+  // 94.7M G_n) not at all in the 310 blocks that were left them; its settles go through one queue.
   closeBlocks: 240n,
+  closeShare: 5n,
   // What one turn takes: up to 60 s at the miner plus its acknowledgements.
   turnBlocks: 30n,
   // The same two by the clock, for a caller that ends us after a while (endsAt). 2026-12-22..23: in
@@ -99,7 +102,7 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   const turns = Math.min(policy.maxTurns, Math.max(1, Math.floor(num(m?.maxTurns) ?? policy.unknownTurns)));
   const pace = Math.max(policy.minWindow, Math.floor((seconds ?? policy.sessionSeconds) / (num(blockSeconds) ?? policy.slowBlock)));
   const window = Math.min(num(m?.maxDurationBlocks) ?? policy.minWindow, pace);
-  const usable = Math.max(0, window - Number(policy.closeBlocks + policy.turnBlocks));
+  const usable = Math.max(0, window - Number(closing(0n, BigInt(window), policy) + policy.turnBlocks));
   const rate = num(m?.session_gflops); const cap = num(m?.cap_gflops);
   const allowed = rate === null ? Infinity : rate * Number(policy.capPct) / 100 * usable;
   const most = cap === null ? policy.turnTokens : tokensFor(cap / ((num(m.in_progress) ?? 0) / 2 + 1) * policy.turnSeconds, policy);
@@ -111,9 +114,9 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null } = {}, pol
   return { turns, window, firstTokens, turnTokens, growTokens, gn, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
-/** How many blocks the channel lasts for us, and how many of them are kept for the settle: half as many again as the miner's answer to our open took (landing), at most two fifths. */
+/** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or a fifth of the window, or half as many again as the miner's answer to our open took (landing), at most two fifths. */
 const lasting = (channel, window) => (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
-export const closing = (landing, lasts, policy = TURN_POLICY) => { const long = min(landing * 3n / 2n, lasts * 2n / 5n); return long > policy.closeBlocks ? long : policy.closeBlocks; };
+export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), lasts / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
 
 /**
  * May one more turn of about estGn start? { go } | { wait: blocks } | { stop: why }.

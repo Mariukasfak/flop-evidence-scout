@@ -1102,7 +1102,7 @@ test('plainTerms: a session without a signed offer costs what the list says for 
   const ten = plainTerms(e91, at); assert.equal(ten.minEscrowFlop, '7.200'); assert.equal(ten.session_gflops, 21_540);
   // One place settles about 40M G_n in our hour: 60 answers would be paid for and not used.
   const one = plainTerms(e16, at); assert.ok(one.maxTurns >= 24 && one.maxTurns <= 34, `${one.maxTurns}`); assert.equal(Number(one.minEscrowFlop), Number((6 + 0.02 * one.maxTurns).toFixed(3)));
-  assert.equal(plainTerms({ ...e58, withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns: 40 } } }, at).maxTurns, 40);
+  assert.equal(plainTerms({ ...e58, withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns: 40 } } }, { ...at, seconds: 6720 }).maxTurns, 40);
   assert.equal(plainTerms(e14, at), null); assert.equal(plainTerms(null), null);
   for (const o of [{ baseFlop: 'x' }, { perAnswerFlop: null }, { maxTurns: 0 }, { maxDurationBlocks: undefined }]) assert.equal(plainTerms({ ...e58, withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, ...o } } }, at), null);
 });
@@ -1181,7 +1181,7 @@ test('runMinutes, runTimes: a session is as long as the Windows task and the min
   for (const m of [43, 78, 100, 133]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
   // edge-58 at its listed price: more answers for the same open fee.
   const row = LIST.data.find((m) => m.miner === M58); const crowded = { ...row, capacity_free_slots: 5, in_progress: 59 }; const at = (kill) => ({ blockSeconds: 1.757, seconds: kill * 60 - 180 });
-  assert.deepEqual([65, 75, 115].map((k) => plainTerms(crowded, at(k)).minEscrowFlop), ['6.820', '6.960', '7.200']);
+  assert.deepEqual([65, 75, 115].map((k) => plainTerms(crowded, at(k)).minEscrowFlop), ['6.740', '6.840', '7.200']);
   const value = (kill) => bestLanes({ data: [crowded] }, 12_000n, new Set(), { ...at(kill), openMilli: 1230n, forceMilli: 930n, known: new Set([M58]) }).find((l) => l.via === 'force').value; assert.ok(value(115) > 1.6 * value(65), `${value(65)} ${value(115)}`); assert.ok(value(75) > 1.1 * value(65));
   // Fewer of them fit into the hours left, so what still has to settle for a full refill is shared among fewer.
   const now = Date.parse('2026-12-26T14:12:00Z'); const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const claimState = { scribe: { result: 'funded', lastFundedAt: '2026-12-26T14:11:26Z' } };
