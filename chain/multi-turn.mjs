@@ -52,7 +52,9 @@ export const TURN_POLICY = Object.freeze({
   // its channel may settle when the miner's first proof came (the middle one of 271 settled sessions, one in ten
   // over 102%), and no settle comes less than a minute later (2026-12-28).
   capPct: 99n,
-  maxTurns: 100,               // what the list sells without an offer since 2026-12-28 09:24 UTC; 60 before
+  // The list sells up to 120 answers without an offer (since 2026-12-28 11:38 UTC; 100 since that morning, 60 before). In a
+  // whole window six places of the fastest small edges (62,600 G_n a block) can settle 177M G_n, 103 full questions.
+  maxTurns: 106,
   unknownTurns: 4,             // a miner that is not on the list: the lowest limit seen there
   // G_n of a prompt token on qwen3-14b, until the session's own turns tell. It grows with the
   // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.

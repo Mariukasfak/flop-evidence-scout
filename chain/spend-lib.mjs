@@ -241,9 +241,10 @@ export const SPEND_POLICY = Object.freeze({
 
 /**
  * Minutes one auto-spend run may take: what its Windows task allows (schtasks /query /xml), less two to
- * end by itself. most: no limit there, or more than a session can use; usual: nobody could say.
+ * end by itself. most: no limit there, or more than a session can use (runTimes: 140 minutes, and what the run needs before
+ * it and for a good place to come free); usual: nobody could say.
  */
-export function runMinutes(xml, { most = 133, usual = 78 } = {}) {
+export function runMinutes(xml, { most = 163, usual = 78 } = {}) {
   const m = /<ExecutionTimeLimit>P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?<\/ExecutionTimeLimit>/.exec(String(xml ?? '').replaceAll('\0', ''));
   if (!m) return usual;
   const [days, hours, minutes, seconds] = m.slice(1).map((x) => Number(x ?? 0));
@@ -258,11 +259,14 @@ export function runMinutes(xml, { most = 133, usual = 78 } = {}) {
  * other buyers that ran 2,800 to 3,650 of them had settled, at 65 edges. Ours were ended after 62
  * minutes with a sixth of the answers paid for and never asked: 45-54M G_n for 6.8 FLOP at edge-58, whose
  * place holds 99M in a whole window, for 7.2. 2026-12-28: 125 minutes, 115 before. A block took 1.94 to 2.34 s that day,
- * so 3,600 of them two hours and more: the turns take 92 to 101 minutes of it (multi-turn.mjs), the settle twenty.
+ * so 3,600 of them two hours and more. The turns may take 2,850 of them (multi-turn closing), 111 minutes with slow blocks, the
+ * settle twenty and what is around them three: 134 to 140 minutes hold all that is paid for. More than 125 only in a run that
+ * has 23 minutes beside them, for the open and for a good place to come free: a task limit of 2 h 45 min gives 140, one of
+ * 2 h 15 min 125 and, with six fast places and blocks of 2.35 s, a tenth less for the same FLOP.
  */
-export function runTimes(minutes, { full = 125, start = 10 } = {}) {
+export function runTimes(minutes, { full = 140, usual = 125, start = 10, room = 23 } = {}) {
   const runMs = minutes * 60_000;
-  const killMs = Math.min(full * 60_000, runMs - 3 * 60_000);
+  const killMs = Math.min(full * 60_000, Math.max(Math.min(usual * 60_000, runMs - 3 * 60_000), runMs - room * 60_000));
   return { runMs, killMs, startMs: start * 60_000, lockMs: killMs + 15 * 60_000 };
 }
 

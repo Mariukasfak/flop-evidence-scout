@@ -202,13 +202,15 @@ test('a wait counts the time in which somebody looked and could have opened (202
 test('the list of miners stays away: nothing poor is opened for the good FLOP, for an hour (2026-12-28)', async (t) => {
   const small = { cap_gflops: 10_000, places: 25, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } }; const list = [[0, [row(NEXT, 'edge-69', { ...small, session_gflops: 400, in_progress: 10, capacity_free_slots: 15 })]]];
   const world = { grants: { scribe: rich.scribe }, store: 900, list }; const at = (m) => new Date(START + m * 60_000).toISOString(); const kept = (r) => JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')).since;
-  const [comes, stays, long, look] = await Promise.all([
-    spendRun(t, { ...world, badGateway: [[0, 6]] }), spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW }),
+  const [comes, stays, long, broke, look] = await Promise.all([
+    spendRun(t, { ...world, badGateway: [[0, 6]], looks: { hours: {}, since: { list: at(-30) }, seen: { list: at(-1) } } }), spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW }),
     spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW, looks: { hours: {}, since: { list: at(-70) }, seen: { list: at(-1) } } }),
+    // Five minutes of looks, then nobody looked for more than an hour: that is no hour without the list.
+    spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW, looks: { hours: {}, since: { list: at(-70) }, seen: { list: at(-65) } } }),
     spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW, args: ['--check'] })
   ]);
   const [x] = comes.of('scribe', 'begin'); assert.ok(x, comes.out); assert.equal(x.miner, NEXT); assert.ok(x.t >= 6 && x.t < 12, `${x.t}`); assert.deepEqual(kept(comes), {});
-  assert.equal(stays.of('scribe', 'begin').length, 0); assert.match(stays.out, /the list of miners stays away: the list of miners did not come/); assert.doesNotMatch(stays.out, /no usable miner/); assert.ok(stays.took < 14, `${stays.took}`); assert.deepEqual(Object.keys(kept(stays)), ['list'], 'no agent has waited for a lane yet');
+  assert.equal(stays.of('scribe', 'begin').length, 0); assert.match(stays.out, /the list of miners stays away: the list of miners did not come/); assert.doesNotMatch(stays.out, /no usable miner/); assert.ok(stays.took > 8.5 && stays.took < 14, `${stays.took}`); assert.match(broke.out, /the list of miners stays away/); assert.doesNotMatch(broke.out, /no usable miner/); assert.deepEqual(Object.keys(kept(stays)), ['list'], 'no agent has waited for a lane yet');
   assert.match(long.out, /no usable miner/, 'after an hour whoever else there is'); assert.equal(fs.existsSync(path.join(look.local, 'lane-looks.json')), false, 'a look writes nothing');
 });
 

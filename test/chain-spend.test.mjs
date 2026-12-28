@@ -1244,13 +1244,18 @@ test('cutOffRow: a session cut off with its run comes back by its own log (2026-
 });
 
 test('runMinutes, runTimes: a session is as long as the Windows task and the miner allow (2026-12-26)', async () => {
-  const { runMinutes, runTimes, plainTerms, bestLanes, growthPolicy } = await import('../chain/spend-lib.mjs');
+  const { runMinutes, runTimes, plainTerms, bestLanes, growthPolicy } = await import('../chain/spend-lib.mjs'); const { sessionLoad, promptGn } = await import('../chain/multi-turn.mjs');
   const xml = (limit) => `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task>\r\n  <Settings>\r\n    <ExecutionTimeLimit>${limit}</ExecutionTimeLimit>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n  </Settings>\r\n</Task>`;
-  assert.deepEqual(['PT1H20M', 'PT80M', 'PT2H15M', 'PT72H', 'P3D', 'PT0S', 'PT45M', 'PT4800S'].map((l) => runMinutes(xml(l))), [78, 78, 133, 133, 133, 133, 43, 78]);
+  assert.deepEqual(['PT1H20M', 'PT80M', 'PT2H15M', 'PT2H45M', 'PT72H', 'P3D', 'PT0S', 'PT45M', 'PT4800S'].map((l) => runMinutes(xml(l))), [78, 78, 133, 163, 163, 163, 163, 43, 78]);
   assert.equal(runMinutes([...xml('PT2H15M')].join('\0')), 133, 'as UTF-16 looks when it is read as bytes'); for (const none of [null, undefined, '', 'ERROR: The system cannot find the file specified.']) assert.equal(runMinutes(none), 78);
   // What the task allowed on that day, and what the miners' whole window needs.
-  const min = 60_000; assert.deepEqual(runTimes(78), { runMs: 78 * min, killMs: 75 * min, startMs: 10 * min, lockMs: 90 * min }); assert.deepEqual(runTimes(133), { runMs: 133 * min, killMs: 125 * min, startMs: 10 * min, lockMs: 140 * min });
-  for (const m of [43, 78, 100, 133]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
+  const min = 60_000; assert.deepEqual(runTimes(78), { runMs: 78 * min, killMs: 75 * min, startMs: 10 * min, lockMs: 90 * min }); assert.deepEqual(runTimes(133), { runMs: 133 * min, killMs: 125 * min, startMs: 10 * min, lockMs: 140 * min }); assert.deepEqual(runTimes(163), { runMs: 163 * min, killMs: 140 * min, startMs: 10 * min, lockMs: 155 * min });
+  assert.deepEqual([118, 130, 148, 150, 170].map((m) => runTimes(m).killMs / min), [115, 125, 125, 127, 140], 'a longer session never takes the time in which a good place may come free');
+  for (const m of [43, 78, 100, 133, 163]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
+  // Six places of a fast edge: 140 minutes hold the whole window also when a block takes 2.35 s, 125 only up to 2.1; the answers paid for suffice.
+  const fast = { ...LIST.data.find((m) => m.miner === M58), session_gflops: 10_438, cap_gflops: 292_276, places: 28, in_progress: 12, capacity_free_slots: 11, withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns: 120 } } };
+  const six = (kill, blockSeconds) => sessionLoad(plainTerms(fast, { blockSeconds, seconds: kill * 60 - 180 }), { blockSeconds, seconds: kill * 60 - 180 }); const whole = six(400, 2.2);
+  assert.ok(whole.gn > 176e6 && whole.gn < 177e6 && whole.turns === 106 && promptGn(38_500) * 105 > whole.gn, JSON.stringify(whole)); assert.deepEqual([six(125, 2.1).gn, six(140, 2.35).gn], [whole.gn, whole.gn]); assert.ok(six(125, 2.2).gn < whole.gn && six(125, 2.35).gn < 0.91 * whole.gn);
   // edge-58 at its listed price: more answers for the same open fee.
   const row = LIST.data.find((m) => m.miner === M58); const crowded = { ...row, capacity_free_slots: 3, in_progress: 61 }; const at = (kill) => ({ blockSeconds: 1.757, seconds: kill * 60 - 180 });
   assert.deepEqual([65, 75, 125].map((k) => plainTerms(crowded, at(k)).minEscrowFlop), ['6.620', '6.780', '7.180']);
