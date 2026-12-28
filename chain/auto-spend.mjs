@@ -108,8 +108,9 @@ const journalPath = path.join(DATA, 'data/local', 'flop-direct-sessions.jsonl');
 const AROUND_WINDOW_MS = 3 * 60_000;
 const SHORTEST_SESSION_S = 30 * 60;
 const runLeft = () => RUN_MS - (Date.now() - RUN_STARTED);
-// Beside the other agent's session a shorter one may begin: the next run waits for both to end. One of 75
-// minutes brings two thirds of the G_n for nearly the same FLOP; below that they serve better in the next run.
+// Beside the other agent's session a shorter one may begin: the next run waits for both to end. By the lists of 2026-12-28
+// one of 75 minutes is planned with 91M G_n for 7.3 FLOP, one of 125 with 155M for 8. So only when hours are what the agent
+// lacks (lanePatience, spareMs), and never one below that.
 const BESIDE_LEAST_MS = Math.min(SESSION_KILL_MS - START_MS, 75 * 60_000);
 // The longest a second session waits for the first answer of the one before it (a lost open is known after 17 to 20 min).
 const OPENING_MS = 25 * 60_000;
@@ -125,7 +126,8 @@ const POLICY = Object.freeze({ ...SPEND_POLICY, sessionLaneMs: SESSION_KILL_MS, 
 const LANE_WATCH_MS = 9 * 60_000;
 const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
 const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
-const LOOK_GAP_MS = 3 * 60_000;   // a wait stands still while nobody looks for longer than this
+const LOOK_GAP_MS = 3 * 60_000;   // time in which nobody looks counts for no more than this in a wait
+const LIST_AWAY_MS = 60 * 60_000; // so long the list of miners may stay away before anything else is tried
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** An answer that never comes (its failure went elsewhere) must not hold a lane. */
 const within = (ms, answer) => Promise.race([answer, pause(ms).then(() => { throw new Error(`the node gave no answer in ${ms / 60_000} min`); })]);
@@ -160,7 +162,8 @@ const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
 const refundState = () => { try { return JSON.parse(fs.readFileSync(refundStatePath, 'utf8')); } catch { return {}; } };
 const claimState = () => { try { return JSON.parse(fs.readFileSync(path.join(DATA, 'data/local', 'flop-testnet-claim-state.json'), 'utf8')); } catch { return {}; } };
 
-// What the best lanes brought by the hour, since when each agent waits for one (spend-lib lanePatience), and its last look.
+// What the best lanes brought by the hour, since when each agent waits for one (spend-lib lanePatience), and its last look;
+// under 'list' the same for the list itself, while it stays away.
 const lanesPath = path.join(DATA, 'data/local', 'lane-looks.json');
 const lanes = (() => { try { const s = JSON.parse(fs.readFileSync(lanesPath, 'utf8')); return { hours: s.hours ?? {}, since: s.since ?? {}, seen: s.seen ?? {} }; } catch { return { hours: {}, since: {}, seen: {} }; } })();
 const keepLanes = () => {
@@ -169,8 +172,12 @@ const keepLanes = () => {
   try { fs.writeFileSync(lanesPath, JSON.stringify(lanes)); } catch { /* the next look writes it */ }
 };
 const waiting = (a, on, since) => { const now = new Date().toISOString(); if (on) { lanes.since[a] ??= since ?? now; lanes.seen[a] = now; } else { delete lanes.since[a]; delete lanes.seen[a]; } keepLanes(); };
-/** Agent a looks again: the time in which nobody looked (the rest of a run, a stopped task, fees too high) says nothing about the lanes. */
-const looksOn = (a) => { if (!lanes.since[a]) return; const from = Date.parse(lanes.since[a]); const gap = Date.now() - Date.parse(lanes.seen[a] ?? lanes.since[a]); if (gap > LOOK_GAP_MS) lanes.since[a] = new Date(from + gap).toISOString(); waiting(a, true); };
+/** Agent a looks again: the time in which nobody looked (the rest of a run, a stopped task, fees too high) says little about the lanes, and a clock that was set back nothing. */
+const looksOn = (a) => {
+  if (!lanes.since[a]) return;
+  const now = Date.now(); const from = Math.min(now, Date.parse(lanes.since[a])); const gap = now - Date.parse(lanes.seen[a] ?? lanes.since[a]);
+  lanes.since[a] = new Date(from + Math.max(0, gap - LOOK_GAP_MS)).toISOString(); waiting(a, true);
+};
 
 let exit = 0;
 try {
@@ -361,6 +368,8 @@ try {
     const two = doing.size > 1;
     if (!two) for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
     const patience = (best) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, best, lately: recentLane(lanes.hours), need: grown.needMilli ?? null, since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
+    // A short session costs nearly as much as a whole one. With hours to spare its FLOP wait for the next run.
+    if (!check && !due.overdue && runLeft() < SESSION_KILL_MS - START_MS && patience(0).spareMs > runLeft()) { tell(a, `free ${flop(free[a])} FLOP and hours to spare: they wait for a whole session, in the next run`); await later(LOOK_AGAIN_MS); continue; }
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
@@ -377,13 +386,13 @@ try {
     // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
     // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
-      looksOn(a);
+      looksOn(a); looksOn('list');
       let last = ''; let goal = 0; let best = 0; const lane = (m) => `${m.miner} ${m.via}`;
       for (let t = 1; ; t++) {
         const final = check || t >= SPEND_POLICY.laneTries;
         try {
           // Anything but a list (a 502 of its server) is a look that failed, and no reason to end the wait.
-          const body = (await getJson(MINERS, 20_000)).body; if (!(Array.isArray(body?.data) && body.data.length > 0)) throw new Error('the list of miners did not come'); listed = body;
+          const body = (await getJson(MINERS, 20_000)).body; if (!(Array.isArray(body?.data) && body.data.length > 0)) throw new Error('the list of miners did not come'); listed = body; if (lanes.since.list) waiting('list', false);
           const askable = (m) => Date.now() - Math.max(refusedAt.get(lane(m)) ?? 0, full.get(m.miner) ?? 0) >= 120_000;
           const open = bestLanes(body, far, avoid, { ...about(), sizeOf }).filter(askable);
           const every = bestLanes(body, far, avoid, { ...about(), sizeOf, busy: true }); const [top] = every;
@@ -403,12 +412,14 @@ try {
           last = [m ?? open[0] ? `only ${name(m ?? open[0])} free, waiting for ${name(top)}` : `nobody with room${top ? `, best ${name(top)}` : ' takes this much'}`, refused].filter(Boolean).join('; ');
           if (!top) break;
         } catch (err) { last = err.message; }
-        if (check || (goal > 0 ? watched() : final)) break;
+        if (check || (goal > 0 || (!listed && !due.overdue) ? watched() : final)) break;
         if (goal > 0) waiting(a, true);
         await pause(SPEND_POLICY.lanePollMs);
       }
       const m = (x) => (x === null ? 'unknown' : `${(x / 1e6).toFixed(2)}M`);
       if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, at best ${m(best)}, lately ${m(recentLane(lanes.hours))}, ${Math.round(patience(best).budgetMs / 60_000)} min of patience a session` };
+      // Without the list nobody knows what it would offer a few minutes later: what else there is brings a fifth of it for the same FLOP.
+      if (!listed && !due.overdue) { waiting('list', true); if (Date.now() - Date.parse(lanes.since.list) < LIST_AWAY_MS) return { wait: `the list of miners stays away: ${last}`, blind: true }; }
       why.push(`tensormesh list: ${last}`);
       return null;
     };
@@ -485,7 +496,7 @@ try {
     };
     const pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); await later(60_000); continue; }
-    if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); waiting(a, true); await later(0); continue; }
+    if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); if (!pick.blind) waiting(a, true); await later(0); continue; }
     const waited = lanes.since[a]; waiting(a, false);
     // How many turns of how much text: by the miner's offer, cautious without one.
     const load = pick.load ?? sessionLoad(null, about());

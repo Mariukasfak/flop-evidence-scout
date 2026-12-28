@@ -107,6 +107,10 @@ test('a call nobody waits for any more is not searched for any longer (2026-12-2
   const n = fakeNode({ includeAt: 1e9 }); const said = []; const pause = () => new Promise((ok) => setTimeout(ok, 40)); const p = make(n, { sleep: () => new Promise((ok) => setTimeout(ok, 1)) });
   await p.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); await pause(); const first = n.posts.length; assert.ok(first > 5, 'it searches');
   p.forget('0xffff'); await pause(); const second = n.posts.length; await pause(); assert.ok(n.posts.length > second + 3, 'another call ended'); p.forget('0xabCD'); await pause(); const last = n.posts.length; await pause(); assert.equal(n.posts.length, last); assert.deepEqual(said, []);
+  // The next call has the same nonce: these bytes do not go out again beside it, while the node leaves them unanswered or before the first of them went.
+  const quiet = fakeNode({ fail: (_i, list) => (list[0].method === 'author_submitExtrinsic' ? (quiet.submitted.push(list[0].params[0]), new TypeError('fetch failed')) : null) }); const q = make(quiet, { sleep: () => new Promise((ok) => setTimeout(ok, 30)) });
+  const open = q.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); while (!quiet.submitted.length) await new Promise((ok) => setTimeout(ok, 2)); q.forget('0xabcd'); const sent = quiet.submitted.length; await open; await pause();
+  assert.ok(sent < 3, `${sent}`); assert.equal(quiet.submitted.length, sent); const early = fakeNode(); const e = make(early); const soon = e.subscribe('author_extrinsicUpdate', 'author_submitAndWatchExtrinsic', ['0xAbCd'], (_e, s) => said.push(s)); e.forget('0xabcd'); await soon; await pause(); assert.equal(early.submitted.length, 0); assert.deepEqual(said, []);
 });
 
 test('the subscriptions @polkadot/api makes itself are polled and report changes only', async () => {

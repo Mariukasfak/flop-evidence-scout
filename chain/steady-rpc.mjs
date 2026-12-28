@@ -116,7 +116,7 @@ export class SteadyHttpProvider {
 
   async subscribe(_type, method, params, cb) {
     const id = `http-${++this.ids}`;
-    const sub = { stopped: false };
+    const sub = { stopped: false, hex: method === 'author_submitAndWatchExtrinsic' ? String(params[0]).toLowerCase() : null };
     this.subs.set(id, sub);
     try {
       if (method === 'author_submitAndWatchExtrinsic') await this.#submit(params[0], sub, cb);
@@ -157,9 +157,10 @@ export class SteadyHttpProvider {
    * nonce, so sending them again is the same transaction and can be included only once.
    */
   async #submit(hex, sub, cb) {
-    const from = await this.#height(await this.send('chain_getFinalizedHead', [])); sub.hex = hex.toLowerCase();
+    const from = await this.#height(await this.send('chain_getFinalizedHead', []));
     let unsure = false; let refusal = null;
     for (let i = 0; ; i++) {
+      if (sub.stopped) return; // forgotten between two sends: the next call has this one's nonce
       try { await this.send('author_submitExtrinsic', [hex]); break; } catch (err) {
         if (isBehind(err) || isHeld(err)) refusal = err;
         // A node that refused the bytes for being behind bans them for half an hour (1012): it says nothing new, another node may take them.

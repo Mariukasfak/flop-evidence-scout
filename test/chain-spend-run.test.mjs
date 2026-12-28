@@ -183,8 +183,8 @@ test('a wait counts the time in which somebody looked and could have opened (202
     spendRun(t, { ...two, list: [[0, [good(0), fair]], [5, [good(9), fair]], [16, [good(0), fair]], [31, [good(9), fair]]], sessions: { scribe: ['late'], scout: ['late'] } }),
     // One answer that is no list is not the end of a wait.
     spendRun(t, { ...one, list: [[0, [good(0), fair]], [7, [good(9), fair]]], badGateway: [[2, 4]] }),
-    // The run before this one looked for nine minutes, then nobody did for an hour.
-    spendRun(t, { ...one, list: [[0, [good(0), fair]], [74, [good(9), fair]]], after: 70, looks: { hours: {}, since: { scribe: at(0) }, seen: { scribe: at(9) } } }),
+    // The run before this one looked for five minutes, then nobody did for an hour: that counts for three.
+    spendRun(t, { ...one, list: [[0, [good(0), fair]], [74, [good(9), fair]]], after: 70, looks: { hours: {}, since: { scribe: at(0) }, seen: { scribe: at(5) } } }),
     // The good lanes stayed away for hours: what there is is taken.
     spendRun(t, { ...one, list: [[0, [good(0), fair]]], looks: { hours: Object.fromEntries([-1, -2, -3].map((h) => [at(h * 60).slice(0, 13), 1000])), since: {}, seen: {} } })
   ]);
@@ -193,12 +193,29 @@ test('a wait counts the time in which somebody looked and could have opened (202
   assert.ok(gateway.events.some((e) => e.what === 'bad gateway')); const g = first(gateway); assert.equal(g.miner, NEXT, gateway.out); assert.ok(g.t >= 7 && g.t < 14, `${g.t}`);
   const w = first(away); assert.equal(w.miner, NEXT, away.out); assert.ok(w.t >= 74 && w.t < 84, `${w.t}`);
   const p = first(poor); assert.equal(p.miner, POOR, poor.out); assert.ok(p.t < 9, `${p.t}`);
+  // What a run that only waited leaves to the next one: the break before it as three minutes, and after a clock that was set back a wait that begins now.
+  const half = [[0, [good(0), row(POOR, 'edge-53', { ...small, session_gflops: 200, in_progress: 10, capacity_free_slots: 15 })]]]; const since = (r, a = 'scribe') => { const s = JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')).since[a]; return s ? (Date.parse(s) - START) / 60_000 : null; };
+  const [goesOn, back] = await Promise.all([{ since: { scribe: at(0) }, seen: { scribe: at(4) } }, { since: { scribe: at(200) }, seen: { scribe: at(205) } }].map((s) => spendRun(t, { ...one, list: half, after: 70, speed: SLOW, looks: { hours: {}, ...s } })));
+  for (const [r, from] of [[goesOn, 63], [back, 70]]) { assert.equal(r.of('scribe', 'begin').length, 0, r.out); assert.ok(since(r) > from && since(r) < from + 3, `${since(r)}`); }
+});
+
+test('the list of miners stays away: nothing poor is opened for the good FLOP, for an hour (2026-12-28)', async (t) => {
+  const small = { cap_gflops: 10_000, places: 25, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } }; const list = [[0, [row(NEXT, 'edge-69', { ...small, session_gflops: 400, in_progress: 10, capacity_free_slots: 15 })]]];
+  const world = { grants: { scribe: rich.scribe }, store: 900, list }; const at = (m) => new Date(START + m * 60_000).toISOString(); const kept = (r) => JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')).since;
+  const [comes, stays, long, look] = await Promise.all([
+    spendRun(t, { ...world, badGateway: [[0, 6]] }), spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW }),
+    spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW, looks: { hours: {}, since: { list: at(-70) }, seen: { list: at(-1) } } }),
+    spendRun(t, { ...world, badGateway: [[0, 1e6]], speed: SLOW, args: ['--check'] })
+  ]);
+  const [x] = comes.of('scribe', 'begin'); assert.ok(x, comes.out); assert.equal(x.miner, NEXT); assert.ok(x.t >= 6 && x.t < 12, `${x.t}`); assert.deepEqual(kept(comes), {});
+  assert.equal(stays.of('scribe', 'begin').length, 0); assert.match(stays.out, /the list of miners stays away: the list of miners did not come/); assert.doesNotMatch(stays.out, /no usable miner/); assert.ok(stays.took < 14, `${stays.took}`); assert.deepEqual(Object.keys(kept(stays)), ['list'], 'no agent has waited for a lane yet');
+  assert.match(long.out, /no usable miner/, 'after an hour whoever else there is'); assert.equal(fs.existsSync(path.join(look.local, 'lane-looks.json')), false, 'a look writes nothing');
 });
 
 test('a miner with many places: the hour is noted with a whole session, and a quarter of the window is kept for its settle (2026-12-28)', async (t) => {
   const list = [[0, [row(BEST, 'edge-58', { places: 64, in_progress: 45, capacity_free_slots: 19 })]]];
   const r = await spendRun(t, { list, after: 25, grants: { scribe: rich.scribe, scout: [[0, 1_572], [62, 100_000]] }, store: 900 });
-  const [x] = r.of('scribe', 'begin'); const [y] = r.of('scout', 'begin'); assert.deepEqual([x?.share, y?.share], [4, 4], r.out); assert.ok(y.t > 62 && y.seconds < x.seconds - 30 * 60, r.out);
+  const [x] = r.of('scribe', 'begin'); const [y] = r.of('scout', 'begin'); assert.deepEqual([x?.share, y?.share], [4, 4], r.out); assert.ok(y.t > 62 && y.seconds < x.seconds - 25 * 60, r.out);
   const { hours } = JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')); const [early, late] = ['2026-12-28T00', '2026-12-28T01'].map((h) => hours[h]);
   assert.ok(early > 0 && Math.abs(late / early - 1) < 0.02, JSON.stringify(hours));
 });
@@ -247,7 +264,9 @@ test('with nobody at work any more no rest holds the run', async (t) => {
 test('a session over early: beside the other one a shorter one follows, alone the next run goes on', async (t) => {
   const both = await spendRun(t, { grants: rich, sessions: { scribe: ['short'] } });
   const [, next] = both.of('scribe', 'begin'); assert.ok(next && next.t > 35 && next.seconds >= 74 * 60 && next.seconds < 98 * 60, both.out); assert.equal(both.of('scribe', 'settled').length, 2); assert.equal(both.of('scout', 'begin').length, 1);
-  const one = await spendRun(t, { grants: { scribe: rich.scribe }, sessions: { scribe: ['short'] } });
+  // With fewer FLOP than hours a short one, which costs nearly as much as a whole one, waits for the next run.
+  const [one, few] = await Promise.all([spendRun(t, { grants: { scribe: rich.scribe }, sessions: { scribe: ['short'] } }), spendRun(t, { grants: { ...rich, scribe: [[0, 40_000]] }, sessions: { scribe: ['short'] } })]);
+  assert.equal(few.of('scribe', 'begin').length, 1, few.out); assert.match(few.out, /scribe: free 32\.\d+ FLOP and hours to spare: they wait for a whole session, in the next run/); assert.equal(few.of('scout', 'settled').length, 1);
   assert.equal(one.of('scribe', 'begin').length, 1, one.out); assert.ok(one.took < one.of('scribe', 'settled')[0].t + 6, `${one.took}`);
 });
 

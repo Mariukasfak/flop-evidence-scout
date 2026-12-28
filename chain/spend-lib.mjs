@@ -1012,6 +1012,7 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
  * 0.6 or more says nothing about the miner and counts as all. A visit gets the places that are free when it lands (rate beside
  * planRate: what the channel may settle a block, and what was planned with). Fewer of them are chance the first time: then the
  * miner answers for what they promised. Twice among its last three it is how this miner gives them. The mark lasts 72 h.
+ * With three sessions what they brought is what the miner brings, at most all of it.
  * Until 12-28 up to 3, for the miners that gave more places than we planned with: plainTerms counts them now.
  * Sessions that ended because we had nothing left to read say nothing about the miner.
  */
@@ -1024,7 +1025,7 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
   const sum = (rows, f) => rows.reduce((n, e) => n + f(e), 0);
   const places = (e) => (Number(e.rate) > 0 && Number(e.planRate) > 0 ? Math.min(1, Number(e.rate) / Number(e.planRate)) : 1);
   const promised = (rows) => { const chance = rows.filter((e) => places(e) < 0.6).length < 2; return sum(rows, (e) => Number(e.planGn) * (chance ? places(e) : 1)); };
-  return new Map([...by].map(([k, rows]) => [k, sum(rows, (e) => Number(e.aggregateGn ?? 0)) / promised(rows)]).map(([k, part]) => [k, part >= 0.6 ? 1 : Math.max(0.1, part)]));
+  return new Map([...by].map(([k, rows]) => [k, sum(rows, (e) => Number(e.aggregateGn ?? 0)) / promised(rows)]).map(([k, part]) => [k, part >= 0.6 && by.get(k).length < 3 ? 1 : Math.min(1, Math.max(0.1, part))]));
 }
 
 /**
@@ -1105,20 +1106,22 @@ export function recentLane(looks, now = Date.now()) {
  * one that takes the best of the moment about 100M. A quick fall costs nothing then.
  * laneHope: when the good lanes come back after poor hours, 0.4 finds a quarter more than 0.2. While they stay away a session
  * waits some 25 minutes for nothing with a full grant, twice as long as with 0.2.
- * free: planck of the agents that share these hours (side by side: the one agent); since: when this wait began.
+ * free: planck of the agents that share these hours (side by side: the one agent); since: when this wait began; what was
+ * waited before the grant came does not count. spareMs: the hours left beyond what these FLOP need in whole sessions, each
+ * with the quarter of an hour that passes between two of them (the rest of a run, the next start, the look at the list).
  */
 export function lanePatience({ claimState, agent, free, plan, best, lately = null, since = null, need = null, now = Date.now() }, policy = SPEND_POLICY) {
   const funded = Date.parse(claimState?.[agent]?.lastFundedAt ?? '');
-  if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0 };
-  const cost = 8000n + plan.openMilli;
-  const sessions = Object.values(free).reduce((n, f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return n + (left > 0n ? Number(left / cost) : 0); }, 0) || 1;
+  if (!Number.isFinite(funded)) return { goal: 0, budgetMs: 0, spareMs: 0 };
+  const cost = 8000n + plan.openMilli; const held = Object.values(free).map((f) => { const left = BigInt(f) / MILLI - plan.reserveMilli; return left > 0n ? left : 0n; });
+  const sessions = held.reduce((n, left) => n + Number(left / cost), 0) || 1;
   const hours = funded + policy.refillEveryMs - now; const fit = Math.floor(hours / policy.sessionLaneMs);
   const usual = policy.patienceShare * policy.sessionLaneMs;
   const least = fit < 1 || fit > 2 || (need !== null && need <= 0n) ? usual : Math.min(usual, hours / fit - policy.sessionLaneMs);
   const budgetMs = Math.max(least, Math.min(policy.lanePatienceMs, hours / sessions - policy.sessionLaneMs));
-  const waited = since === null ? 0 : Math.max(0, now - since);
+  const waited = since === null ? 0 : Math.max(0, now - Math.max(since, funded));
   const start = Math.min(policy.laneAsk * best, lately === null ? Infinity : lately + policy.laneHope * best);
-  return { goal: budgetMs < 60_000 ? 0 : Math.max(0, start - policy.laneFall * best * waited / budgetMs), budgetMs };
+  return { goal: budgetMs < 60_000 ? 0 : Math.max(0, start - policy.laneFall * best * waited / budgetMs), budgetMs, spareMs: hours - held.reduce((n, left) => n + Number(left), 0) / Number(cost) * (policy.sessionLaneMs + 15 * 60_000) };
 }
 /**
  * Is a small session worth its FLOP, or do they serve better beside the next grant? What it brings: its

@@ -963,14 +963,16 @@ test('lanePatience: a session waits for one of the best lanes while the hours le
   const ask = (o) => lanePatience({ claimState, agent: 'scribe', free: { scribe: 102_700n * MILLI, scout: 15_100n * MILLI }, plan, best: 3.5 * M, now, ...o });
   // A full grant and Scout's small one: 10 + 1 sessions of 65 min in 23.8 h leave an hour each.
   const p = ask({}); assert.equal(p.budgetMs, SPEND_POLICY.lanePatienceMs); near(p.goal, 0.9 * 3.5 * M);
-  near(ask({ since: now - h }).goal, 0.6 * 3.5 * M); assert.equal(ask({ since: now - 3 * h }).goal, 0, 'then whatever is best');
+  const later = (hours, o = {}) => ask({ free: { scribe: 102_700n * MILLI }, since: now, now: now + hours * h, ...o }).goal;
+  near(later(1), 0.6 * 3.5 * M); assert.equal(later(3), 0, 'then whatever is best');
+  near(ask({ since: now - h }).goal, 0.85 * 3.5 * M); // the grant is ten minutes old, what was waited before it does not count
   // The good ones stayed away for hours: two fifths of the best more than there was are asked, and the fall is the same.
-  near(ask({ lately: M }).goal, 2.4 * M); near(ask({ lately: M, since: now - h }).goal, 1.35 * M); near(ask({ lately: 3 * M }).goal, p.goal);
+  near(ask({ lately: M }).goal, 2.4 * M); near(later(1, { lately: M }), 1.35 * M); near(ask({ lately: 3 * M }).goal, p.goal);
   // Two full grants do not fit into a day with waits: the hours are scarce then, and a lane half as good
   // takes as many of them. A good one comes free every few minutes, so a third of the best is given up in 19 of them (2026-12-28).
   const min = 60_000; const both = { free: { scribe: 102_700n * MILLI, scout: 102_700n * MILLI } }; const long = { ...SPEND_POLICY, sessionLaneMs: 125 * min };
   near(ask(both).budgetMs, 9.75 * min); near(lanePatience({ claimState, agent: 'scribe', ...both, plan, best: 15 * M, now }, long).budgetMs, 18.75 * min);
-  const after = (waited) => lanePatience({ claimState, agent: 'scout', ...both, plan, best: 15 * M, since: now - waited * min, now }, long).goal;
+  const after = (waited) => lanePatience({ claimState, agent: 'scout', ...both, plan, best: 15 * M, since: now, now: now + waited * min }, long).goal;
   near(after(0), 13.5 * M); near(after(18.75), 9 * M); assert.ok(11 * M < after(10) && 11 * M > after(11)); assert.equal(after(57), 0);
   // What settles before the claim comes back twice: in the last hours no wait costs one of the sessions that still fit.
   const left = (minutes, o = {}) => ask({ ...both, now: now + (24 * 60 - 10 - minutes) * min, ...o }).budgetMs;
@@ -978,6 +980,10 @@ test('lanePatience: a session waits for one of the best lanes while the hours le
   // Not when the refill is full already, and one that ends after the claim, late as it may be, waits as always.
   near(left(134, { need: 0n }), 9.75 * min); near(left(134, { need: 5_000n }), 2 * min); near(left(60), 9.75 * min); near(left(-90), 9.75 * min); near(ask({ now: now + 22.8 * h, free: { scribe: 12_700n * MILLI, scout: 0n } }).goal, 0.9 * 3.5 * M);
   assert.equal(ask({ claimState: {} }).goal, 0, 'an unknown grant time: no wait');
+  // Hours to spare: 10.8 sessions of 125 min and a pause each take more than the day, 4.3 of them ten hours.
+  const spare = (milli) => lanePatience({ claimState, agent: 'scribe', free: { scribe: milli * MILLI }, plan, best: 0, now }, long).spareMs / h;
+  assert.ok(spare(102_700n) < -1 && spare(102_700n) > -2, `${spare(102_700n)}`); assert.ok(spare(42_500n) > 13 && spare(42_500n) < 14.5, `${spare(42_500n)}`); near(spare(0n), 24 - 1 / 6);
+  assert.equal(lanePatience({ claimState: {}, agent: 'scribe', free: { scribe: 5n }, plan, best: 0, now }).spareMs, 0, 'an unknown grant time: nothing is known to spare');
   // What is left of a grant still asks for one session.
   assert.ok(ask({ free: { scribe: 11_990n * MILLI } }).budgetMs > 0);
 });
@@ -1225,8 +1231,8 @@ test('bestLanes: a lane costs what is sent, not the minimum it asks for (Scout, 
   const signed = await laneByOffer([real], async () => ({ ok: true, minMilli: 4000n, maxTurns: 20, maxDurationBlocks: 3600 }), { ...about, sizeOf }); assert.ok(Math.abs(signed.best.value - real.value) < 1);
   // edge-58 has no place now: worth waiting for from the first hour.
   const [top] = bestLanes(body, 16_800n, new Set(), { ...about, sizeOf, busy: true }); assert.equal(top.miner, M58); assert.equal(top.via, 'force');
-  const goal = (since) => lanePatience({ claimState, agent: 'scout', free: { scout: free }, plan, best: top.value, since, now }).goal;
-  assert.ok(real.value < goal(null) && top.value > goal(null)); assert.ok(goal(now - 3 * 3600_000) < 1, 'and not for ever');
+  const goal = (since, at = now) => lanePatience({ claimState, agent: 'scout', free: { scout: free }, plan, best: top.value, since, now: at }).goal;
+  assert.ok(real.value < goal(null) && top.value > goal(null)); assert.ok(goal(now, now + 3 * 3600_000) < 1, 'and not for ever');
 });
 
 test('cutOffRow: a session cut off with its run comes back by its own log (2026-12-26)', async () => {
@@ -1281,6 +1287,8 @@ test('promiseKept: a miner counts for what it gave of what we planned with (edge
   const one = (...rows) => Math.round(promiseKept(rows.map(([got, rate, o]) => row('Z', got, 150, { rate, planRate: 60_000, ...o })), now).get('Z offer') * 100) / 100;
   assert.deepEqual([one([50, 20_000]), one([20, 60_000]), one([20, 20_000]), one([50, 20_000], [50, 20_000]), one([50, 20_000], [50, 20_000], [150, 60_000]), one([50, 20_000], [150, 60_000], [50, 20_000], [150, 60_000])], [1, 0.13, 0.4, 0.33, 0.56, 1]);
   assert.equal(one([50, 20_000, { planRate: undefined }]), 0.33, 'an old row: the places planned are unknown');
+  // Two that brought four fifths may be chance, three are what the miner brings.
+  assert.deepEqual([one([120, 60_000], [120, 60_000]), one([120, 60_000], [120, 60_000], [120, 60_000]), one([170, 60_000], [160, 60_000], [150, 60_000])], [1, 0.8, 1]);
   const about = { blockSeconds: 1.7, openMilli: 1230n, forceMilli: 930n, known: new Set([M58]) };
   const poor = bestLanes(LIST, 12000n, new Set(), { ...about, kept: new Map([[`${M58} force`, 0.2]]) }); assert.notEqual(poor[0].miner, M58);
   const rich = bestLanes(LIST, 12000n, new Set(), { ...about, kept: new Map([[`${M91} force`, 2.9]]) }); assert.equal(rich[0].miner, M91, 'three places where one was planned');
