@@ -142,9 +142,9 @@ export const SPEND_POLICY = Object.freeze({
   // The most places one visit without an offer is given, and the most G_n a block they come to (plainTerms).
   plainPlaces: 6,
   plainRate: 100_000,
-  // Unread text kept waiting for the turns: a session of 60 reads 2.2 million tokens and a grant of 100
-  // FLOP pays for a dozen in a row, 27 million. Between two sessions 40 pages come in, 1 to 2 million
-  // (issue-feed.mjs), so the store takes in a whole night's reading while there is nothing to spend.
+  // Unread text kept waiting for the turns: a session of 110 reads 4.5 million tokens, and two agents side by
+  // side read as much in an hour as comes in (issue-feed.mjs), more when arXiv is busy. So the store takes in
+  // a night's reading while there is nothing to spend.
   readingTokens: 30_000_000,
   // An agent that has earned its next grant and gets it within this long keeps no refund fee back: a
   // refund loses nothing by waiting for the grant, and the FLOP would lie idle until then (grantSoon).

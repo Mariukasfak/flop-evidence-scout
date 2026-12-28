@@ -209,18 +209,24 @@ export const QUESTION_POLICY = Object.freeze({ hourlyLimit: 40, leave: 50, restM
  * Abstracts of the papers at arXiv, read after the help sites. They are free for any use (CC0) and come over its interface
  * for programs, whose terms allow one request every three seconds. Newest first; a paper stands in the first
  * group that names one of its fields. Counted 2026-12-28: 32,000, 54,000, 57,000, 124,000 and 251,000 papers of
- * about 330 tokens.
+ * about 330 tokens, and 938,000 in the nine groups after them, those nearest to our trade first. Two agents that
+ * spend all they can get read 80 to 100 million tokens a day.
  * Until that day three forums were read in this place (vLLM's, Polkadot's, Hugging Face's). Their robots.txt lets
  * programs in, their terms only those of a search engine: read the terms too before a source is added here.
  */
-const FIELDS = [['DC'], ['CR'], ['NI', 'OS', 'PF', 'SE'], ['CL'], ['LG']];
-const inAny = (fields) => `(${fields.map((x) => `cat:cs.${x}`).join('+OR+')})`;
+const FIELDS = [
+  ['cs.DC'], ['cs.CR'], ['cs.NI', 'cs.OS', 'cs.PF', 'cs.SE'], ['cs.CL'], ['cs.LG'],
+  ['cs.AI', 'cs.MA', 'cs.GT'], ['cs.AR', 'cs.DB', 'cs.DS', 'cs.PL', 'cs.IT', 'cs.IR'], ['q-fin.*', 'econ.*'], ['stat.ML', 'stat.ME', 'stat.AP', 'stat.CO'],
+  ['cs.SY', 'cs.RO', 'cs.HC', 'cs.CY', 'cs.SI', 'cs.NE', 'cs.LO', 'cs.CC', 'cs.CE', 'cs.DL', 'cs.ET', 'cs.SD', 'cs.MM', 'cs.GR'], ['cs.CV'], ['eess.*'],
+  ['math.OC', 'math.PR', 'math.ST', 'math.NA'], ['quant-ph']
+];
+const inAny = (fields) => `(${fields.map((x) => `cat:${x}`).join('+OR+')})`;
 // In parentheses, for a date follows: arXiv reads "A ANDNOT B AND date" as "A ANDNOT (B AND date)" and gives A's newest again.
-export const PAPERS = Object.freeze(FIELDS.map((own, i) => ({ repo: `arxiv.org (cs.${own[0]})`, query: i ? `(${inAny(own)}+ANDNOT+${inAny(FIELDS.slice(0, i).flat())})` : inAny(own) })));
+export const PAPERS = Object.freeze(FIELDS.map((own, i) => ({ repo: `arxiv.org (${own[0].replace('.*', '')})`, query: i ? `(${inAny(own)}+ANDNOT+${inAny(FIELDS.slice(0, i).flat())})` : inAny(own) })));
 const ARXIV = 'https://export.arxiv.org/api/query?search_query=';
 // arXiv has hours in which it refuses almost every other question ("429 Rate exceeded.") and takes 13 to 46 s for the rest
 // (2026-12-28, 00:07 UTC: 6 of 13 refused; an hour before none of 19): asked three times half a minute apart, then after busyMs.
-export const PAPER_POLICY = Object.freeze({ hourlyLimit: 20, page: 300, pauseMs: 3500, waitMs: 90_000, tries: 3, againMs: 30_000, busyMs: 8 * 60_000 });
+export const PAPER_POLICY = Object.freeze({ hourlyLimit: 40, page: 300, pauseMs: 3500, waitMs: 90_000, tries: 3, againMs: 30_000, busyMs: 8 * 60_000 });
 /** Too much to do over there, or no answer at all: worth another try soon. A plain no is not. */
 const tooBusy = (status) => status === 429 || !(status < 500);
 const MINUTE = 60_000;

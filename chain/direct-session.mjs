@@ -185,7 +185,7 @@ try {
   installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);
     const keep = (job, receipt, turn, took) => {
-      const n = job ? queue.done(job, { answer: answer(receipt), agent, channelId: id, turn, gn: receipt.gN.toString() }) : 0;
+      const n = job ? queue.done(job, { answer: answer(receipt), agent, channelId: id, turn, gn: receipt.gN.toString(), tokens: [job.tokens, Number(receipt.promptTokens ?? 0)] }) : 0;
       turns.push({ gn: receipt.gN.toString(), notes: n, seconds: Math.round(took) });
       say(`turn ${turn}: ${receipt.gN} G_n, ${receipt.promptTokens ?? '?'}+${receipt.completionTokens ?? '?'} tokens${job ? ` (planned ${job.tokens}), ${job.items.length} texts, ${n} notes` : ''}, ${Math.round(took)} s`);
     };

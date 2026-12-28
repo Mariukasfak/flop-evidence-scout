@@ -398,7 +398,7 @@ test('too little to read: no session, until enough has come in', async (t) => {
   const due = await spendRun(t, { grants: rich, store: 2, pages: 1, claims: Object.fromEntries([['scribe', 3], ['scout', 20]].map(([a, h]) => [a, { result: 'agent_spend_missing', at: new Date(START - 60_000).toISOString(), lastFundedAt: new Date(START - h * 3600_000).toISOString() }])) });
   assert.match(due.out, /scout: grant funded .* waiting 20\.\d h unspent/); assert.equal(due.of('scout', 'begin').length, 1, due.out); assert.equal(due.of('scribe', 'begin').length, 0);
   // Enough comes in while the run reads on: no waiting for the end of that reading.
-  const slowly = await spendRun(t, { grants: rich, store: 60, page: 2 }); assert.ok(slowly.events.find((e) => e.what === 'begin').t < 10, slowly.out);
+  const slowly = await spendRun(t, { grants: rich, store: 175, page: 2 }); assert.ok(slowly.events.find((e) => e.what === 'begin').t < 10, slowly.out);
   // A source that takes its time does not hold the run.
   const slow = await spendRun(t, { grants: rich, store: 2, slowFrom: 0, speed: SLOW }); assert.equal(slow.events.filter((e) => e.what === 'begin').length, 0); assert.ok(slow.took < 30, `${slow.took}`);
   // High fees, then slow texts: what is left of this run is not worth an open.

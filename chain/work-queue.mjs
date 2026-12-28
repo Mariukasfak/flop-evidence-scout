@@ -41,6 +41,8 @@ export function estTokens(text) {
   }
   return Math.ceil(n);
 }
+/** A text in a question, with its heading. */
+const textTokens = (item) => estTokens(item.text) + 40;
 
 /** What the texts of a source are called: a help site's, arXiv's, or null for an issue tracker's. */
 const words = (repo) => (/^(?:substrate\.stackexchange|stackoverflow)\.com\b/.test(String(repo)) ? { of: 'public questions and answers of', all: 'questions', first: 'Question', next: 'Answer to question' }
@@ -134,7 +136,7 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
       const items = []; let end = offset; let sum = 250; const places = new Set(); const owner = new Map();
       for (const l of lines(offset)) {
         const repo = l.item?.repo ?? ''; const next = l.item && items.length > 0 && !places.has(repo); // another tracker brings its own task
-        const cost = l.item ? estTokens(l.item.text) + 40 + (next ? estTokens(task(l.item.repo)) + 10 : 0) : 0;
+        const cost = l.item ? textTokens(l.item) + (next ? estTokens(task(l.item.repo)) + 10 : 0) : 0;
         // A note names its text by the number alone: two trackers that both have it do not share a question.
         const twice = l.item && owner.has(l.item.issue) && owner.get(l.item.issue) !== repo;
         if (items.length && (sum + cost > tokens || twice || (next && places.size >= policy.parts))) break;
@@ -145,10 +147,19 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
       const parts = byTracker(items).map((p) => ({ ...(p[0].repo ? { repo: p[0].repo } : {}), issues: numbers(p) }));
       return { items, tokens: sum, offset, end, ...(parts.length > 1 ? { parts } : parts[0]), issues: numbers(items), prompt: workPrompt(items, titles) };
     },
-    /** Tokens waiting to be read, estimated from the unread bytes (one token is about 3.4 of them). */
+    /**
+     * Tokens waiting to be read, estimated from the unread bytes: a paper's abstract has 4.9 of them to a token of
+     * next(), an issue's text 3.3 (2026-12-28). All are taken for abstracts: there is never less than this says by much.
+     */
     waiting() {
       let size = 0; try { size = fs.statSync(f('items.jsonl')).size; } catch { /* none yet */ }
-      return Math.floor(Math.max(0, size - state().offset) / 3.4);
+      return Math.floor(Math.max(0, size - state().offset) / 4.9);
+    },
+    /** The same, counted text by text: a second or two for a shelf, too long for a full store. */
+    count() {
+      let sum = 0; let { offset } = state();
+      for (let some = lines(offset); some.length; some = lines(offset)) { for (const l of some) if (l.item) sum += textTokens(l.item); offset = some.at(-1).end; }
+      return sum;
     },
     done(job, { answer = '', ...meta } = {}) {
       const s = state();
@@ -169,7 +180,7 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
       while (sum < tokens) {
         const some = lines(offset); if (!some.length) break;
         for (const l of some) {
-          offset = l.end; if (l.item) { items.push(l.item); sum += estTokens(l.item.text) + 40; }
+          offset = l.end; if (l.item) { items.push(l.item); sum += textTokens(l.item); }
           if (sum >= tokens) break;
         }
       }
@@ -200,11 +211,15 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
 /** The shelf of one agent under the store's directory. */
 export const shelfOf = (dir, agent, opts = {}) => workQueue(path.join(dir, agent), { ...opts, store: dir });
 
-/** Move texts from the store to a shelf until about tokens lie there. Returns what waits on the shelf. */
+/**
+ * Move texts from the store to a shelf until tokens of them lie there, or the store is empty. Returns how many do.
+ * What an earlier session left is counted, not estimated: on 2026-12-28 abstracts taken for a third more than
+ * they are ended a session of 91 turns after 86, with a full store beside it.
+ */
 export function stock(store, shelf, tokens) {
-  const lack = tokens - shelf.waiting();
-  if (lack > 0) shelf.add(store.take(lack));
-  return shelf.waiting();
+  const lying = shelf.count(); const items = lying < tokens ? store.take(tokens - lying) : [];
+  shelf.add(items);
+  return items.reduce((sum, x) => sum + textTokens(x), lying);
 }
 
 /** Fetch more reading until tokens of it wait. feedRound (or feedAll) and get come from issue-feed.mjs. */

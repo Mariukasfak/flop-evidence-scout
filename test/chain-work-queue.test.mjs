@@ -193,14 +193,14 @@ test('two shelves: every text goes to one of them, notes and titles stay with th
   const one = items(1)[0]; const each = estTokens(one.text) + 40;
   const a = shelfOf(dir, 'scout', { now: () => 'now' }); const b = shelfOf(dir, 'scribe');
   assert.ok(stock(store, a, 10 * each) >= 10 * each); assert.ok(stock(store, b, 10 * each) >= 10 * each); assert.equal(store.next().issues[0], 80, 'ten to each, from the top');
-  const lying = a.waiting(); assert.equal(stock(store, a, 10 * each), lying, 'enough lies there'); assert.equal(store.next().issues[0], 80);
+  const lying = a.count(); assert.equal(lying, 10 * each); assert.equal(stock(store, a, 10 * each), lying, 'enough lies there'); assert.equal(store.next().issues[0], 80);
   // Reading: each in its own order, at its own pace.
   const ja = a.next({ tokens: 4 * each }); const jb = b.next({ tokens: 4 * each }); assert.deepEqual([ja.issues[0], jb.issues[0]], [100, 90]); assert.match(ja.prompt, /T100/);
   assert.equal(a.done(ja, { answer: `${ja.issues[0]}, "kind": "failure", "note": "the miner refused the turn"}\nEND` }), 1); b.done(jb, { answer: '' });
   assert.equal(fs.readFileSync(path.join(dir, 'notes.jsonl'), 'utf8').trim().split('\n').length, 2); assert.ok(!fs.existsSync(path.join(dir, 'scout', 'notes.jsonl')) && !fs.existsSync(path.join(dir, 'scout', 'titles.json')));
   // Only what is missing comes after it, and a comment there finds the title of its issue in the store.
   store.add([{ ...one, id: 'c1', issue: 7, kind: 'comment', title: undefined, repo: 'x/y' }, { ...one, id: 'i7', issue: 7, title: 'Late title', repo: 'x/y' }]);
-  assert.equal(stock(store, a, 1e9), a.waiting(), 'the store is empty then'); assert.equal(store.next(), null); assert.equal(store.waiting(), 0);
+  assert.equal(stock(store, a, 1e9), a.count(), 'the store is empty then'); assert.equal(store.next(), null); assert.deepEqual([store.waiting(), store.count()], [0, 0]);
   const seen = [...ja.issues, ...jb.issues]; const texts = [];
   for (const q of [a, b]) for (let j = q.next(); j; j = q.next()) { seen.push(...j.issues); texts.push(j.prompt); q.done(j, {}); }
   assert.equal(new Set(seen).size, 61); for (const x of items(60)) assert.ok(seen.includes(x.issue)); assert.ok(texts.some((p) => p.includes('issue 7 "Late title"')));
@@ -210,7 +210,7 @@ test('two shelves: every text goes to one of them, notes and titles stay with th
 
 test('texts on the way to a shelf are passed over first: a break loses some, none comes twice', () => {
   const dir = fresh(); const store = workQueue(dir); store.add(items(9)); const shelf = shelfOf(dir, 'scout');
-  assert.throws(() => stock(store, { waiting: () => 0, add: () => { throw new Error('ENOSPC'); } }, 1), /ENOSPC/);
+  assert.throws(() => stock(store, { count: () => 0, add: () => { throw new Error('ENOSPC'); } }, 1), /ENOSPC/);
   assert.equal(store.next().issues[0], 99); stock(workQueue(dir), shelf, 1); assert.equal(shelf.next().issues[0], 99);
   // The store drops what it gave out from its file, and its place stays right.
   const big = items(1600, 9000).map((x) => ({ ...x, text: x.text.repeat(2) })); store.add(big); store.take(900_000);
@@ -219,6 +219,21 @@ test('texts on the way to a shelf are passed over first: a break loses some, non
   // The shelf does the same, so it does not grow for ever.
   assert.ok(stock(store, shelf, 100_000) >= 100_000); assert.equal(shelf.next().issues[0], 99);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('a shelf holds what its session reads, whatever an earlier one left there (2026-12-28)', () => {
+  // That day 3.5 million tokens of abstracts lay on Scribe's shelf and passed for 4.4: a session of 91 turns ended after 86.
+  const dir = fresh(); const store = workQueue(dir); const shelf = shelfOf(dir, 'scribe');
+  const text = 'Agents that buy answers from servers they do not know can not see which model ran. We ask each server a few questions whose answers were measured before, and compare the first words of what comes back with the ones on record. In 1,200 trials with four open models the check finds a smaller model in 98.2% of the cases and costs under 2% of the tokens. It says nothing about a server that changes the model after the check, so we mix the questions into the paid work and pay each part only when its check holds. ';
+  store.add(Array.from({ length: 6000 }, (_, i) => ({ id: `x${i}`, issue: 900_000 - i, repo: 'arxiv.org (cs.CR)', kind: 'issue', at: at(0), by: 'author', state: 'cs.CR', title: `Checking the model behind an answer, part ${i}`, text: `Part ${i}. ${text.repeat(1 + i % 5)}` })));
+  const turn = 41_000; const read = (n) => { let sum = 0; for (let i = 0; i < n; i++) { const j = shelf.next({ tokens: turn }); if (!j) break; sum += j.tokens; shelf.done(j, {}); } return sum; };
+  assert.ok(stock(store, shelf, 10 * turn) >= 10 * turn); assert.ok(read(2) > 1.9 * turn);
+  const want = 20 * turn; const lying = stock(store, shelf, want); assert.ok(lying >= want && lying < want + 3000, `${lying}`); assert.equal(lying, shelf.count());
+  assert.ok(read(99) >= want); assert.equal(shelf.count(), 0);
+  // Of the store only its size is asked: that takes everything for abstracts, and is never much above what is there.
+  assert.ok(store.waiting() > 0.7 * store.count() && store.waiting() < 1.05 * store.count(), `${store.waiting()} of ${store.count()}`);
+  const other = fresh(); const issues = workQueue(other); issues.add(items(500).map((x) => ({ ...x, text: 'POST https://edge-45.example/session/ack 503 {"error":"port 8443 unavailable","retry_after_s":30} at 14:02:11. '.repeat(12) }))); assert.ok(issues.waiting() < issues.count());
+  for (const d of [dir, other]) fs.rmSync(d, { recursive: true });
 });
 
 test('a file somebody is reading is replaced a moment later (Windows)', async () => {
@@ -284,21 +299,27 @@ const feed = (total, entries) => `<?xml version='1.0' encoding='UTF-8'?>\n<feed 
 // What a search_query asks for. Without parentheses arXiv takes the rest of the line as one: "A ANDNOT B AND C" is
 // "A ANDNOT (B AND C)" (asked on 2026-12-28: 55,681 papers up to today, where 12,326 up to 2019 were meant).
 const asks = (query) => {
-  const t = query.replaceAll('+', ' ').match(/\(|\)|ANDNOT|AND|OR|cat:[\w.]+|submittedDate:\[\d+ TO \d+\]/g); let k = 0;
+  const t = query.replaceAll('+', ' ').match(/\(|\)|ANDNOT|AND|OR|cat:[\w.*-]+|submittedDate:\[\d+ TO \d+\]/g); let k = 0;
   const term = () => {
     const x = t[k++]; if (x === '(') { const inner = rest(); k++; return inner; }
+    if (x.endsWith('.*')) return (p) => p.cats.some((c) => c.startsWith(x.slice(4, -1)));
     if (x.startsWith('cat:')) return (p) => p.cats.includes(x.slice(4));
     const [from, to] = x.match(/\d+/g); return (p) => p.minute >= from && p.minute <= to;
   };
   const rest = () => { const a = term(); const op = t[k]; if (!op || op === ')') return a; k++; const b = rest(); return op === 'OR' ? (p) => a(p) || b(p) : op === 'AND' ? (p) => a(p) && b(p) : (p) => a(p) && !b(p); };
   return rest();
 };
-const GROUPS = [['DC'], ['CR'], ['NI', 'OS', 'PF', 'SE'], ['CL'], ['LG']]; const F = GROUPS.flat();
-// n papers of two fields each, three a minute, every pair of fields among 64 of them; answered newest first.
+const FIRST = [['cs.DC'], ['cs.CR'], ['cs.NI', 'cs.OS', 'cs.PF', 'cs.SE'], ['cs.CL'], ['cs.LG']]; const F = FIRST.flat();
+const LATER = [['cs.AI', 'cs.MA', 'cs.GT'], ['cs.AR', 'cs.DB', 'cs.DS', 'cs.PL', 'cs.IT', 'cs.IR'], ['q-fin.TR', 'econ.GN'], ['stat.ML', 'stat.ME', 'stat.AP', 'stat.CO'],
+  ['cs.SY', 'cs.RO', 'cs.HC', 'cs.CY', 'cs.SI', 'cs.NE', 'cs.LO', 'cs.CC', 'cs.CE', 'cs.DL', 'cs.ET', 'cs.SD', 'cs.MM', 'cs.GR'], ['cs.CV'], ['eess.IV'], ['math.OC', 'math.PR', 'math.ST', 'math.NA'], ['quant-ph']];
+const GROUPS = [...FIRST, ...LATER];
+// n papers of two fields each, three a minute, answered newest first: of four three with a pair of the first fields, every one
+// among 64 of them, and one with a pair of the later groups, every one among 81.
 const arxiv = (n) => {
   const asked = []; const papers = Array.from({ length: n }, (_, k) => {
     const i = n - k; const when = new Date(Date.parse('2026-12-01T00:00:00Z') + i * 20_000).toISOString().replace('.000', '');
-    return { i, when, minute: when.replace(/\D/g, '').slice(0, 12), cats: [`cs.${F[i % 8]}`, `cs.${F[(i >> 3) % 8]}`] };
+    const j = i >> 2; const m = i - j; const late = (g) => LATER[g][j % LATER[g].length];
+    return { i, when, minute: when.replace(/\D/g, '').slice(0, 12), cats: i % 4 < 3 ? [F[m % 8], F[(m >> 3) % 8]] : [late(j % 9), late(Math.floor(j / 9) % 9)] };
   });
   const entry = (p) => ENTRY.replaceAll('2612.00386', `2612.${String(p.i).padStart(5, '0')}`).replaceAll('2026-11-30T21:20:20Z', p.when).replace('Complex LLM tasks', `Paper ${p.i}: LLM tasks`).replaceAll('"cs.DC"', `"${p.cats[0]}"`).replace('"cs.AI"', `"${p.cats[1]}"`);
   const get = async (url) => { asked.push(url); const [, query, most] = /search_query=(.*?)&.*max_results=(\d+)/.exec(url); const found = papers.filter(asks(query)); return { status: 200, body: feed(found.length, found.slice(0, Number(most)).map(entry)) }; };
@@ -322,13 +343,14 @@ test('paperRound: every paper of every field once, newest first (2026-12-28)', a
   assert.equal(r.why, 'everything read, arXiv'); assert.deepEqual([...new Set(got.map((x) => x.repo))], PAPERS.map((x) => x.repo)); assert.equal(new Set(got.map((x) => x.id)).size, got.length, 'none twice');
   for (const [g, { repo }] of PAPERS.entries()) {
     // A paper of two fields stands in the first group only.
-    const all = f.papers.filter((p) => GROUPS.findIndex((own) => own.some((c) => p.cats.includes(`cs.${c}`))) === g).map((p) => p.i); const one = got.filter((x) => x.repo === repo).map((x) => x.issue - 261200000);
+    const all = f.papers.filter((p) => GROUPS.findIndex((own) => own.some((c) => p.cats.includes(c))) === g).map((p) => p.i); const one = got.filter((x) => x.repo === repo).map((x) => x.issue - 261200000);
     // A page ends inside a minute: what is left of that minute is passed over, at most two of the three papers in it.
-    assert.ok(all.length > 50 && one.length <= all.length && one.length >= all.length - 2 * Math.floor(all.length / 300), `${repo}: ${one.length} of ${all.length}`); assert.deepEqual(one, all.filter((i) => one.includes(i)), repo);
+    assert.ok(all.length > 10 && one.length <= all.length && one.length >= all.length - 2 * Math.floor(all.length / 300), `${repo}: ${one.length} of ${all.length}`); assert.deepEqual(one, all.filter((i) => one.includes(i)), repo);
   }
   assert.doesNotMatch(f.asked[0], /submittedDate:/); assert.match(f.asked[1], /search_query=\(cat:cs\.DC\)\+AND\+submittedDate:\[199101010000\+TO\+20261201\d{4}\]&sortBy=submittedDate&sortOrder=descending&max_results=300$/);
   assert.equal(PAPERS[2].query, '((cat:cs.NI+OR+cat:cs.OS+OR+cat:cs.PF+OR+cat:cs.SE)+ANDNOT+(cat:cs.DC+OR+cat:cs.CR))');
-  const many = arxiv(20_000); let st; let pages = 0; for (; pages < 99; pages++) { const x = await paperRound(st, many.get, { now: () => 5 }); st = x.state; if (!x.items.length) { assert.match(x.why, /hourly limit of 20 pages, arXiv/); break; } } assert.equal(pages, PAPER_POLICY.hourlyLimit);
+  assert.deepEqual([PAPERS[7].repo, PAPERS[7].query.slice(0, 50), PAPERS.at(-1).repo], ['arxiv.org (q-fin)', '((cat:q-fin.*+OR+cat:econ.*)+ANDNOT+(cat:cs.DC+OR+', 'arxiv.org (quant-ph)']);
+  const many = arxiv(20_000); let st; let pages = 0; for (; pages < 99; pages++) { const x = await paperRound(st, many.get, { now: () => 5 }); st = x.state; if (!x.items.length) { assert.match(x.why, /hourly limit of 40 pages, arXiv/); break; } } assert.equal(pages, PAPER_POLICY.hourlyLimit);
 });
 
 const HOUR = 3_600_001;
@@ -344,7 +366,7 @@ test('arxivGet: a busy arXiv is asked three times half a minute apart, a plain n
 });
 
 test('paperRound: an answer that cannot be right is not the end and gives nothing twice (2026-12-28)', async () => {
-  const f = arxiv(4000); const DC = PAPERS[0].repo; const first = await paperRound({}, f.get, { now: () => 5 }); const place = (r) => JSON.parse(JSON.stringify(r.state.places[DC])); assert.equal(first.items.length, 300); assert.ok(place(first).left > 600);
+  const f = arxiv(6000); const DC = PAPERS[0].repo; const first = await paperRound({}, f.get, { now: () => 5 }); const place = (r) => JSON.parse(JSON.stringify(r.state.places[DC])); assert.equal(first.items.length, 300); assert.ok(place(first).left > 600);
   const second = await paperRound(first.state, f.get, { now: () => 6 }); const newest = await f.get(f.asked[0]); const { body } = await f.get(f.asked[1]); const entries = body.split('<entry>').slice(1).map((e) => `<entry>${e.split('</entry>')[0]}</entry>`);
   for (const [name, odd, few] of [['named, not given', feed(700, [])], ['the newest again', newest.body], ['an error page', '<html>busy</html>'], ['no text', null], ['nothing left', feed(0, []), 1], ['far fewer left', feed(310, entries), 1], ['the oldest first', feed(place(first).left, entries.toReversed())]]) {
     const r = await paperRound(first.state, async () => ({ status: 200, body: odd }), { now: () => 6 }); assert.equal(r.items.length, 0, name); assert.deepEqual(place(r), { ...place(first), failed: 1, ...(few ? { few } : {}) }, name); assert.equal(r.why, `arXiv gave no page of ${DC}`, name);
@@ -366,7 +388,7 @@ test('paperRound: an answer that cannot be right is not the end and gives nothin
   let r = first; for (let i = 1; i <= 3; i++) r = await paperRound(r.state, async () => ({ status: 200, body: feed(0, []) }), { now: () => i * HOUR });
   assert.equal(place(r).failed, 3); r = await paperRound(r.state, f.get, { now: () => 4 * HOUR }); assert.equal(r.items[0].repo, PAPERS[1].repo);
   r.state.places = Object.fromEntries(PAPERS.map((p, i) => [p.repo, i ? { done: true } : r.state.places[p.repo]])); r = await paperRound(r.state, async () => ({ status: 200, body: feed(0, []) }), { now: () => 5 * HOUR }); assert.equal(r.why, 'everything read, arXiv');
-  // At first contact an empty answer closes no field (two bad minutes at arXiv would have closed all five, for good), and a first page that knows of no more than it holds is not the last.
+  // At first contact an empty answer closes no field (two bad minutes at arXiv would have closed them all, for good), and a first page that knows of no more than it holds is not the last.
   let none; for (let i = 0; i < 9; i++) { r = await paperRound(none, async () => ({ status: 200, body: feed(0, []) }), { now: () => i * HOUR }); assert.match(r.why, /^arXiv gave no page of /); none = JSON.parse(JSON.stringify(r.state)); }
   const got = []; for (let i = 0; i < 99; i++) { r = await paperRound(none, f.get, { now: () => (10 + i) * HOUR }); none = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); if (!r.items.length) break; }
   assert.equal(r.why, 'everything read, arXiv'); assert.deepEqual(new Set(got.map((x) => x.repo)), new Set(PAPERS.map((p) => p.repo)));
@@ -375,7 +397,7 @@ test('paperRound: an answer that cannot be right is not the end and gives nothin
     assert.equal(low.items.length, n); const on = await paperRound(low.state, f.get, { now: () => 6 }); assert.equal(on.items[0].repo, DC); assert.ok(on.items.length === 300 && on.items[0].issue < low.items.at(-1).issue);
   }
   // A clock that ran a day ahead for a while leaves no rest of a day.
-  const ahead = 24 * HOUR; assert.equal((await paperRound({ asked: Array(20).fill(ahead), quietUntil: ahead + HOUR }, f.get, { now: () => 5 })).items.length, 300);
+  const ahead = 24 * HOUR; assert.equal((await paperRound({ asked: Array(PAPER_POLICY.hourlyLimit).fill(ahead), quietUntil: ahead + HOUR }, f.get, { now: () => 5 })).items.length, 300);
   // Broken off in the middle of a page: no answer, not an odd one.
   const cut = stackGet(async () => ({ status: 200, text: async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); } }));
   const half = await paperRound(first.state, () => cut('https://api.stackexchange.com/2.3/x'), { now: () => 6 }); assert.match(half.why, /^arXiv answered The operation was aborted/); assert.deepEqual([place(half), half.state.quietUntil], [{ ...place(first), failed: 1 }, 6 + 8 * 60_000]);
@@ -385,7 +407,7 @@ test('paperRound: an answer that cannot be right is not the end and gives nothin
 
 test('paperRound: a field that always fails keeps no other one from being read (2026-12-28)', async () => {
   const f = arxiv(4000); const bad = PAPERS[1].repo; const get = (url) => (url.includes('search_query=((cat:cs.CR)') ? { status: 500, body: '' } : f.get(url)); const got = new Set(); let state; let failed = 0; let now = 1e12;
-  for (let i = 0; i < 60; i++) { const r = await paperRound(state, async (u) => get(u), { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); if (/500/.test(r.why)) failed++; for (const x of r.items) got.add(x.repo); now += r.items.length ? 60_000 : HOUR; }
+  for (let i = 0; i < 90; i++) { const r = await paperRound(state, async (u) => get(u), { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); if (/500/.test(r.why)) failed++; for (const x of r.items) got.add(x.repo); now += r.items.length ? 60_000 : HOUR; }
   assert.deepEqual([...got], PAPERS.map((p) => p.repo).filter((x) => x !== bad)); assert.ok(PAPERS.every((p) => state.places[p.repo].done === (p.repo !== bad || undefined)), JSON.stringify(state.places)); assert.ok(failed > 40, 'asked for again, once an hour');
   // Once it answers it is read as well.
   const r = await paperRound(state, f.get, { now: () => now }); assert.equal(r.items.length, 300); assert.equal(r.items[0].repo, bad);
@@ -414,13 +436,13 @@ const TERMS = {
 };
 test('the feed asks no site but those whose terms let programs read them (2026-12-28)', async (t) => {
   const { fetch, setTimeout: later } = globalThis; t.after(() => { Object.assign(globalThis, { fetch, setTimeout: later }); });
-  const pauses = []; globalThis.setTimeout = (f, ms, ...a) => { pauses.push(ms); return later(f, 0, ...a); }; const hosts = new Set();
+  const pauses = []; globalThis.setTimeout = (f, ms, ...a) => { pauses.push(ms); return later(f, 0, ...a); }; const hosts = new Set(); let pages = 0;
   // Every site says it has nothing (more), so each of them is asked.
   const empty = { 'api.github.com': '[]', 'api.stackexchange.com': '{"items":[],"has_more":false,"quota_remaining":290}', 'export.arxiv.org': '<opensearch:totalResults>0</opensearch:totalResults>' };
-  globalThis.fetch = async (url) => { const { host } = new URL(url); hosts.add(host); return { status: 200, headers: new Headers({ 'x-ratelimit-remaining': '55' }), text: async () => empty[host] ?? '{}' }; };
+  globalThis.fetch = async (url) => { const { host } = new URL(url); hosts.add(host); if (host === 'export.arxiv.org') pages++; return { status: 200, headers: new Headers({ 'x-ratelimit-remaining': '55' }), text: async () => empty[host] ?? '{}' }; };
   let state; for (let i = 0; i < 12; i++) ({ state } = await feedMore(state, githubGet(), { now: () => Date.parse(at(300)) + i * 7_200_000 }));
   assert.deepEqual([...hosts].sort(), Object.keys(TERMS), 'read the terms of use of a new site first, then name the page here');
-  assert.ok(pauses.filter((ms) => ms > 3_000).length >= PAPERS.length, 'arXiv\'s terms: no more than one request every three seconds');
+  assert.ok(pages > 9); assert.equal(pauses.filter((ms) => ms > 3_000).length, pages, 'arXiv\'s terms: no more than one request every three seconds');
 });
 
 test('questions are read as questions (2026-12-24)', () => {
