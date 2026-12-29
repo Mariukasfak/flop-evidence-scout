@@ -44,19 +44,33 @@ export async function stepBlocks(valueAt, lo, hi, atLo = null, atHi = null) {
  */
 export async function findGrant(api, address, fromMs, { spanMs = 10 * 60_000 } = {}) {
   const head = await rpcRetry(async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber());
-  const lo = await blockBefore(api, fromMs);
-  const hi = Math.min(head, lo + Math.ceil(spanMs / 1000)); // a block takes over a second
   const at = async (n) => { const hash = await api.rpc.chain.getBlockHash(n); return { hash, state: await api.at(hash) }; };
   // The public address is several nodes. One that has not come to the end of that time yet cannot say that nothing was paid.
   const nothing = async () => {
-    const seen = hi < head ? Infinity : await rpcRetry(async () => Number((await (await at(head)).state.query.timestamp.now()).toBigInt()));
+    const seen = await rpcRetry(async () => Number((await (await at(head)).state.query.timestamp.now()).toBigInt()));
     if (seen < Math.min(fromMs + spanMs, Date.now()) - 60_000) throw new Error('the node asked is behind the time of the payment');
     return null;
   };
-  if (hi <= lo) return nothing();
   const signed = (n) => rpcRetry(async () => (await (await at(n)).state.query.system.account(FAUCET_SIGNER)).nonce.toNumber());
-  const upTo = await signed(hi);
-  if (!upTo) throw new Error('the faucet has never paid on this chain'); // the wrong place to look says nothing about a payment
+  const known = (count) => { if (!count) throw new Error('the faucet has never paid on this chain'); return count; }; // the wrong place to look says nothing about a payment
+  // An account that is the same to the last digit in a block before the claim and in the newest one got nothing in between, and
+  // signed nothing that could hide it: an agent waiting for its grant is answered by a few reads. 2026-12-29: finding the first
+  // block and walking through the payments took 77 s and more in a slow hour; four looks in a row were given up, and each kept
+  // the claim program from trying for two to four minutes.
+  const early = head - Math.ceil(Math.max(0, Date.now() - fromMs) / 1000) - 600; // a block takes over a second
+  if (early > 0) {
+    const mine = (n) => rpcRetry(async () => {
+      const { state } = await at(n); const [{ nonce, data }, now] = await Promise.all([state.query.system.account(address), state.query.timestamp.now()]);
+      return { same: [nonce, data.free, data.reserved, data.frozen].join(), time: Number(now.toBigInt()) };
+    });
+    const [before, after, paid] = await Promise.all([mine(early), mine(head), signed(head)]);
+    known(paid);
+    if (before.time < fromMs && before.same === after.same) return nothing();
+  }
+  const lo = await blockBefore(api, fromMs);
+  const hi = Math.min(head, lo + Math.ceil(spanMs / 1000));
+  if (hi <= lo) return nothing();
+  const upTo = known(await signed(hi));
   const blocks = await stepBlocks(signed, lo, hi, null, upTo);
   for (const n of blocks) {
     const hit = await rpcRetry(async () => {
