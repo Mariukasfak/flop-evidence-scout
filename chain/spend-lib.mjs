@@ -706,7 +706,16 @@ export const REFUND_POLICY = Object.freeze({
   dearFallShare: 0.9,
   dearLooksPerRun: 2,
   settlingRestMs: 3600_000,             // inside its challenge window: one look an hour
-  postedLookbackMs: 45 * 24 * 3600_000   // forced settlements: the challenge window alone is 604,800 blocks
+  // Forced settlements (the challenge window alone is 604,800 blocks), and channels a look found on the chain and left there, mostly for
+  // the fee. Until 2026-12-29 those had 14 days: sixteen of Scribe's with 26.1 FLOP, refused at 100x since 12-17, would have been
+  // forgotten one after the other from 12-31 on. They come back when the fees fall, whenever that is.
+  postedLookbackMs: 120 * 24 * 3600_000,
+  // Of what the miner had not earned in a forced settlement a fifth is kept (the pallet's refundPenalty).
+  finalizeBackShare: 0.8,
+  // The campaign ends about 2027-02-28. If fees are still high then, a small gain that can still be spent is better than none: from this
+  // day a refund goes as soon as its fee leaves a tenth of what comes back (at 100x: 0.5 to 1.3 FLOP of 1.86 to 2.72, 2.2 of a forced 12).
+  lastCallAt: Date.parse('2027-02-10T00:00:00Z'),
+  lastCallShare: 0.9
 });
 
 /** Our fee for a refund call at this multiplier (milli), or null for an unknown call. */
@@ -721,13 +730,15 @@ export function refundFeeMilli(call, mult, policy = REFUND_POLICY) {
 export const reconcileVerdict = (line) => (/^journaled|^already journaled|^not a cooperative settle \((?!no terminal event found)/.test(String(line ?? '')) ? 'done' : 'retry');
 
 /** May we sign this refund now? escrow, free and quote (the chain's fee for the call, if known) in base units. */
-export function refundDecision({ call, mult, escrow, free, blocked = false, quote = null }, policy = REFUND_POLICY) {
+export function refundDecision({ call, mult, escrow, free, blocked = false, quote = null, now = Date.now() }, policy = REFUND_POLICY) {
   const fee = quote === null ? refundFeeMilli(call, mult, policy) : BigInt(Math.ceil(Number(BigInt(quote) / 10n ** 12n) * policy.quoteSlack / 1000));
   if (fee === null) return { ok: false, status: 'dear', why: `fee unknown (${call} at ${mult}x)` };
   const esc = BigInt(escrow ?? 0) / MILLI;
   const fr = BigInt(free ?? 0) / MILLI;
-  const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${Number(esc) / 1000} FLOP back`;
+  const back = call === 'finalize' ? Number(esc) * policy.finalizeBackShare : Number(esc);
+  const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${call === 'finalize' ? 'at most ' : ''}${Math.round(back) / 1000} FLOP back`;
   if (fee > fr) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: free ${Number(fr) / 1000} cannot pay it` };
+  if (now >= policy.lastCallAt && Number(fee) <= back * policy.lastCallShare) return { ok: true, status: 'go', feeMilli: fee, why: `${tag}, before the campaign ends` };
   const share = call === 'finalize' ? policy.finalizeMaxShare
     : blocked ? policy.blockedMaxShare
       : fee <= policy.smallFeeMilli ? policy.smallMaxShare : policy.maxShare;
@@ -739,15 +750,16 @@ export function refundDecision({ call, mult, escrow, free, blocked = false, quot
  * Channels of this agent worth a refund look: failed sessions with a channel id in the last
  * lookbackMs, and forced settlements (isPostedSettle) in the last postedLookbackMs, not refunded or
  * finalized later, not seen closed, and not failed a refund in the last retryAfterFailMs.
- * state: flop-refund-state.json, { [channelId]: { status, at } }; 'settling' is kept past lookbackMs.
+ * state: flop-refund-state.json, { [channelId]: { status, at } }. A channel seen there and not closed ('dear', 'settling', 'failed')
+ * holds FLOP of ours and has postedLookbackMs too.
  */
 export function refundCandidates(journal, agent, state = {}, now = Date.now(), policy = REFUND_POLICY) {
   const out = []; const size = {};
   for (const e of journal) {
     const posted = isPostedSettle(e);
     if (e.agent !== agent || !(e.event === 'failed' || posted) || !/^0x[0-9a-f]{64}$/i.test(String(e.channelId ?? ''))) continue;
-    if (now - Date.parse(e.at) > (posted || state[e.channelId.toLowerCase()]?.status === 'settling' ? policy.postedLookbackMs : policy.lookbackMs)) continue;
-    const id = e.channelId.toLowerCase();
+    const id = e.channelId.toLowerCase(); const held = posted || ['dear', 'settling', 'failed'].includes(state[id]?.status);
+    if (now - Date.parse(e.at) > (held ? policy.postedLookbackMs : policy.lookbackMs)) continue;
     if (out.includes(id)) continue;
     if (journal.some((r) => ['refunded', 'finalized'].includes(r.event) && String(r.channelId ?? '').toLowerCase() === id)) continue;
     const s = state[id];

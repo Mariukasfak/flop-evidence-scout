@@ -540,7 +540,8 @@ test('forced settlements (2026-12-14): posted, not paid; the miner is avoided an
 });
 
 test('refundDecision: a refund is signed only when its fee fits the balance and is at most a quarter of the escrow', async () => {
-  const { refundDecision, refundFeeMilli, REFUND_POLICY } = await import('../chain/spend-lib.mjs');
+  const { refundDecision: decide, refundFeeMilli, REFUND_POLICY } = await import('../chain/spend-lib.mjs');
+  const refundDecision = (q) => decide({ now: Date.parse('2026-12-20T00:00:00Z'), ...q }); // before the last weeks of the campaign
   const F = (x) => BigInt(Math.round(x * 1000)) * MILLI;
   // measured fees stay under the model at the multiplier read (slack covers the climb)
   assert.ok(refundFeeMilli('timeout', 100.7) >= 1470n);
@@ -668,6 +669,35 @@ test('dearLooks: a channel too dear to refund rests until fees fall, blocked cha
   assert.deepEqual(dearLooks(ids, { ...fresh, [id('a3')]: { status: 'closed', reconcile: 'retry', tries: 1 } }, { mult: 100 }, now), [id('a3')], 'other states are not held back');
   const j = [{ at: '2026-12-22T11:00:00Z', agent: 'scout', event: 'failed', channelId: id('a1') }];
   assert.deepEqual(refundCandidates(j, 'scout', fresh, now), [id('a1')], 'a dear channel stays a candidate');
+});
+
+test('refundCandidates: a channel that was too dear to refund is not forgotten after 14 days, a finished one is', async () => {
+  // 2026-12-29: sixteen channels of Scribe's held 26.1 FLOP, failed 12-17 to 12-22 and refused at 100x since; fees had not fallen.
+  const { refundCandidates, dearLooks, refundDecision } = await import('../chain/spend-lib.mjs');
+  const id = (b) => '0x' + b.repeat(32); const at = '2026-12-17T08:10:00Z';
+  const j = ['ac', '40', '41'].map((b) => ({ at, agent: 'scribe', event: 'failed', channelId: id(b).toUpperCase().replace('0X', '0x'), maxFlop: '1152000000000000000' }));
+  const state = { [id('ac')]: { status: 'dear', at: '2026-12-29T11:30:00Z', mult: 100, blocked: false }, [id('40')]: { status: 'closed', at } };
+  assert.deepEqual(refundCandidates(j, 'scribe', { [id('41')]: { status: 'failed', at: '2026-12-29T11:30:00Z' } }, Date.parse('2027-01-20T00:00:00Z')), [id('41')], 'a refund that failed is tried again however old');
+  const soon = Date.parse('2026-12-31T08:00:00Z'); const later = Date.parse('2026-12-31T08:20:00Z'); const end = Date.parse('2027-02-28T00:00:00Z');
+  assert.deepEqual(refundCandidates(j, 'scribe', state, soon), [id('ac'), id('41')]);
+  assert.deepEqual(refundCandidates(j, 'scribe', state, later), [id('ac')], 'one that nobody found on the chain is left after 14 days');
+  assert.deepEqual(refundCandidates(j, 'scribe', state, end), [id('ac')], 'to the end of the campaign');
+  assert.deepEqual(dearLooks(refundCandidates(j, 'scribe', state, end), state, { mult: 20 }, end), [id('ac')], 'and looked at as soon as fees are lower');
+  assert.deepEqual(refundCandidates([...j, { at: '2027-01-10T00:00:00Z', agent: 'scribe', event: 'refunded', channelId: id('ac') }], 'scribe', state, end), []);
+  assert.deepEqual(refundCandidates(j, 'scribe', state, Date.parse('2027-05-01T00:00:00Z')), []);
+  // Near the end of the campaign what leaves a tenth is taken at any fee, and not a day earlier.
+  const F = (x) => BigInt(Math.round(x * 1000)) * 10n ** 15n; const ask = (call, escrow, quote, day, free = 20) => refundDecision({ call, mult: 100, escrow: F(escrow), free: F(free), quote: F(quote), now: Date.parse(`${day}T00:00:00Z`) });
+  assert.equal(ask('timeout', 1.86, 1.392, '2027-02-09').ok, false);
+  assert.equal(ask('timeout', 1.86, 1.392, '2027-02-10').ok, true);
+  assert.match(ask('timeout', 1.86, 1.392, '2027-02-10').why, /before the campaign ends/);
+  assert.equal(ask('timeout', 1.152, 1.392, '2027-02-10').ok, false, 'never for more than it brings');
+  assert.equal(ask('timeout', 1.7, 1.392, '2027-02-10').ok, false, 'nor for all but a trifle');
+  assert.equal(ask('finalize', 12, 7.424, '2027-02-10').ok, true);
+  assert.equal(ask('finalize', 4.393, 7.424, '2027-02-10').ok, false);
+  assert.match(ask('finalize', 12, 7.424, '2027-02-10', 8).why, /free 8 cannot pay it/);
+  // Of a forced settlement a fifth of what the miner had not earned is kept.
+  assert.match(ask('finalize', 12, 7.424, '2026-12-29').why, /for at most 9\.6 FLOP back/);
+  assert.match(ask('timeout', 1.86, 1.392, '2026-12-29').why, /for 1\.86 FLOP back/);
 });
 
 test('a failure whose channel is closed on chain kept no escrow (2026-12-15 Scribe)', () => {
