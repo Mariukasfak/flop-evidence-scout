@@ -7675,6 +7675,21 @@
         "rooms": 300000,
         "room_bytes_total": 5368709120
       }
+    },
+    {
+      "at": "2026-12-29T18:01Z",
+      "sharded_did_estimate": 340224,
+      "legacy_did_count": 5619,
+      "notes_used": 372012,
+      "rooms_used": 4169,
+      "lobby_msgs_per_min": 638,
+      "note": "Appended automatically by tools/measure-network.mjs.",
+      "caps": {
+        "notes": 16777216,
+        "notes_per_namespace": 300000,
+        "rooms": 300000,
+        "room_bytes_total": 5368709120
+      }
     }
   ],
   "caps": {
