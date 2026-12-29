@@ -713,7 +713,8 @@ export const REFUND_POLICY = Object.freeze({
   // Of what the miner had not earned in a forced settlement a fifth is kept (the pallet's refundPenalty).
   finalizeBackShare: 0.8,
   // The campaign ends about 2027-02-28. If fees are still high then, a small gain that can still be spent is better than none: from this
-  // day a refund goes as soon as its fee leaves a tenth of what comes back (at 100x: 0.5 to 1.3 FLOP of 1.86 to 2.72, 2.2 of a forced 12).
+  // day a refund goes as soon as its fee leaves a tenth of what comes back (at 100x: 0.5 to 1.3 FLOP of 1.86 to 2.72). Not a forced settlement: what the miner did
+  // earn there goes to him first, so of 12 FLOP back less than the fee of 8.2 may be left.
   lastCallAt: Date.parse('2027-02-10T00:00:00Z'),
   lastCallShare: 0.9
 });
@@ -738,7 +739,7 @@ export function refundDecision({ call, mult, escrow, free, blocked = false, quot
   const back = call === 'finalize' ? Number(esc) * policy.finalizeBackShare : Number(esc);
   const tag = `${call} about ${Number(fee) / 1000} FLOP at ${Number(mult).toFixed(1)}x for ${call === 'finalize' ? 'at most ' : ''}${Math.round(back) / 1000} FLOP back`;
   if (fee > fr) return { ok: false, status: 'dear', feeMilli: fee, why: `${tag}: free ${Number(fr) / 1000} cannot pay it` };
-  if (now >= policy.lastCallAt && Number(fee) <= back * policy.lastCallShare) return { ok: true, status: 'go', feeMilli: fee, why: `${tag}, before the campaign ends` };
+  if (call !== 'finalize' && now >= policy.lastCallAt && Number(fee) <= back * policy.lastCallShare) return { ok: true, status: 'go', feeMilli: fee, why: `${tag}, before the campaign ends` };
   const share = call === 'finalize' ? policy.finalizeMaxShare
     : blocked ? policy.blockedMaxShare
       : fee <= policy.smallFeeMilli ? policy.smallMaxShare : policy.maxShare;

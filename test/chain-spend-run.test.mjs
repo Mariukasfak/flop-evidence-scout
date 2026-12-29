@@ -107,7 +107,7 @@ async function spendRun(t, { args = [], journal = [], claims = null, store = 400
   if (!dir) {
     t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
     fs.mkdirSync(path.join(local, 'work'), { recursive: true });
-    for (const f of ['auto-spend.mjs', 'spend-lib.mjs', 'faucet-lib.mjs', 'multi-turn.mjs', 'work-queue.mjs']) fs.copyFileSync(path.join(CHAIN, f), path.join(home, f));
+    for (const f of ['auto-spend.mjs', 'spend-lib.mjs', 'faucet-lib.mjs', 'multi-turn.mjs', 'work-queue.mjs', 'kept-json.mjs']) fs.copyFileSync(path.join(CHAIN, f), path.join(home, f));
     for (const [f, text] of Object.entries({ 'clock.mjs': CLOCK, 'world.mjs': WORLD, 'net.mjs': NET, 'issue-feed.mjs': FEED, 'direct-session.mjs': SESSION, 'channel-timeout.mjs': '', 'settle-reconcile.mjs': '',
       'channel-opened.mjs': "import { event, world } from './world.mjs'; event({ what: 'searched', args: process.argv.slice(2) }); console.log(world.found ?? 'CHANNEL none');\n" })) fs.writeFileSync(path.join(home, f), text);
     const old = (h, e) => ({ at: new Date(START - h * 3600_000).toISOString(), agent: 'scribe', miner: BEST, via: 'force', operator: 'tensormesh', maxFlop: '7000000000000000000', planGn: 5_000_000, ...e });

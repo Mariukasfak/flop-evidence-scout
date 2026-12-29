@@ -692,7 +692,7 @@ test('refundCandidates: a channel that was too dear to refund is not forgotten a
   assert.match(ask('timeout', 1.86, 1.392, '2027-02-10').why, /before the campaign ends/);
   assert.equal(ask('timeout', 1.152, 1.392, '2027-02-10').ok, false, 'never for more than it brings');
   assert.equal(ask('timeout', 1.7, 1.392, '2027-02-10').ok, false, 'nor for all but a trifle');
-  assert.equal(ask('finalize', 12, 7.424, '2027-02-10').ok, true);
+  assert.equal(ask('finalize', 12, 7.424, '2027-02-10').ok, false, 'the miner is paid first there: it may bring less than its fee');
   assert.equal(ask('finalize', 4.393, 7.424, '2027-02-10').ok, false);
   assert.match(ask('finalize', 12, 7.424, '2027-02-10', 8).why, /free 8 cannot pay it/);
   // Of a forced settlement a fifth of what the miner had not earned is kept.

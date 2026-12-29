@@ -51,6 +51,7 @@ import { randomBytes } from 'node:crypto';
 import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
+import { readKept, writeKept } from './kept-json.mjs';
 import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -159,7 +160,7 @@ const askAgain = (a, at) => {
 const MILLI_TO_PLANCK = 10n ** 15n;
 const journal = () => { try { return readJournal(fs.readFileSync(journalPath, 'utf8')); } catch { return []; } };
 const refundStatePath = path.join(DATA, 'data/local', 'flop-refund-state.json');
-const refundState = () => { try { return JSON.parse(fs.readFileSync(refundStatePath, 'utf8')); } catch { return {}; } };
+const refundState = () => readKept(refundStatePath);
 const claimState = () => { try { return JSON.parse(fs.readFileSync(path.join(DATA, 'data/local', 'flop-testnet-claim-state.json'), 'utf8')); } catch { return {}; } };
 
 // What the best lanes brought by the hour, since when each agent waits for one (spend-lib lanePatience), and its last look;
@@ -255,13 +256,13 @@ try {
       console.log(`${a}: refund look ${id.slice(0, 10)}…: ${st ?? `no status, exit ${r.status}`} (${why})`);
       if (!check && ['closed', 'failed', 'refunded', 'settling'].includes(st)) {
         const s = refundState(); s[id] = { ...(st === 'closed' ? { tries: s[id]?.tries ?? 0 } : {}), status: st, at: new Date().toISOString() };
-        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+        writeKept(refundStatePath, s);
       }
       // No status: the refund was sent but not confirmed in time (0x3b673f4f, 2026-12-22 20:50 UTC).
       if (st === 'notdue' || st === null) (due4refund[a] ??= []).push(journal().find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id)?.maxFlop ?? 0);
       if (!check && st === 'dear') {
         const s = refundState(); s[id] = { status: st, at: new Date().toISOString(), mult: feesNow, blocked: blocked.length > 0 };
-        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+        writeKept(refundStatePath, s);
       }
       // Closed without our refund: the miner settled late (2026-12-17 Scout 0x3f968289… settled at
       // block 1,528,445, 21 min after the SDK gave up, 356,470 G_n). settle-reconcile journals a
@@ -270,13 +271,13 @@ try {
       const lost = rows.find((e) => e.event === 'failed' && String(e.channelId).toLowerCase() === id);
       if (!check && st === 'closed' && neverServed(lost)) {
         const s = refundState(); s[id] = { ...s[id], reconcile: 'done' };
-        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+        writeKept(refundStatePath, s);
         console.log(`${a}: ${id.slice(0, 10)} ${neverOpened(rows, lost) ? 'was never opened (the pool refused the transaction)' : 'ended before its first turn'}; nothing to reconcile`);
       } else if (!check && st === 'closed') {
         const rc = spawnSync(process.execPath, ['settle-reconcile.mjs', '--agent', a, '--channel', id, '--write'], { cwd: HERE, env: process.env, encoding: 'utf8', timeout: 6 * 60_000 });
         const line = `${rc.stdout ?? ''}`.split(/\r?\n/).find((l) => /^journaled|not a cooperative|already journaled/.test(l));
         const s = refundState(); s[id] = { ...s[id], reconcile: reconcileVerdict(line), tries: Number(s[id]?.tries ?? 0) + 1 };
-        fs.writeFileSync(refundStatePath, JSON.stringify(s, null, 1));
+        writeKept(refundStatePath, s);
         console.log(`${a}: reconcile ${id.slice(0, 10)}: ${line ?? `exit ${rc.status}`}${s[id].reconcile === 'retry' ? ` (asked ${s[id].tries} times; again next run)` : ''}`);
       }
     }
