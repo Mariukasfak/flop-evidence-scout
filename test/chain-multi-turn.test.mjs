@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, closing, sharesOf, paceOf, TURN_POLICY } from '../chain/multi-turn.mjs';
 import { openedId } from '../chain/spend-lib.mjs';
 import { tuneRuntime, refusedEarly, worthResending, closeDelivery } from '../chain/session-runtime.mjs';
@@ -46,6 +47,9 @@ test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves
   const usual = sessionLoad(e53, at); const early = sessionLoad(e53, { ...at, early: true }); const blocks = (l) => Math.round(l.gn / (62_628 * Number(TURN_POLICY.capPct) / 100));
   assert.deepEqual([usual.turns, usual.closeShare, usual.coverShare, blocks(usual)], [120, 5, 5, 2850]); assert.deepEqual([early.turns, early.closeShare, early.coverShare, blocks(early)], [120, 5, 8, 3120]);
   assert.ok(promptGn(early.firstTokens) + 116 * promptGn(TURN_POLICY.mostTokens) > 1.02 * early.gn, 'the answers paid for suffice'); assert.equal(sessionLoad({ ...e53, maxTurns: 100 }, { ...at, early: true }).turns, 100);
+  // A window of 7,200 blocks and the time for it (2026-12-29): the same blocks are kept, all others are for work; with little time only the clock counts.
+  const long = (o) => sessionLoad({ ...e53, session_gflops: 31_314, maxDurationBlocks: 7200, maxTurns: 240 }, { blockSeconds: 2, seconds: 14_820, ...o }); const lasts = (o) => Math.round(long(o).gn / (31_314 * Number(TURN_POLICY.capPct) / 100));
+  assert.deepEqual([long().window, lasts(), lasts({ early: true })], [7200, 6450, 6720]); assert.deepEqual([lasts({ seconds: 7320 }), lasts({ seconds: 7320, early: true })], [3660 - 600 - 30, 3660 - 360 - 30]);
   // Slow blocks: the clock ends it, twelve minutes before the end instead of twenty.
   const slow = { blockSeconds: 2.4, seconds: 7320 }; assert.deepEqual([blocks(sessionLoad(e53, slow)), blocks(sessionLoad(e53, { ...slow, early: true }))], [3050 - 500 - 30, 3050 - 300 - 30]);
   // The miner with 64 places, however many are taken, and one that is not on the list: as before.
@@ -57,6 +61,8 @@ test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves
   assert.ok(ask(2500n, 2880n, sharesOf(5, 5)).go); assert.match(ask(2500n, 2881n, sharesOf(5, 5)).stop, /the window/); assert.ok(ask(2500n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2500n, 3151n, sharesOf(5, 8)).stop, /the window/);
   assert.ok(ask(2850n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2851n, 3150n, sharesOf(5, 8)).stop, /the window/); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), { paced: true }).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), { paced: true }).stop, /the window/);
   const room = (policy, paced) => roomLeft({ channel: c, aggregateGn: 0n, paced }, policy); assert.deepEqual([room(sharesOf(5, 5)), room(sharesOf(5, 8)), room(sharesOf(5, 8), true)], [2880, 3150, 2880].map((n) => 99_000 * n));
+  // In a channel of 7,200 blocks: the last question by 6,450, the allowance by 6,750.
+  const four = { channel: { ...c, maxDuration: 7200n } }; assert.ok(ask(6450n, 6750n, sharesOf(5, 8), four).go); assert.match(ask(6451n, 6750n, sharesOf(5, 8), four).stop, /the window/); assert.match(ask(6400n, 6751n, sharesOf(5, 8), four).stop, /the window/); assert.equal(roomLeft({ channel: four.channel, aggregateGn: 0n }, sharesOf(5, 8)), 99_000 * 6750);
   // A miner whose channel holds more than two thirds of its capacity is asked nothing ahead, so a fifth is kept there too.
   const full = (o) => ({ channel: { ...c, currentCap: 149_999n }, ...o }); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), full()).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), full()).stop, /the window/); assert.equal(roomLeft(full({ aggregateGn: 0n }), sharesOf(5, 8)), 99_000 * 2880);
 });
@@ -114,17 +120,56 @@ test('sessionLoad: a session is as large as the miner it goes to allows (list of
   assert.equal(sessionLoad({ maxTurns: '0', maxDurationBlocks: 'x', session_gflops: null, cap_gflops: -5 }, at).turns, 4);
 });
 
-// Turns against a miner whose time a turn is took(tokens, n); fail(tokens, n) may throw.
-async function turnsAt(took, { fail = () => {}, dark = () => false, endsAt = null, turns = 8, first = 16_000, chan = {}, window = null } = {}) {
-  let clock = 0; const asked = []; const strikes = []; const lines = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0);
+// Turns against a miner whose time a turn is took(tokens, n, second, tokens of the answer); fail(tokens, n) may throw. answers: how long an answer may be.
+async function turnsAt(took, { fail = () => {}, dark = () => false, endsAt = null, turns = 8, first = 16_000, chan = {}, window = null, answers, policy } = {}) {
+  let clock = 0; const asked = []; const strikes = []; const lines = []; const lengths = []; let done = 1; let n = 0; let gn = BigInt(promptGn(first)); const start = took(first, 0, 0, answers);
   const ended = await runExtraTurns({
-    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, endsAt, now: () => clock, log: (l) => lines.push(l),
+    session: { turnsVerified: () => done, aggregateGn: () => gn }, request: answers ? { max_tokens: answers } : {}, first: { gN: gn, promptTokens: BigInt(first) }, firstTokens: first, firstSeconds: start, basePerTurn: 0n, maxTurns: turns, window, endsAt, now: () => clock, log: (l) => lines.push(l),
     snapshot: async () => { if (dark(clock / 1000)) { clock += 120_000; throw new Error('RPC HTTP 502'); } return { block: 1010n + BigInt(Math.floor(clock / 1700)), channel: channel({ maxDuration: 90_000n, snapshotCap: 60_000n, currentCap: 240_000n, ...chan }) }; }, pause: async (blocks) => { clock += blocks * 1700; },
-    chatTurn: async (request) => { const size = Number(request.messages[0].content); n++; const s = clock / 1000; clock += took(size, n, s) * 1000; fail(size, n, s); done++; const g = BigInt(promptGn(size)); gn += g; return { gN: g, promptTokens: BigInt(size) }; },
+    chatTurn: async (request) => { const size = Number(request.messages[0].content); n++; const s = clock / 1000; clock += took(size, n, s, request.max_tokens) * 1000; fail(size, n, s, request.max_tokens); lengths.push(request.max_tokens); done++; const g = BigInt(promptGn(size)); gn += g; return { gN: g, promptTokens: BigInt(size) }; },
     work: { next: (scale, most) => { const tokens = Math.round(Math.min(TURN_POLICY.mostTokens, most) / scale); asked.push(tokens); return { prompt: String(tokens), tokens }; }, done: () => {}, release: (_j, _w, failed) => strikes.push(failed) }
-  });
-  return { ended, asked, strikes, lines, gn: Number(gn), seconds: clock / 1000 };
+  }, policy);
+  return { ended, asked, strikes, lines, lengths, gn: Number(gn), seconds: clock / 1000 };
 }
+
+test('runExtraTurns: where the miner is slower than the allowance the answers are short (edge-64, 2026-12-29)', async () => {
+  // Four places of 20,809 G_n a block. The miner writes six tokens of an answer a second and reads 3,000 of a question.
+  const loaded = (tokens, _n, _s, answer) => tokens / 3000 + answer / 6; const four = { turns: 200, window: 3600, chan: { snapshotCap: 83_236n, currentCap: 330_000n }, endsAt: 7320_000 };
+  const long = await turnsAt(loaded, { ...four, answers: 300, policy: { ...TURN_POLICY, shortAnswer: 300 } }); const s = await turnsAt(loaded, { ...four, answers: 300 });
+  assert.ok(long.lengths.every((l) => l === 300)); assert.deepEqual(s.lengths.slice(0, 12), Array.from({ length: 12 }, (_, i) => (i % 2 ? 300 : 100))); assert.ok(s.gn > 1.7 * long.gn, `${s.gn} ${long.gn}`);
+  assert.equal(s.lines.filter((l) => /^answers of 100 tokens: \d+ G_n a second, of 300: \d+; short ones while less than 300 blocks ahead/.test(l)).length, 1, s.lines.join('\n')); assert.ok(!long.lines.some((l) => /answers of/.test(l)));
+  // With a lead that the end of the session cannot use up they are long again, and as much is settled.
+  const near = (tokens, _n, _s, answer) => tokens / 4000 + answer / 8; const quick = (tokens, _n, _s, answer) => tokens / 6000 + answer / 12; const [all, mixed] = [await turnsAt(near, { ...four, answers: 300, policy: { ...TURN_POLICY, trialTurns: 0, leadBlocks: Infinity } }), await turnsAt(near, { ...four, answers: 300 })];
+  assert.ok(mixed.lengths.filter((l) => l === 300).length > 25 && mixed.lengths.filter((l) => l === 100).length > 25, `${mixed.lengths}`); assert.ok(mixed.gn > 0.985 * all.gn, `${mixed.gn} ${all.gn}`);
+  // One place: the allowance is what holds it up, whether the miner answers ahead of it or not.
+  const one = { ...four, chan: { snapshotCap: 33_424n, currentCap: 330_000n } }; const lead = await turnsAt(quick, { ...one, answers: 300 }); assert.ok(lead.lengths.slice(30).every((l) => l === 300), `${lead.lengths}`);
+  const paced = await turnsAt(quick, { ...one, answers: 300, chan: { ...one.chan, currentCap: 40_000n } }); assert.ok(paced.lengths.slice(12).every((l) => l === 300), `${paced.lengths}`);
+});
+
+test('runExtraTurns: answers are long where short ones are slower, are refused, or the caller asks for less', async () => {
+  const four = { turns: 40, chan: { snapshotCap: 83_236n, currentCap: 330_000n } };
+  const slower = await turnsAt((_t, _n, _s, answer) => (answer < 300 ? 72 : 60), { ...four, answers: 300 }); assert.ok(slower.lengths.slice(12).every((l) => l === 300), `${slower.lengths}`); assert.ok(slower.lines.some((l) => /long ones from here on/.test(l)), slower.lines.join('\n'));
+  // Six of each say little: where they came out a tenth apart the short ones stay, for they lose next to nothing. The middle of each length tells, not its best.
+  const near = await turnsAt((_t, _n, _s, answer) => (answer < 300 ? 66 : 60), { ...four, answers: 300 }); assert.ok(near.lengths.slice(12).every((l) => l === 100), `${near.lengths}`); assert.ok(near.lines.some((l) => /short ones while less than 300 blocks/.test(l)), near.lines.join('\n'));
+  const once = await turnsAt((_t, n, _s, answer) => (answer < 300 && n !== 5 ? 90 : answer < 300 ? 10 : 60), { ...four, answers: 300 }); assert.ok(once.lengths.slice(12).every((l) => l === 300), `${once.lengths}`);
+  // Long answers that run into the miner's own deadline: the trial goes on with short ones instead of asking for the same again until the session ends.
+  const cut = await turnsAt((_t, _n, _s, answer) => (answer < 300 ? 40 : 50), { ...four, answers: 300, fail: (_t, _n, _s, answer) => { if (answer === 300) throw new Error('https://edge/session/turn → 504 deadline exceeded'); } }); assert.equal(cut.ended, 'turn limit 40', cut.lines.join('\n')); assert.ok(cut.lengths.every((l) => l === 100)); assert.equal(cut.lines.filter((l) => /asked again/.test(l)).length, 6);
+  assert.ok(cut.asked.slice(2).every((t) => t === TURN_POLICY.mostTokens), `none is shorter for it: ${cut.asked}`);
+  // The miner takes no answer under 128 tokens: that costs one question, and none gets shorter for it.
+  for (const said of ['https://edge/session/turn → 400 max_tokens must be at least 128', 'https://edge/session/turn → 422 max_tokens']) {
+    const no = await turnsAt(() => 60, { ...four, answers: 300, fail: (_t, _n, _s, answer) => { if (answer < 128) throw new Error(said); } }); assert.equal(no.ended, 'turn limit 40'); assert.ok(no.lengths.every((l) => l === 300)); assert.deepEqual(no.strikes, [false]);
+    assert.ok(no.asked.slice(2).every((t) => t === TURN_POLICY.mostTokens), `${no.asked}`); assert.equal(no.lines.filter((l) => /an answer of 100 tokens was refused/.test(l)).length, 1, no.lines.join('\n'));
+  }
+  // The same ahead of the allowance: it is not laid to the lead.
+  const front = await turnsAt(() => 60, { turns: 40, answers: 300, chan: { snapshotCap: 30_000n, currentCap: 120_000n }, fail: (_t, _n, _s, answer) => { if (answer < 128) throw new Error('https://edge/session/turn → 422 max_tokens'); } });
+  assert.ok(!front.lines.some((l) => /waits for it/.test(l)), front.lines.join('\n')); assert.equal(front.lines.filter((l) => /was refused/.test(l)).length, 1);
+  // A refusal that names the allowance is about that: from then on each waits for it, and the trial goes on.
+  const lead = await turnsAt(() => 60, { turns: 40, answers: 300, chan: { snapshotCap: 30_000n, currentCap: 120_000n }, fail: (_t, n) => { if (n === 1) throw new Error('miner rejected the turn before serving it (HTTP 403): not covered'); } });
+  assert.equal(lead.lines.filter((l) => /from here on each waits for it/.test(l)).length, 1, lead.lines.join('\n')); assert.ok(!lead.lines.some((l) => /was refused/.test(l))); assert.equal(lead.lengths.slice(0, 12).filter((l) => l === 100).length, 6, `${lead.lengths}`); assert.ok(lead.lengths.slice(12).every((l) => l === 300), 'nothing is gained by short ones while each waits');
+  // Once a short one has come, a refusal is about the question as before.
+  const later = await turnsAt(() => 60, { ...four, answers: 300, fail: (_t, n) => { if (n === 5) throw new Error('https://edge/session/turn → 413 too long'); } }); assert.ok(later.asked.at(-1) < 0.9 * TURN_POLICY.mostTokens, `${later.asked}`);
+  for (const answers of [undefined, 64, 100]) { const r = await turnsAt(() => 60, { ...four, answers }); assert.ok(r.lengths.every((l) => l === answers), `${r.lengths}`); assert.deepEqual(r.lines, []); }
+});
 
 test('runExtraTurns: a turn is as long as the miner reads in time, and a queue does not shrink it', async () => {
   // A slow reader, 5,000 G_n a second: 170 s of it are 0.85M G_n, about 22,000 tokens, well inside the SDK's 255 s.
@@ -328,6 +373,8 @@ test('a miner whose answer to our open took long to land gets as long for the se
   assert.equal(closing(523n, 2078n), 784n); assert.equal(closing(2000n, 2078n), 831n); assert.equal(closing(12n, 1200n), TURN_POLICY.closeBlocks); assert.equal(closing(0n, 300n), TURN_POLICY.closeBlocks);
   // 2026-12-28: edge-58 settled 580 blocks after the last turn, and twice not at all in 310: a long window keeps a fifth of itself.
   assert.equal(closing(0n, 3360n), 672n); assert.equal(closing(12n, 3600n), 720n); assert.equal(closing(523n, 3600n), 784n);
+  // Twice that window needs no more for it (2026-12-29).
+  assert.equal(closing(12n, 7200n), 720n); assert.equal(closing(523n, 7200n), 784n); assert.equal(closing(1200n, 7200n), 1800n); assert.equal(closing(12n, 7200n, { ...TURN_POLICY, closeShare: TURN_POLICY.crowdShare }), 900n);
   const quarter = { ...TURN_POLICY, closeShare: TURN_POLICY.crowdShare }; assert.equal(closing(12n, 3600n, quarter), 900n); assert.equal(closing(523n, 3600n, quarter), 900n); assert.equal(closing(1200n, 3600n, quarter), 1440n);
   const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 2078n, snapshotCap: 31_702n, currentCap: 2_028_936n, escrow: 10n ** 19n }); const ask = (landing, block) => nextTurn({ block, channel: c, aggregateGn: 1_000_000n, turns: 3, estGn: 1_600_000n, maxTurns: 40, landing });
   assert.ok(ask(523n, 2200n).go); assert.match(ask(523n, 2300n).stop, /the window leaves no room/); assert.ok(ask(0n, 2600n).go); assert.match(ask(0n, 2700n).stop, /the window leaves no room/); assert.ok(roomLeft({ channel: c, aggregateGn: 0n, landing: 523n }) < roomLeft({ channel: c, aggregateGn: 0n }));
@@ -437,6 +484,14 @@ test('closeDelivery signs with the challenge the miner shows now', async () => {
   }, { fetchImpl: async () => ({ headers: new Map([['x-flop-session-challenge', 'fresh']]), body: { cancel: async () => {} } }) });
   assert.deepEqual(await deliver({ channelId: 'c' }, 'key', 'enclave'), { txHash: '0x1' });
   assert.deepEqual(seen, { key: 'key', id: 'c', method: 'POST', p: '/session/close', challenge: 'fresh', base: 'https://edge.example', headers: { 'x-flop-session-key': '0xenclave' } });
+});
+
+const PROGRAM = new URL('../chain/direct-session.mjs', import.meta.url); const RUNS = fs.existsSync(new URL('./node_modules/@flop-labs/sdk/dist/', PROGRAM));
+test('direct-session: takes a window as long as the plan may ask for, and no longer', { skip: !RUNS && 'needs chain/node_modules' }, async () => {
+  // A turn limit it does not know ends it right after that, before it reads a key or a chain.
+  const says = (seconds, ...more) => new Promise((ok) => execFile(process.execPath, [fileURLToPath(PROGRAM), '--lifetime', String(seconds), '--max-turns', '0', ...more], { env: { ...process.env, FLOP_DATA_DIR: os.tmpdir() } }, (err, out) => ok([err?.code, out.trim()])));
+  const wrong = [1, `--lifetime must be 60..${TURN_POLICY.mostWindow} seconds and needs --via force`]; const taken = [1, `--max-turns must be 1..${TURN_POLICY.maxTurns}`];
+  assert.deepEqual(await Promise.all([says(TURN_POLICY.mostWindow, '--via', 'force'), says(TURN_POLICY.mostWindow + 1, '--via', 'force'), says(TURN_POLICY.mostWindow)]), [taken, wrong, wrong]);
 });
 
 // The whole session on the SDK's own code: its flow, its signatures and its reference miner, with a

@@ -800,6 +800,9 @@ test('spendGate: stuck channels that lock a small part of the balance stop the a
   const four = [fail('2026-12-20T10:00:00Z', '0x01'), fail('2026-12-20T11:00:00Z', '0x02'), ...two];
   assert.match(spendGate(four, 'scribe', now, undefined, free).why, /4 failed sessions in 24 h kept/, 'still a limit');
   assert.match(spendGate(two, 'scribe', Date.parse('2026-12-20T14:25:00Z'), undefined, free).why, /pausing/, 'the pause stays');
+  // Sessions of today: two of 8.24 FLOP are a small part of 60 FLOP, not of 50; three of 80 are not (2026-12-29).
+  const big = [fail('2026-12-20T12:18:59.593Z', '0x05', '8240000000000000000'), fail('2026-12-20T14:19:14.669Z', '0x2c', '8240000000000000000')]; const goes = (rows, flop) => spendGate(rows, 'scribe', now, undefined, flop * 10n ** 18n).ok;
+  assert.deepEqual([goes(big, 60n), goes(big, 50n)], [true, false]); assert.equal(goes([fail('2026-12-20T10:00:00Z', '0x01', '8240000000000000000'), ...big], 80n), false);
 });
 
 test('a closed channel is asked about again until settle-reconcile knows how it ended (2026-12-21)', async () => {
@@ -960,6 +963,9 @@ test('lanePatience: a session waits for one of the best lanes while the hours le
   // What was to be had lately: the middle of the last three hours with a look, none older than eight.
   assert.equal(recentLane({}, now), null); assert.equal(recentLane({ [at(0)]: 9 * M, [at(2)]: 3 * M }, now), null, 'two say little'); assert.equal(recentLane({ [at(0)]: 9 * M, [at(2)]: 3 * M, [at(8)]: 5 * M }, now), null, 'too long ago');
   assert.equal(recentLane({ [at(0)]: 11.2 * M, [at(2)]: 15.8 * M, [at(4)]: 3.1 * M, [at(6)]: 99 * M }, now), 11.2 * M);
+  // Sessions of four hours look every fifth hour: three such looks are lately too (2026-12-29).
+  const seldom = { [at(1)]: 9 * M, [at(6)]: 3 * M, [at(11)]: 5 * M, [at(17)]: 99 * M }; assert.deepEqual([undefined, 125, 160, 250].map((min) => recentLane(seldom, now, min === undefined ? min : min * 60_000)), [null, null, null, 5 * M]);
+  assert.equal(recentLane({ [at(1)]: 9 * M, [at(6)]: 3 * M, [at(17)]: 5 * M }, now, 250 * 60_000), null);
   const near = (x, y) => assert.ok(Math.abs(x - y) < 1, `${x} ${y}`);
   const ask = (o) => lanePatience({ claimState, agent: 'scribe', free: { scribe: 102_700n * MILLI, scout: 15_100n * MILLI }, plan, best: 3.5 * M, now, ...o });
   // A full grant and Scout's small one: 10 + 1 sessions of 65 min in 23.8 h leave an hour each.
@@ -1143,9 +1149,19 @@ test('plainTerms: a session without a signed offer costs what the list says for 
 });
 
 test('plainTerms: the gc miners give one place, whatever is bought; so does a row that does not say how many it has (2026-12-29)', async () => {
-  const { plainTerms, bestLanes } = await import('../chain/spend-lib.mjs'); const at = { blockSeconds: 1.85, seconds: 7320 };
+  const { plainTerms, bestLanes } = await import('../chain/spend-lib.mjs'); const { sessionLoad } = await import('../chain/multi-turn.mjs'); const at = { blockSeconds: 1.85, seconds: 7320 };
   const gc = { ...evening(69, 6), miner: M91, endpoint: 'https://gc-183.g.tensornet.app', places: 8, session_gflops: 33_424, cap_gflops: 267_392, withoutSignedOffer: { otherwise: { baseFlop: '5.8', perAnswerFlop: '0.008', maxTurns: 200, maxDurationBlocks: 7200 } } };
-  const t = plainTerms(gc, at); assert.equal(t.session_gflops, 33_424); assert.equal(t.maxDurationBlocks, 3600); assert.ok(t.maxTurns > 50 && t.maxTurns < 80, String(t.maxTurns));
+  const t = plainTerms(gc, at); assert.equal(t.session_gflops, 33_424); assert.ok(t.maxTurns > 50 && t.maxTurns < 80, String(t.maxTurns));
+  // The window: 45 minutes longer than the session lives, by the chain's pace, and as long as the miner sells it when nobody knows that. The plan is the same.
+  const window = (o) => plainTerms(gc, { ...at, ...o }).maxDurationBlocks; assert.deepEqual([window({}), window({ blockSeconds: 2.07 }), window({ blockSeconds: 2.07, seconds: 5400 }), window({ blockSeconds: null }), window({ seconds: undefined })], [5726, 5726, 4629, 7200, 7200]);
+  // By the clock of a quick chain (quickBlock) or the pace of now when that is quicker still; never less than 3,600, which cost the same.
+  assert.deepEqual([window({ blockSeconds: 3 }), window({ blockSeconds: 1.6 }), window({ blockSeconds: 1.2 }), window({ seconds: 1800 })], [5726, 6263, 7200, 3600]);
+  for (const blockSeconds of [1.7, 1.85, 2.07, 2.35]) { const time = { blockSeconds, seconds: 7320 }; const sold = plainTerms(gc, time); assert.equal(sessionLoad(sold, time).gn, sessionLoad({ ...sold, maxDurationBlocks: 7200 }, time).gn); }
+  // As many answers as the time and the window hold, which is asked for as long as the miner sells it, up to 7,200 blocks.
+  const four = { blockSeconds: 2.07, seconds: 14_820 }; const whole = plainTerms(gc, four); assert.ok(whole.maxTurns > 130 && whole.maxTurns < 140, String(whole.maxTurns)); assert.equal(Number(whole.minEscrowFlop), Number((5.8 + 0.008 * whole.maxTurns).toFixed(3)));
+  assert.deepEqual([2400, 3600, 7200, 14_400].map((maxDurationBlocks) => plainTerms({ ...gc, withoutSignedOffer: { otherwise: { ...gc.withoutSignedOffer.otherwise, maxDurationBlocks } } }, four).maxDurationBlocks), [2400, 3600, 7200, 7200]);
+  // Four places of a fast edge need every answer it sells, and are never sold more than a session may ask.
+  assert.deepEqual([240, 1000].map((maxTurns) => plainTerms(evening(57, 5, { withoutSignedOffer: { otherwise: { ...PLAIN.otherwise, maxTurns, maxDurationBlocks: 7200 } } }), four).maxTurns), [240, 240]);
   assert.equal(plainTerms({ ...evening(69, 6), places: undefined }, at).session_gflops, evening(69, 6).session_gflops);
   assert.ok(plainTerms(evening(69, 6), at).session_gflops > 3 * evening(69, 6).session_gflops); assert.ok(bestLanes);
 });
@@ -1155,13 +1171,13 @@ test('plainTerms: places are bought with answers, as many as are free and as the
   // [answers bought, places planned with]
   const got = (n, free, o = {}) => { const t = plainTerms(evening(n, free, o), at); assert.equal(Number(t.minEscrowFlop), Number((6 + 0.02 * t.maxTurns).toFixed(3))); assert.ok(Number.isInteger(t.session_gflops)); return [t.maxTurns, Math.round(t.session_gflops / evening(n, free, o).session_gflops * 10) / 10]; };
   // 24 answers for each free place, and half a place less than that in the plan; the busiest buyer goes first where more than six are free.
-  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 10].map((f) => got(29, f)), [[24, 1], [48, 1.5], [72, 2.5], [96, 3.5], [120, 4.5], [120, 5], [120, 4], [120, 4]]); for (const none of [undefined, null, 'x', -3, 0]) assert.deepEqual(got(29, none), [24, 1]);
-  // Five places are what one session reads for at a quarter of 132,085 G_n a second; the sixth counts when half of it can be read for.
-  assert.deepEqual([134_400, 139_600, 264_170].map((cap_gflops) => got(29, 6, { cap_gflops })), [[120, 5], [144, 5.5], [144, 5.5]]); assert.deepEqual([[69, 6], [57, 6], [57, 5]].map((x) => got(...x)), [[191, 5.5], [240, 5.5], [201, 4.5]]);
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 10].map((f) => got(29, f)), [[24, 1], [48, 1.5], [72, 2.5], [96, 3.5], [120, 4.5], [144, 5.5], [168, 4], [168, 4]]); for (const none of [undefined, null, 'x', -3, 0]) assert.deepEqual(got(29, none), [24, 1]);
+  // Answers are bought for a third of the capacity a second (buyPart): of 99,064 that is what five such places settle; the sixth counts when half of it can be read for.
+  assert.deepEqual([5, 6, 7, 10].map((f) => got(29, f, { cap_gflops: 99_064 })), [[120, 4.5], [120, 5], [120, 4], [120, 4]]); assert.deepEqual([100_800, 104_700, 264_170].map((cap_gflops) => got(29, 6, { cap_gflops })), [[120, 5], [144, 5.5], [144, 5.5]]); assert.deepEqual([[69, 6], [57, 6], [57, 5]].map((x) => got(...x)), [[191, 5.5], [240, 5.5], [201, 4.5]]);
   // The one with 64 places wants 60 answers for each. Eight places are the most, however slow they are.
   assert.deepEqual([2, 3, 4, 5, 30].map((f) => got(58, f)), [[120, 1.5], [180, 2.5], [240, 3.5], [240, 4], [240, 4]]); assert.deepEqual(got(29, 9, { places: 20, session_gflops: 6604 }), [192, 4]);
   // Who sells few answers gives one place, and nobody more than its answers buy.
-  assert.deepEqual([40, 60, 99, 100, 125, 1000].map((n) => got(29, 6, sells(n))), [[24, 1], [24, 1], [24, 1], [96, 4], [120, 5], [120, 5]]);
+  assert.deepEqual([40, 60, 99, 100, 125, 1000].map((n) => got(29, 6, sells(n))), [[24, 1], [24, 1], [24, 1], [96, 4], [120, 5], [144, 5.5]]);
 });
 
 test('settlesEarly: that a miner settles as soon as the work is covered is taken from our own last sessions only (2026-12-28)', async () => {
@@ -1176,9 +1192,10 @@ test('settlesEarly: that a miner settles as soon as the work is covered is taken
   assert.equal(early([good, row({ settled: 1925 })]), true, 'half of the 450 blocks kept for it'); assert.equal(early([good, row({ settled: 1700 })]), true);
   // What says nothing about it: handed over hardly before the allowance held the work, or settled for less before that; the miner with 64 places; another operator; no channel; a row that does not say what its session kept; two days ago.
   for (const none of [row({ handed: 1461 }), row({ settled: 1690 }), row({ share: 4, settled: 2087 }), row({ settled: 2600 }, { operator: 'other' }), row({}, { operator: undefined }), row({ settled: 2600 }, { operator: undefined }), { ...killed, operator: 'other' }, { ...killed, channelId: null }, { ...killed, close: { share: 4 } }, { ...killed, close: undefined }, row({}, { close: undefined }), row({ covered: undefined }), row({ share: undefined }), row({ share: undefined, settled: 2600 }), row({}, { at: ago(49) }), { ...killed, at: ago(49) }, row({}, { event: 'posted' })]) { assert.equal(early([good, none]), false, JSON.stringify(none)); assert.equal(early([good, none, good, none]), true, JSON.stringify(none)); }
-  // What follows from it: 270 blocks more of the same window, and the answers for them, at a miner with few places, while the session can read for them (five of these places are all it reads for: then nothing is gained).
+  // What follows from it: 270 blocks more of the same window, and the answers for them, at a miner with few places, while the session can read for them (at a capacity of 99,064 it reads for less than five of these places: then nothing is gained).
   const fast = evening(29, 5); const at = { blockSeconds: 2.0, seconds: 7320 };
-  const [usual, more] = [false, true].map((early) => bestLanes({ data: [fast] }, 12_000n, new Set(), { ...at, early, known: new Set([M16]) })[0]); assert.deepEqual([usual, more].map((l) => [l.via, l.load.turns, l.floor, l.load.closeShare, l.load.coverShare]), [['force', 120, 8.4, 5, 5], ['force', 121, 8.42, 5, 8]]);
+  const [usual, more] = [false, true].map((early) => bestLanes({ data: [fast] }, 12_000n, new Set(), { ...at, early, known: new Set([M16]) })[0]); assert.deepEqual([usual, more].map((l) => [l.via, l.load.turns, l.floor, l.load.closeShare, l.load.coverShare]), [['force', 120, 8.4, 5, 5], ['force', 131, 8.62, 5, 8]]);
+  const tired = [false, true].map((early) => bestLanes({ data: [{ ...fast, cap_gflops: 99_064 }] }, 12_000n, new Set(), { ...at, early, known: new Set([M16]) })[0].load); assert.deepEqual(tired.map((l) => l.turns), [120, 121]); assert.equal(tired[0].gn, tired[1].gn); assert.ok(tired[0].gn < 0.85 * usual.load.gn, 'planned with a quarter of it (readPart)');
   assert.ok(Math.abs(more.load.gn - usual.load.gn - 270 * 4.5 * 13_208 * 0.99) < 2, `${more.load.gn} ${usual.load.gn}`); assert.ok(more.value > 1.05 * usual.value, `${usual.value} ${more.value}`);
   // The miner with 64 places keeps a quarter as before, and a miner that sells only 125 answers gets no more of them.
   const big = evening(58, 4, { in_progress: 61 }); assert.deepEqual(plainTerms(big, { ...at, early: true }), plainTerms(big, at)); assert.deepEqual(sessionLoad(big, { ...at, early: true }), sessionLoad(big, at));
@@ -1201,13 +1218,13 @@ test('answersToBuy: what the balance holds is bought in as many sessions as sett
     assert.ok(times * Math.min(176.7e6, n * promptGn(38_500)) >= whole * 176.7e6 - 1, `${f}: ${times} of ${n}`); }
   // On the list: as many answers as the balance holds, and the places they buy; below 20 nothing. Two sessions of three places settle more than one of five.
   const at = { blockSeconds: 2.1, seconds: 7320 }; const terms = (flop) => { const t = plainTerms(evening(29, 6), { ...at, purse: { milli: BigInt(Math.round(flop * 1000)), openMilli: 930n, fit: 10 } }); return t && [t.session_gflops / 13_208, t.maxTurns, t.minEscrowFlop]; };
-  assert.deepEqual([6.3, 6.4, 6.95, 6.96, 8.4, 15.6, 16, 17, 40].map(terms), [null, [1, 20, '6.400'], [1, 47, '6.940'], [2, 48, '6.960'], [5, 120, '8.400'], [5, 120, '8.400'], [3, 74, '7.480'], [4, 99, '7.980'], [5, 120, '8.400']]);
+  assert.deepEqual([6.3, 6.4, 6.95, 6.96, 8.4, 8.88, 15.6, 16, 17, 40].map(terms), [null, [1, 20, '6.400'], [1, 47, '6.940'], [2, 48, '6.960'], [5, 120, '8.400'], [5.5, 144, '8.880'], [5.5, 144, '8.880'], [3, 74, '7.480'], [4, 99, '7.980'], [5.5, 144, '8.880']]);
   const fast = evening(69, 6); assert.deepEqual(plainTerms(fast, at), plainTerms(fast, { ...at, purse: { milli: 108_365n, openMilli: 930n, fit: 10 } }), 'a full grant holds as many as the day');
   // When the refill asks for a larger session, what is sent beyond the price buys answers; a price that is the whole balance, 8.06 FLOP, is no more than it.
   const purse = { milli: 17_000n, openMilli: 930n, fit: 10 }; const grow = (milli) => bestLanes({ data: [fast] }, 12_000n, new Set(), { ...at, forceEscrow: 17_000n, known: new Set([M91]), purse, sizeOf: (min) => (min > milli ? min : milli) })[0];
   assert.deepEqual([0n, 8_400n, 12_000n].map((e) => [grow(e).load.turns, grow(e).floor]), [[99, 7.98], [120, 8.4], [191, 9.82]]); const all = bestLanes({ data: [fast] }, 8_060n, new Set(), { ...at, known: new Set([M91]), purse: { ...purse, milli: 8_060n } })[0]; assert.deepEqual([all?.load.turns, all?.floor], [103, 8.06]);
   // With nine sessions beside ours the questions are planned shorter, and they count the same in a session of 85 answers as in one of 120.
-  const slow = (milli, in_progress) => plainTerms(evening(29, 6, { in_progress }), { ...at, purse: { milli, openMilli: 930n, fit: 10 } }).maxTurns; assert.deepEqual([slow(25_200n, 5), slow(25_200n, 9), slow(41_350n, 9)], [120, 85, 120]);
+  const slow = (milli, in_progress) => plainTerms(evening(29, 6, { cap_gflops: 99_064, in_progress }), { ...at, purse: { milli, openMilli: 930n, fit: 10 } }).maxTurns; assert.deepEqual([slow(25_200n, 5), slow(25_200n, 9), slow(41_350n, 9)], [120, 85, 120]);
   // 19.6 FLOP of Scout's that day, as the run counts: each session is sent what its answers cost, and the second finds what the first one left.
   const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const plain = feePlan(100); const now = Date.parse('2026-12-28T12:00:00Z'); const claimState = { scout: { result: 'funded', lastFundedAt: '2026-12-28T09:13:48Z' } }; let free = 19_600n; const sent = [];
   while (sent.length < 5) {
@@ -1229,15 +1246,28 @@ test('bestLanes: an open without an offer is weighed beside the offers, by what 
   assert.equal(best.via, 'force'); assert.equal(best.minMilli, 10_800n); assert.equal(best.load.turns, 240); assert.equal(why, ''); assert.deepEqual(best.load, lanes[0].load);
   const part = sizeSession({ escrow: 100_000n, reach: 12_000n, minMilli: best.minMilli, grown: { ...SPEND_POLICY, needMilli: 40_000n }, openMilli: 1230n });
   assert.equal(part, 10_800n); assert.equal(probeEscrow([], best.miner, part, { via: 'force', operator: true, minMilli: best.minMilli }), 10_800n);
-  // Our own open that nobody acknowledged: that miner's offers stay, its other way is shut for a day; two of them shut it everywhere.
+  // Our own open that nobody acknowledged: that miner's offers stay, its other way is shut for a day; two of them shut it at every such miner.
   const now = Date.parse('2026-12-24T20:00:00Z'); const lost = (miner, at, o = {}) => ({ event: 'failed', miner, via: 'force', operator: 'tensormesh', planGn: 9e7, at, error: 'miner acknowledgement timed out', ...o });
-  const one = plainRefusals([lost(M58, '2026-12-24T18:30:00Z')], now); assert.deepEqual([...one.miners], [M58]); assert.equal(one.all, false);
+  const one = plainRefusals([lost(M58, '2026-12-24T18:30:00Z')], now); assert.deepEqual([...one.miners], [M58]); assert.equal(one.kinds.size, 0);
   assert.equal(bestLanes(LIST, 12000n, new Set(), { ...about, refused: one })[0].miner, M16);
-  const two = [lost(M58, '2026-12-24T17:30:00Z'), lost(M91, '2026-12-24T18:30:00Z')]; assert.equal(plainRefusals(two, now).all, true);
+  const two = [lost(M58, '2026-12-24T17:30:00Z'), lost(M91, '2026-12-24T18:30:00Z')]; assert.deepEqual([...plainRefusals(two, now).kinds], ['several']);
   assert.ok(bestLanes(LIST, 12000n, new Set(), { ...about, refused: plainRefusals(two, now) }).every((l) => l.via === 'offer'));
-  assert.equal(plainRefusals([...two, { event: 'settled', minerPaid: '1', miner: M16, via: 'force', operator: 'tensormesh', planGn: 4e7, at: '2026-12-24T19:40:00Z' }], now).all, false, 'one that settled since: they do take us');
-  assert.equal(plainRefusals(two, now + 6 * 3600_000).all, false, 'asked again after some hours');
-  assert.deepEqual(plainRefusals([lost('X', '2026-12-24T19:00:00Z', { operator: undefined }), lost(M58, '2026-12-24T19:00:00Z', { planGn: undefined }), lost(M58, '2026-12-24T19:00:00Z', { error: 'turn 0 timed out' })], now), { miners: new Set(), all: false }, 'other miners, the 4 FLOP opens of 12-23, other failures');
+  assert.equal(plainRefusals([...two, { event: 'settled', minerPaid: '1', miner: M16, via: 'force', operator: 'tensormesh', planGn: 4e7, at: '2026-12-24T19:40:00Z' }], now).kinds.size, 0, 'one that settled since: they do take us');
+  assert.equal(plainRefusals(two, now + 6 * 3600_000).kinds.size, 0, 'asked again after some hours');
+  assert.deepEqual(plainRefusals([lost('X', '2026-12-24T19:00:00Z', { operator: undefined }), lost(M58, '2026-12-24T19:00:00Z', { planGn: undefined }), lost(M58, '2026-12-24T19:00:00Z', { error: 'turn 0 timed out' })], now), { miners: new Set(), kinds: new Set() }, 'other miners, the 4 FLOP opens of 12-23, other failures');
+});
+
+test('plainRefusals: two lost opens at the edges leave the gc miners open, and the other way round (edge-12, 2026-12-29 09:26 UTC)', async () => {
+  const { bestLanes, laneName, plainRefusals } = await import('../chain/spend-lib.mjs'); const now = Date.parse('2026-12-29T10:15:00Z');
+  const gc = { ...evening(69, 6), miner: M14, name: 'gc-183', endpoint: 'https://gc-183.g.tensornet.app', places: 8, session_gflops: 33_424, cap_gflops: 267_392, withoutSignedOffer: { otherwise: { baseFlop: '5.8', perAnswerFlop: '0.008', maxTurns: 200, maxDurationBlocks: 7200 } } };
+  const body = { data: [evening(69, 6), evening(29, 5), gc] }; const lanes = (journal, at = now) => bestLanes(body, 12_000n, new Set(), { blockSeconds: 2.07, seconds: 7320, openMilli: 1230n, forceMilli: 930n, refused: plainRefusals(journal, at) }).filter((l) => l.via === 'force').map(laneName).sort();
+  const row = (event, host, at, o = {}) => ({ event, miner: host, endpoint: `https://${host}.${/^gc/.test(host) ? 'g' : 'f'}.tensornet.app`, via: 'force', operator: 'tensormesh', planGn: 9e7, at: `2026-12-29T${at}:00Z`, ...(event === 'settled' ? { minerPaid: '1' } : { error: 'miner acknowledgement timed out (channel 0xafea)' }), ...o });
+  const all = ['edge-29 without an offer', 'edge-69 without an offer', 'gc-183 without an offer']; const edges = all.slice(0, 2); assert.deepEqual(lanes([]), all);
+  const before = row('settled', 'gc-07', '08:00'); const one = row('failed', 'edge-12', '09:45'); assert.deepEqual(lanes([before, one]), all);
+  const two = [before, one, row('failed', 'edge-57', '10:12')]; assert.deepEqual(lanes(two), all.slice(2), 'only the gc miner'); assert.deepEqual(lanes([...two, row('settled', 'gc-02', '10:14')]), all.slice(2), 'a session settled there says nothing about the edges');
+  assert.deepEqual(lanes([...two, row('settled', 'edge-01', '10:14')]), all); assert.deepEqual(lanes(two, now + 6 * 3600_000), all, 'asked again after some hours');
+  assert.deepEqual(lanes([one, row('failed', 'gc-111', '10:12')]), all, 'one of each kind'); assert.deepEqual(lanes([row('failed', 'gc-34', '09:45'), row('settled', 'edge-01', '10:00'), row('failed', 'gc-111', '10:12')]), edges);
+  assert.deepEqual(lanes([...two, row('failed', 'gc-34', '10:12'), row('failed', 'gc-111', '10:13')]), [], 'both: offers only');
 });
 
 test('bestLanes: five places of a small edge go before those of edge-58 and before the offers (list of 2026-12-28 20:15 UTC)', async () => {
@@ -1255,6 +1285,17 @@ test('bestLanes: five places of a small edge go before those of edge-58 and befo
   // got two of three do not count against it; a third of what was planned does.
   const now = Date.parse('2026-12-28T12:00:00Z'); const after = (gn) => { const kept = promiseKept([{ event: 'settled', minerPaid: '1', miner: M91, via: 'force', at: '2026-12-28T10:00:00Z', aggregateGn: String(gn), planGn: 34.7e6 }], now); return of({ kept }).find((l) => l.miner === M91 && l.via === 'force').value * SPEND_POLICY.unknownShare / first.value; };
   assert.deepEqual([70e6, 34.7e6, 22e6, 17.35e6, 1e6].map((gn) => Math.round(after(gn) * 100) / 100), [1, 1, 1, 0.5, 0.1]);
+});
+
+test('bestLanes, laneByOffer: of lanes as good as the best the one whose work is done first (long sessions, 2026-12-29)', async () => {
+  const { bestLanes, laneByOffer, laneName } = await import('../chain/spend-lib.mjs'); const about = { blockSeconds: 2.07, seconds: 14_820, openMilli: 1230n, forceMilli: 930n, known: new Set([M91, M16, M14, M58]) };
+  const sold = (baseFlop = '6') => ({ withoutSignedOffer: { otherwise: { ...MANY.otherwise, baseFlop, maxDurationBlocks: 7200 } } }); const names = (body, policy) => bestLanes(body, 12_000n, new Set(), about, policy).filter((l) => l.via === 'force').map((l) => laneName(l).split(' ')[0]);
+  // 240 answers are all both can settle, whoever stands first on the list; edge-29 cannot settle them all with the places a visit is given.
+  const list = (o) => ({ data: [evening(69, 6, sold(o)), evening(29, 3, sold()), evening(57, 6, sold())] }); const [x, y] = bestLanes(list(), 12_000n, new Set(), about); assert.equal(x.value, y.value); assert.equal(x.load.turns, 240); assert.equal(x.row.visit_gflops, 5.5 * 22_306); assert.ok(x.row.session_gflops < x.row.visit_gflops, 'planned with fewer');
+  assert.deepEqual(names(list()), ['edge-57', 'edge-69', 'edge-29']); assert.deepEqual(names(list(), { ...SPEND_POLICY, laneTie: 9 }), ['edge-69', 'edge-57', 'edge-29'], 'the order of the list');
+  // A little cheaper is as good, two in a hundred are better. Whoever is asked first is taken.
+  const taken = async (o) => laneName((await laneByOffer(bestLanes(list(o), 12_000n, new Set(), about), null, about)).best).split(' ')[0]; assert.deepEqual([names(list('5.97'))[0], await taken('5.97'), names(list('5.7'))[0], await taken('5.7')], ['edge-57', 'edge-57', 'edge-69', 'edge-69']);
+  assert.deepEqual(bestLanes({ data: [] }, 12_000n, new Set(), about), []);
 });
 
 test('bestLanes, lanePatience: a fast edge without places now is waited for, a middling lane is left (list of 2026-12-28 20:21 UTC)', async () => {
@@ -1314,16 +1355,19 @@ test('cutOffRow: a session cut off with its run comes back by its own log (2026-
 test('runMinutes, runTimes: a session is as long as the Windows task and the miner allow (2026-12-26)', async () => {
   const { runMinutes, runTimes, plainTerms, bestLanes, growthPolicy } = await import('../chain/spend-lib.mjs'); const { sessionLoad, promptGn } = await import('../chain/multi-turn.mjs');
   const xml = (limit) => `<?xml version="1.0" encoding="UTF-16"?>\r\n<Task>\r\n  <Settings>\r\n    <ExecutionTimeLimit>${limit}</ExecutionTimeLimit>\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n  </Settings>\r\n</Task>`;
-  assert.deepEqual(['PT1H20M', 'PT80M', 'PT2H15M', 'PT2H45M', 'PT72H', 'P3D', 'PT0S', 'PT45M', 'PT4800S'].map((l) => runMinutes(xml(l))), [78, 78, 133, 163, 163, 163, 163, 43, 78]);
+  assert.deepEqual(['PT1H20M', 'PT80M', 'PT2H15M', 'PT2H45M', 'PT4H35M', 'PT5H', 'PT72H', 'P3D', 'PT0S', 'PT45M', 'PT4800S'].map((l) => runMinutes(xml(l))), [78, 78, 133, 163, 273, 298, 298, 298, 298, 43, 78]);
   assert.equal(runMinutes([...xml('PT2H15M')].join('\0')), 133, 'as UTF-16 looks when it is read as bytes'); for (const none of [null, undefined, '', 'ERROR: The system cannot find the file specified.']) assert.equal(runMinutes(none), 78);
   // What the task allowed on that day, and what the miners' whole window needs.
   const min = 60_000; assert.deepEqual(runTimes(78), { runMs: 78 * min, killMs: 75 * min, startMs: 10 * min, lockMs: 90 * min }); assert.deepEqual(runTimes(133), { runMs: 133 * min, killMs: 125 * min, startMs: 10 * min, lockMs: 140 * min }); assert.deepEqual(runTimes(163), { runMs: 163 * min, killMs: 140 * min, startMs: 10 * min, lockMs: 155 * min });
-  assert.deepEqual([118, 130, 148, 150, 170].map((m) => runTimes(m).killMs / min), [115, 125, 125, 127, 140], 'a longer session never takes the time in which a good place may come free');
-  for (const m of [43, 78, 100, 133, 163]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
+  assert.deepEqual([118, 130, 148, 150, 170, 273, 298].map((m) => runTimes(m).killMs / min), [115, 125, 125, 127, 147, 250, 250], 'a longer session never takes the time in which a good place may come free');
+  for (const m of [43, 78, 100, 133, 163, 298]) { const t = runTimes(m); assert.ok(t.killMs <= t.runMs - 3 * min && t.killMs - t.startMs > 0); }
   // Six places of a fast edge: 140 minutes hold the whole window also when a block takes 2.35 s, 125 only up to 2.1; the answers paid for suffice.
   const fast = evening(69, 6);
   const six = (kill, blockSeconds) => sessionLoad(plainTerms(fast, { blockSeconds, seconds: kill * 60 - 180 }), { blockSeconds, seconds: kill * 60 - 180 }); const whole = six(400, 2.2);
   assert.ok(whole.gn > 274e6 && whole.gn < 275e6 && whole.turns === 191 && promptGn(38_500) * 190 > whole.gn, JSON.stringify(whole)); assert.deepEqual([six(125, 2.1).gn, six(140, 2.35).gn], [whole.gn, whole.gn]); assert.ok(six(125, 2.2).gn < whole.gn && six(125, 2.35).gn < 0.91 * whole.gn);
+  // Four places of a small edge that sells 7,200 blocks: twice as much for 30% more FLOP, and 250 minutes hold all of the window's work.
+  const small = evening(29, 4, { withoutSignedOffer: { otherwise: { ...MANY.otherwise, maxDurationBlocks: 7200 } } }); const long = (kill, o = {}) => { const at = { blockSeconds: 2.07, seconds: kill * 60 - 180, early: true, ...o }; const m = plainTerms(small, at); return { gn: sessionLoad(m, at).gn, flop: Number(m.minEscrowFlop) }; };
+  assert.ok(long(250).gn > 2 * long(125).gn && long(250).flop < 1.3 * long(125).flop, JSON.stringify([long(125), long(250)])); assert.equal(long(250).gn, long(400).gn); assert.equal(long(250, { early: false }).gn, long(400, { early: false }).gn);
   // edge-58 at its listed price: more answers for the same open fee.
   const row = LIST.data.find((m) => m.miner === M58); const crowded = { ...row, capacity_free_slots: 3, in_progress: 61 }; const at = (kill) => ({ blockSeconds: 1.757, seconds: kill * 60 - 180 });
   assert.deepEqual([65, 75, 125].map((k) => plainTerms(crowded, at(k)).minEscrowFlop), ['6.580', '6.700', '7.080']);

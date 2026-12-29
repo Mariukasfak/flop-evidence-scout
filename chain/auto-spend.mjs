@@ -368,7 +368,8 @@ try {
     // the other's sessions.
     const two = doing.size > 1;
     if (!two) for (const b of ['scribe', 'scout']) if (free[b] === undefined) free[b] = await read(b).then((r) => r.bal, () => 0n);
-    const patience = (best) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, plain, best, lately: recentLane(lanes.hours), need: grown.needMilli ?? null, since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
+    const lately = () => recentLane(lanes.hours, Date.now(), POLICY.sessionLaneMs);
+    const patience = (best) => (due.overdue ? { goal: 0, budgetMs: 0 } : lanePatience({ claimState: claimState(), agent: a, free: two ? { [a]: free[a] } : free, plan, plain, best, lately: lately(), need: grown.needMilli ?? null, since: lanes.since[a] ? Date.parse(lanes.since[a]) : null }, POLICY));
     // A short session costs nearly as much as a whole one. With hours to spare its FLOP wait for the next run.
     if (!check && !due.overdue && runLeft() < SESSION_KILL_MS - START_MS && patience(0).spareMs > runLeft()) { tell(a, `free ${flop(free[a])} FLOP and hours to spare: they wait for a whole session, in the next run`); await later(LOOK_AGAIN_MS); continue; }
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
@@ -423,7 +424,7 @@ try {
         await pause(SPEND_POLICY.lanePollMs);
       }
       const m = (x) => (x === null ? 'unknown' : `${(x / 1e6).toFixed(2)}M`);
-      if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, at best ${m(best)}, lately ${m(recentLane(lanes.hours))}, ${Math.round(patience(best).budgetMs / 60_000)} min of patience a session` };
+      if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, at best ${m(best)}, lately ${m(lately())}, ${Math.round(patience(best).budgetMs / 60_000)} min of patience a session` };
       // Without the list nobody knows what it would offer a few minutes later: what else there is brings a fifth of it for the same FLOP.
       if (!listed && !due.overdue) { waiting('list', true); if (Date.now() - Date.parse(lanes.since.list) < LIST_AWAY_MS) return { wait: `the list of miners stays away: ${last}`, blind: true }; }
       why.push(`tensormesh list: ${last}`);

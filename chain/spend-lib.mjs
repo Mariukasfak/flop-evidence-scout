@@ -83,8 +83,10 @@ export const SPEND_POLICY = Object.freeze({
   // Scribe from 14:19 UTC with 47.78 FLOP free. The count of 2 was set when one session was the whole
   // grant. While the failures since the last settle lock at most smallLockShare of the free balance,
   // the agent stops at maxSmallLockFails instead; each failed miner is on the avoid list anyway.
+  // 2026-12-29: 0.3 (was 0.15, for sessions of 1.86 FLOP). Two of 8 to 10 FLOP were a small part of more than 110 FLOP only, so
+  // two lost ones stopped an agent until the first came home, and with the longer windows that takes 40 minutes more.
   maxSmallLockFails: 4,
-  smallLockShare: 0.15,
+  smallLockShare: 0.3,
   maxRefundedFailsPerDay: 4,  // failures whose escrow came back (fee only), see spendGate
   // A stop on a failure count waited for a person, up to a whole night, with 70+ FLOP free. While
   // the stuck escrow is small (smallLockShare), one more try is allowed every countRestMs instead:
@@ -126,6 +128,8 @@ export const SPEND_POLICY = Object.freeze({
   // much more than was to be had lately (recentLane), and what a budget of waiting takes off; the longest budget for one
   // session, and the budget in session lengths when the balances hold more sessions than the day.
   laneAsk: 0.9,
+  // A lane with this much of the best one's value is as good as the best (bestLanes).
+  laneTie: 0.995,
   laneHope: 0.4,
   laneFall: 0.3,
   lanePatienceMs: 60 * 60_000,
@@ -137,8 +141,8 @@ export const SPEND_POLICY = Object.freeze({
   // How many of them are asked for an offer in one look, and in the last one.
   laneOffers: 4,
   lastLaneOffers: 10,
-  // Two miners that left an open without an offer unacknowledged within plainRestMs, and no such
-  // session settled since: the terms on the list do not hold for us, so offers only for that long.
+  // Two miners of a kind (plainKind) that left an open without an offer unacknowledged within plainRestMs, and no such
+  // session settled there since: the terms on the list do not hold for us at such miners, so offers only for that long.
   plainRestMs: 6 * 3600_000,
   plainStrikes: 2,
   // So many paid sessions of that kind per lost open make a miner proven there: it rests plainRestMs, not a day.
@@ -262,10 +266,10 @@ export const SPEND_POLICY = Object.freeze({
 
 /**
  * Minutes one auto-spend run may take: what its Windows task allows (schtasks /query /xml), less two to
- * end by itself. most: no limit there, or more than a session can use (runTimes: 140 minutes, and what the run needs before
- * it and for a good place to come free); usual: nobody could say.
+ * end by itself. most: no limit there, or more than two sessions side by side can use (runTimes: 250 minutes, and what the run needs
+ * before them and for a good place to come free); usual: nobody could say.
  */
-export function runMinutes(xml, { most = 163, usual = 78 } = {}) {
+export function runMinutes(xml, { most = 298, usual = 78 } = {}) {
   const m = /<ExecutionTimeLimit>P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?<\/ExecutionTimeLimit>/.exec(String(xml ?? '').replaceAll('\0', ''));
   if (!m) return usual;
   const [days, hours, minutes, seconds] = m.slice(1).map((x) => Number(x ?? 0));
@@ -280,12 +284,13 @@ export function runMinutes(xml, { most = 163, usual = 78 } = {}) {
  * other buyers that ran 2,800 to 3,650 of them had settled, at 65 edges. Ours were ended after 62
  * minutes with a sixth of the answers paid for and never asked: 45-54M G_n for 6.8 FLOP at edge-58, whose
  * place holds 99M in a whole window, for 7.2. 2026-12-28: 125 minutes, 115 before. A block took 1.94 to 2.34 s that day,
- * so 3,600 of them two hours and more. The turns may take 2,850 of them (multi-turn closing), 111 minutes with slow blocks, the
- * settle twenty and what is around them three: 134 to 140 minutes hold all that is paid for. More than 125 only in a run that
- * has 23 minutes beside them, for the open and for a good place to come free: a task limit of 2 h 45 min gives 140, one of
- * 2 h 15 min 125 and, with six fast places and blocks of 2.35 s, a tenth less for the same FLOP.
+ * so 3,600 of them two hours and more. More than 125 only in a run that has 23 minutes beside them, for the open and for a good
+ * place to come free.
+ * 2026-12-29: 7,200 blocks for the same price, and 240 answers. In 125 minutes four places of a small edge settle 144M G_n for 8.1 FLOP, in 250
+ * minutes 307M for 10.5: the allowance holds the work by block 6,750 (multi-turn closing), 233 minutes with blocks of 2.07 s, and the settle
+ * and what is around it take fifteen. A task limit of 4 h 35 min gives them, one of 2 h 15 min 125.
  */
-export function runTimes(minutes, { full = 140, usual = 125, start = 10, room = 23 } = {}) {
+export function runTimes(minutes, { full = 250, usual = 125, start = 10, room = 23 } = {}) {
   const runMs = minutes * 60_000;
   const killMs = Math.min(full * 60_000, Math.max(Math.min(usual * 60_000, runMs - 3 * 60_000), runMs - room * 60_000));
   return { runMs, killMs, startMs: start * 60_000, lockMs: killMs + 15 * 60_000 };
@@ -979,19 +984,25 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * sizeOf(minMilli, via): what a session with that minimum is sent (sizeSession). 2026-12-25 01:01 UTC: gc-197
  * asked for 4 FLOP and got 7.787, because Scout's refill had to grow; weighed at 4 it passed for a usual
  * lane, and two sessions brought 25M G_n each where edge-58 gives 99M for the same FLOP.
+ * Lanes as good as the best one (laneTie) go by how many blocks their work takes at the places a visit is given. 240 answers hold 413M G_n
+ * at the most, wherever they are bought, so in sessions of four hours 24 of 90 small edges came to the same value with five places free
+ * and the order of the list took one of 191 minutes before one of 149 (2026-12-29).
  */
 export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   const room = policy.hopePlaces + policy.placeLoss;
   const emptied = (m) => ({ ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: Math.max(Number(m.capacity_free_slots) || 0, Math.min(room, Number(m.places) || room)), in_progress: Math.min(Number(m.in_progress) || 0, Math.max(0, (Number(m.places) || Infinity) - room)) });
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? emptied(m) : m));
-  const plain = refused?.all ? [] : list.filter((m) => !refused?.miners.has(m?.miner)).map((m) => plainTerms(m, { ...time, sends: sizeOf && ((milli) => sizeOf(milli, 'force')) })).filter(Boolean);
-  return [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
+  const soon = ({ row, load }) => load.gn / (Number(row.visit_gflops ?? row.session_gflops) || 1);
+  const plain = list.filter((m) => !refused?.miners.has(m?.miner) && !refused?.kinds.has(plainKind(m?.endpoint, policy))).map((m) => plainTerms(m, { ...time, sends: sizeOf && ((milli) => sizeOf(milli, 'force')) })).filter(Boolean);
+  const lanes = [['offer', list, escrow], ['force', plain, forceEscrow]].flatMap(([via, some, most]) => {
     const rows = new Map(some.map((m) => [m?.miner, m]));
     return listCandidates({ data: some }, most, avoid, Infinity).filter((c) => c.model === 'qwen/qwen3-14b').map((c) => ({ ...c, via, row: rows.get(c.miner) }));
   })
     .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
     .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) }; })
     .sort((x, y) => y.value - x.value);
+  const near = lanes.filter((l) => l.value >= policy.laneTie * lanes[0].value);
+  return [...near.sort((x, y) => soon(x) - soon(y)), ...lanes.slice(near.length)];
 }
 const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
@@ -1011,7 +1022,7 @@ const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, size
  * twice as fast each, and sell 240 answers. Of the busiest buyer's 56 visits until 20:41 those of 120 and 130 answers were given five
  * places at the most, of 160 six, of 200 and 240 eight (since 20:38 six of ten), otherwise what was free; at edge-58 120 answers were given
  * two and 240 four. So a place is bought with 24 answers, at edge-58 with 60. Those who sell 40 or 60 answers gave one place, whatever was free.
- * The answers are for all places that are free, as far as the session can read for them (multi-turn.mjs readPart), and never more than
+ * The answers are for all places that are free, as far as the session may read for them (multi-turn.mjs buyPart), and never more than
  * the balance holds (time.purse, answersToBuy). What is planned with is what a visit finds in the mean a minute later (placeLoss).
  */
 export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
@@ -1020,21 +1031,22 @@ export function plainTerms(m, time = {}, policy = SPEND_POLICY) {
   const [base, each, most, blocks] = [num(o?.baseFlop), num(o?.perAnswerFlop), num(o?.maxTurns), num(o?.maxDurationBlocks)];
   if ([base, each, most, blocks, one].includes(null)) return null;
   const share = places >= TURN_POLICY.crowd ? policy.crowdAnswers : policy.placeAnswers; const free = num(m?.capacity_free_slots) ?? 0; const least = 20;
-  // direct-session asks for at most 3,600 blocks.
-  const row = (answers, n) => ({ ...m, maxTurns: answers, maxDurationBlocks: Math.min(blocks, 3600), session_gflops: Math.round(one * n) });
-  const gn = (answers, n) => sessionLoad(row(answers, n), time).gn;
+  const life = num(time.seconds) && num(time.blockSeconds) ? Math.max(Number(TURN_POLICY.shareBlocks), Math.ceil((time.seconds + TURN_POLICY.lateMs / 1000) / Math.min(time.blockSeconds, TURN_POLICY.quickBlock))) : Infinity;
+  const row = (answers, n) => ({ ...m, maxTurns: answers, maxDurationBlocks: Math.min(blocks, TURN_POLICY.mostWindow, life), session_gflops: Math.round(one * n) });
+  const gn = (answers, n) => sessionLoad(row(answers, n), time, { ...TURN_POLICY, readPart: TURN_POLICY.buyPart }).gn;
   // The last place has to bring half of what the first one does.
   const top = most >= policy.placesFrom && places > 0 && !policy.onePlace.test(String(m.endpoint)) ? Math.min(policy.plainPlaces, Math.floor(most / share), free) : 1;
   let wanted = 1; while (wanted + 1 <= top && gn(most, wanted + 1) - gn(most, wanted) > gn(most, 1) / 2) wanted++;
   const there = free > policy.calmFree ? policy.rushedPlaces : free - policy.placeLoss;
-  const given = (answers) => Math.max(1, Math.min(wanted, there, Math.floor(answers / share)));
+  const given = (answers, some = wanted) => Math.max(1, Math.min(some, there, Math.floor(answers / share)));
   const turns = Math.min(TURN_POLICY.maxTurns, most, Math.max(least, Math.ceil(1.1 * gn(most, wanted) / promptGn(TURN_POLICY.mostTokens)), wanted > 1 ? share * wanted : 0));
   const buy = answersToBuy({ base, each, turns, least, settle: (some) => gn(some, given(some)) }, time.purse);
   if (buy === null) return null;
   // When more is sent than they cost, because the refill asks for it (sizeSession), it buys answers too.
   const milli = (some) => Math.ceil(Math.round((base + each * some) * 1e6) / 1000); const sent = time.sends ? Number(time.sends(BigInt(milli(buy)))) / 1000 : 0;
   const all = Math.max(buy, Math.min(turns, Math.floor((sent - base) / each + 1e-6)));
-  return { ...row(all, given(all)), minEscrowFlop: (milli(all) / 1000).toFixed(3) };
+  // visit_gflops: what such a visit is given, also when fewer places hold all that its answers can settle.
+  return { ...row(all, given(all)), visit_gflops: Math.round(one * given(all, top)), minEscrowFlop: (milli(all) / 1000).toFixed(3) };
 }
 
 /**
@@ -1093,23 +1105,27 @@ export function settlesEarly(journal, now = Date.now(), { operator = 'tensormesh
   return told.length >= least && told.every((e) => isPaidSettle(e) && e.close.settled - e.close.covered <= late);
 }
 
+/** Miners that give a visit one place, whatever it buys (the gc ones), or several: whether an open is taken there is learned for each kind by itself. */
+const plainKind = (endpoint, policy) => (policy.onePlace.test(String(endpoint)) ? 'one' : 'several');
 /**
- * Miners that left an open at their listed price (plainTerms) unacknowledged in the last day; all: so
- * many of them lately, with no such session settled since, that the list's terms do not hold for us.
+ * Miners that left an open at their listed price (plainTerms) unacknowledged in the last day; kinds: those where so
+ * many of them did lately, with no such session settled there since, that the list's terms do not hold for us.
+ * One lost open says little: 2026-12-29 09:26 UTC the busiest buyer's open came to edge-12 thirteen blocks after ours and took seven
+ * places, and nothing was left for our 141 answers. Until that day two such opens at the edges shut the gc miners too, for both agents.
  * A miner that took and paid out plainProven times as many of them within 72 h is asked again after
  * plainRestMs. 2026-12-27 08:22 UTC: one open lost on a crowded chain, after 12 paid ones, shut edge-58's
  * 7 FLOP way (50M G_n) until the next morning, the day its offers rose from 4 to 19 FLOP.
  */
 export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) {
-  const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0);
-  const since = Math.max(0, ...ours.filter(isPaidSettle).map((e) => Date.parse(e.at)));
+  const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0); const kind = (e) => plainKind(e.endpoint, policy);
   const recent = (t) => now - t < 72 * 3600_000;
-  const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test(String(e.error))).map((e) => ({ miner: e.miner, t: Date.parse(e.failedAt ?? e.at) }));
+  const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test(String(e.error))).map((e) => ({ miner: e.miner, kind: kind(e), t: Date.parse(e.failedAt ?? e.at) }));
+  const strikes = (k) => { const since = Math.max(0, ...ours.filter((e) => kind(e) === k && isPaidSettle(e)).map((e) => Date.parse(e.at))); return lost.filter((x) => x.kind === k && x.t > since && now - x.t < policy.plainRestMs).length; };
   const paid = (miner) => ours.filter((e) => e.miner === miner && isPaidSettle(e) && recent(Date.parse(e.at))).length;
   const proven = (miner) => paid(miner) >= policy.plainProven * lost.filter((x) => x.miner === miner && recent(x.t)).length;
   return {
     miners: new Set(lost.filter((x) => now - x.t < (proven(x.miner) ? policy.plainRestMs : policy.avoidMinerMs)).map((x) => x.miner)),
-    all: lost.filter((x) => x.t > since && now - x.t < policy.plainRestMs).length >= policy.plainStrikes
+    kinds: new Set(['one', 'several'].filter((k) => strikes(k) >= policy.plainStrikes))
   };
 }
 
@@ -1125,7 +1141,7 @@ export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) 
 export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), most = SPEND_POLICY.laneOffers, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   let best = null; const why = [];
   for (const lane of lanes.slice(0, most)) {
-    if (best && best.value >= lane.value) break;
+    if (best && best.value >= policy.laneTie * lane.value) break;
     const o = lane.via === 'force' ? { ok: true, minMilli: BigInt(Math.ceil(lane.floor * 1000 - 1e-6)) } : await offer(lane);
     if (!o.ok) { why.push(`${laneName(lane)}: ${o.why}`); continue; }
     const floor = Number(o.minMilli) / 1000;
@@ -1147,9 +1163,12 @@ export function usualLane(looks, now = Date.now(), policy = SPEND_POLICY) {
   while (day.length < policy.laneHours) day.push(policy.laneUsual);
   return Math.max(middle(day), late.length >= 3 ? middle(late) : 0);
 }
-/** What was to be had lately, in G_n per FLOP: the middle of the last three hours that were looked at (one in two, with sessions of two hours), or null when eight hours hold fewer. */
-export function recentLane(looks, now = Date.now()) {
-  const from = new Date(now - 8 * 3600_000).toISOString().slice(0, 13);
+/**
+ * What was to be had lately, in G_n per FLOP: the middle of the last three hours that were looked at (one in two, with sessions of two hours),
+ * or null when eight hours hold fewer. sessionMs: with sessions of four hours the runs look every fourth or fifth hour, so four sessions count.
+ */
+export function recentLane(looks, now = Date.now(), sessionMs = 0) {
+  const from = new Date(now - Math.max(8, Math.floor(4 * sessionMs / 3600_000)) * 3600_000).toISOString().slice(0, 13);
   const last = Object.entries(looks ?? {}).filter(([h, v]) => h > from && Number(v) > 0).sort(([x], [y]) => (x < y ? 1 : -1)).slice(0, 3).map(([, v]) => Number(v)).sort((x, y) => x - y);
   return last.length === 3 ? last[1] : null;
 }

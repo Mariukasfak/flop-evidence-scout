@@ -66,7 +66,7 @@ const model = opt('model', 'qwen/qwen2.5-0.5b-instruct');
 const via = opt('via', 'auto');
 const milli = BigInt(opt('escrow-milli', '10'));
 const lifetime = opt('lifetime') ? Number(opt('lifetime')) : undefined;
-if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 || lifetime > 3600 || via !== 'force')) { console.log('--lifetime must be 60..3600 seconds and needs --via force'); process.exit(1); }
+if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime < 60 || lifetime > TURN_POLICY.mostWindow || via !== 'force')) { console.log(`--lifetime must be 60..${TURN_POLICY.mostWindow} seconds and needs --via force`); process.exit(1); }
 // --prompt-file: auto-spend's prompt outgrows the Windows command line (32,767 chars) as the
 // journal grows (14,917 chars on 2026-12-17, ~170 more per settle), so it comes as a file.
 const promptFile = opt('prompt-file');

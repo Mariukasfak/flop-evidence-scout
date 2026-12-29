@@ -75,7 +75,7 @@ const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sess
 // A look at the chain's fees comes first: above those the caller planned with it signs nothing and leaves no row.
 if (kind === 'refused' || !(fees() <= Number(opt('max-fee-mult')))) { event({ agent, what: 'refused' }); console.log('chain fee multiplier ' + fees() + ' is above the allowed ' + opt('max-fee-mult') + ': nothing signed'); process.exit(1); }
 if (!args.includes('--work') || !args.includes('--shelf')) { console.log('nothing to read'); process.exit(1); }
-const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), cover: Number(opt('cover-share')), turns: Number(opt('max-turns')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
+const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), cover: Number(opt('cover-share')), turns: Number(opt('max-turns')), blocks: Number(opt('lifetime')), window: Number(opt('window')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
 if (kind === 'gone') { await pause(60_000); event({ agent, what: 'open', cost: escrow + 790 }); throw new Error('Cannot read properties of null'); }
 const failed = (error, more = {}) => { row({ event: 'failed', error, causes: [], channelId: null, freeAfter: String(free(agent)), ...more }); console.log('FAILED ' + error); event({ agent, what: 'failed' }); process.exit(2); };
 if (kind === 'nothing') { await pause(30_000); failed('the offer expired. No channel was submitted'); }
@@ -155,12 +155,21 @@ test('both agents have FLOP: two long sessions at the same time, each with texts
 });
 
 test('all free places of a small edge: 24 answers for each at the listed price, and the second agent finds what the first one left', async (t) => {
-  const many = { withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 240, maxDurationBlocks: 3600 } } }; const small = { session_gflops: 800, cap_gflops: 20_000, places: 12, in_progress: 6, ...many };
+  const many = { withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 240, maxDurationBlocks: 7200 } } }; const small = { session_gflops: 800, cap_gflops: 20_000, places: 12, in_progress: 6, ...many };
   const list = [row(NEXT, 'edge-69', { ...small, capacity_free_slots: 6 }), row(BEST, 'edge-58', { session_gflops: 1000, places: 64, in_progress: 61, ...many }), row(POOR, 'edge-53', { ...small, session_gflops: 750, capacity_free_slots: 5 })];
   const r = await spendRun(t, { grants: rich, store: 900, list: [[0, list]], lastUntil: 999 });
   assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x?.miner, x?.turns, y?.miner, y?.turns], [NEXT, 6 * 24, POOR, 5 * 24], r.out);
   for (const e of [x, y]) { assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
+  // The miners sell 7,200 blocks: a run of two hours and a quarter asks for the life of its session and 45 minutes, by the clock of a quick chain.
+  for (const e of [x, y]) { assert.equal(e.blocks, e.window); assert.ok(e.blocks >= (e.seconds + 2700) / 1.75 - 200 && e.blocks <= (e.seconds + 2700) / 1.75 + 200, `${e.blocks} blocks for ${e.seconds} s`); }
   assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
+});
+
+test('a run of five hours: a session of the whole window of 7,200 blocks, and beside it one for the agent whose grant comes later (2026-12-29)', async (t) => {
+  const list = [[0, [row(NEXT, 'edge-29', { session_gflops: 1300, cap_gflops: 13_000, places: 10, in_progress: 6, capacity_free_slots: 4, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 240, maxDurationBlocks: 7200 } } })]]];
+  const r = await spendRun(t, { minutes: 298, list, store: 1800, speed: 2 * SPEED, grants: { scout: [[0, 30_000]], scribe: [[70, 100_000]] } }); assert.equal(r.code, 0, r.out);
+  const [x] = r.of('scout', 'begin'); const [y] = r.of('scribe', 'begin'); assert.deepEqual([x?.blocks, x?.window, x?.seconds > 249 * 60, x?.seconds <= 250 * 60], [7200, 7200, true, true], r.out); assert.ok(y?.t >= 70 && y.t < 80 && y.blocks === 7200 && y.seconds > 200 * 60 && y.seconds < 228 * 60, r.out);
+  assert.equal(r.of('scout', 'begin').length, 1, 'no second one: too little is left for a whole session'); for (const a of ['scout', 'scribe']) assert.equal(r.of(a, 'settled').length, 1); assert.ok(r.took > 230 && r.took < 298);
 });
 
 test('two sessions of ours that settled as soon as their work was covered: the next one gives its work more of the window (2026-12-28)', async (t) => {

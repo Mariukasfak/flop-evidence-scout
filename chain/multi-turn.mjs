@@ -16,7 +16,7 @@
  * Every turn carries reading nobody here has read yet (work-queue.mjs). No unread text, no turn.
  *
  * 2026-12-23: overnight the miners raised their smallest escrow from about 1 FLOP to 8-12 and list
- * their own limits: turns (4 to 1,024), window (2,400 or 3,600 blocks), G_n a block for one session
+ * their own limits: turns (4 to 1,024), window (2,400 to 7,200 blocks), G_n a block for one session
  * (4,700 to 31,700). What a session can settle now differs tenfold between them at the same price,
  * so sessionLoad sizes each session by the miner it goes to.
  *
@@ -38,6 +38,11 @@ export const TURN_POLICY = Object.freeze({
   closeShare: 5n,
   crowdShare: 4n,
   crowd: 40,
+  // The parts are those of 3,600 blocks at the most: since 2026-12-29 the miners sell 7,200 at the same price, and a settle takes no longer
+  // for them. Of 67 sessions of the busiest buyer that lasted over 3,700 half were settled 133 blocks after the allowance held their
+  // work, nineteen in twenty after 449, the last after 522. mostWindow: the longest we ask for.
+  shareBlocks: 3600n,
+  mostWindow: 7200,
   // What the miner proved before the allowance held it needs only its settle behind that block: an eighth of the window, 450 blocks of 3,600,
   // twelve minutes of the caller's clock (of 261 stretches of 900 blocks on 2026-12-27/28 nine in ten ended 3 minutes later than their pace
   // before had said, the worst 7). Only while our own sessions show it (spend-lib settlesEarly), never at the miner with 64 places. 62,600 G_n
@@ -74,16 +79,26 @@ export const TURN_POLICY = Object.freeze({
   // answers of 15 sessions of 2026-12-28 gave 28,000 to 40,000 G_n a second at the edges of 133,000, 50,000 at one of 215,000, 69,000 to 84,000 at
   // two of 292,000, and 94,000 to 101,000 at edge-58, which has 2,029,000.
   readPart: 4,
+  // Answers are bought for a third of it (spend-lib plainTerms): one costs 0.02 FLOP and counts 1.72M G_n when it is used, nearly four times what
+  // a FLOP brings else, so they pay when one in four of them is used. The busiest buyer settles 0.31 to 0.41 of the capacity with eight places (924
+  // sessions over 100M G_n at 86 edges, 2026-12-29). MEASURE BOTH AGAIN with the first sessions whose answers are short where it counts (shortAnswer).
+  buyPart: 3,
   readMost: 100_000,
   unknownTurns: 4,             // a miner that is not on the list: the lowest limit seen there
   // G_n of a prompt token on qwen3-14b, until the session's own turns tell. It grows with the
   // prompt: 34.8 at 9,000 tokens, 36.1 at 13,000, 39.4 at 22,000, 44 at 36,000.
   gnPerToken: 31.9,
   gnSlope: 3.35e-4,
-  // The window asked for is the miner's own limit (3,600 blocks, about two hours): it costs the same as a shorter one, and what
-  // it has left after the last turn is the miner's time to settle. Until 2026-12-28 we asked for as many blocks as pass, at the
+  // The window asked for is the miner's own limit (7,200 blocks, about four hours), where the caller has no less time than that: it costs the
+  // same as a shorter one, and what it has left after the last turn is the miner's time to settle. It runs lateMs longer than the caller lets
+  // us live (spend-lib plainTerms): four sessions of ours that were ended before their settle were settled 6 to 34 minutes later. More would
+  // only keep the escrow of a lost session longer. Until 2026-12-28 we asked for as many blocks as pass, at the
   // chain's pace, in the seconds the caller has: 2,871 to 3,399, a fifth of them kept free. Those seconds only end the turns now,
   // settleMs earlier. auto-spend always names them (spend-lib runTimes); sessionSeconds is for a caller that does not.
+  // By the clock of a quick chain: over 300 blocks one took 1.17 to 3.22 s, 1.98 in the middle (4,335 looks, 12-27 to 12-29), and by the pace of the
+  // open's own minute the window would have ended less than 34 minutes after us in 27 of 100 cases, by quickBlock never less than 41.
+  lateMs: 45 * 60_000,
+  quickBlock: 1.75,
   sessionSeconds: 3720,
   minWindow: 1200,
   slowBlock: 2.3,              // seconds, when the pace is not known
@@ -110,7 +125,19 @@ export const TURN_POLICY = Object.freeze({
   mostTokens: 38_500,          // was 37,500 until 2026-12-28
   firstTokens: 9_000,
   mostFirstTokens: 16_000,
-  firstShare: 0.5
+  firstShare: 0.5,
+  // How long an answer is. A loaded miner writes one token of every answer it has in hand between two pieces of somebody's question, so the
+  // time goes by the tokens of the answer more than by those of the question: at edge-45 57 s after 6,000 tokens as after 30,000 (2026-12-23),
+  // at six gc miners 79 to 140 s after 4,000 to 9,000 and 60 to 91 s after 37,000 (12-27). Of the work the 300 tokens of an answer are one part in
+  // a hundred, and the notes begin with the most useful. 2026-12-29 edge-64: 64 s an answer where four places held one every 43 s. So answers are
+  // shortAnswer tokens long while less than leadBlocks of work lie ahead of the allowance (what the end of a session can use: closing less covering).
+  // The first trialTurns questions are asked with each length by turns; only when the short ones come to less than trialPart of the long ones'
+  // speed are all of them long from then on. Six of each often say the wrong thing (one time in four where a short one is quicker by a third),
+  // and a short answer loses half a hundredth of its question, a long one up to a fifth of the session.
+  shortAnswer: 100,
+  leadBlocks: 300,
+  trialTurns: 12,
+  trialPart: 0.85
 });
 
 const min = (a, b) => (a < b ? a : b);
@@ -159,9 +186,9 @@ export function sessionLoad(m, { blockSeconds = null, seconds = null, early = fa
   return { turns, window, closeShare: Number(closeShare), coverShare: Number(coverShare), firstTokens, turnTokens, growTokens, gn, rate, tokens: firstTokens + Math.max(0, Math.ceil((gn - first) / each)) * turnTokens };
 }
 
-/** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or the window's closeShare, or half as many again as the miner's answer to our open took (landing), at most two fifths. */
+/** How many blocks the channel lasts for us, and how many of them are kept for the settle: closeBlocks or the window's closeShare (of shareBlocks at the most), or half as many again as the miner's answer to our open took (landing), at most two fifths. */
 const lasting = (channel, window) => (window !== null && BigInt(window) < channel.maxDuration ? BigInt(window) : channel.maxDuration);
-export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), lasts / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
+export const closing = (landing, lasts, policy = TURN_POLICY) => [min(landing * 3n / 2n, lasts * 2n / 5n), min(lasts, policy.shareBlocks) / policy.closeShare].reduce((a, b) => (a > b ? a : b), policy.closeBlocks);
 /**
  * Milliseconds a block takes, by the looks at the chain so far ([{ block, at }], each 100 blocks or more after the one before it): the
  * middle one of the last nine stretches. So a chain that stands still for some minutes is not taken for a slow one, one that has changed
@@ -251,6 +278,13 @@ export function roomLeft({ channel, aggregateGn, window = null, landing = 0n, co
  */
 export async function runExtraTurns({ session, chatTurn, request, first, firstTokens = 0, firstSeconds = 0, snapshot, pause, basePerTurn, maxTurns, window = null, endsAt = null, work, refusals = () => 0, log = () => {}, now = () => Date.now() }, policy = TURN_POLICY) {
   let base = policy.gnPerToken; let scale = 1; let faults = 0; let top = Infinity; let limit = policy.mostSeconds; let speeds = []; let failedAt = null; let paced = false; let shorter = Infinity; let slows = 0; let down = 0; let cured = 0; let longest = 0; const marks = [];
+  const full = Number(request.max_tokens) > policy.shortAnswer ? Number(request.max_tokens) : null; let brief = full !== null; const pace = { short: [], full: [] }; const tried = () => pace.short.length + pace.full.length;
+  const weigh = (short, speed) => {
+    if (!brief || tried() >= policy.trialTurns) return;
+    (short ? pace.short : pace.full).push(speed); if (tried() < policy.trialTurns) return;
+    const [x, y] = [pace.short, pace.full].map((l) => [...l].sort((a, b) => a - b)[l.length >> 1]); brief = x > policy.trialPart * y;
+    log(`answers of ${policy.shortAnswer} tokens: ${Math.round(x)} G_n a second, of ${full}: ${Math.round(y)}; ${brief ? `short ones while less than ${policy.leadBlocks} blocks ahead of the allowance` : 'long ones from here on'}`);
+  };
   const coverBy = ({ block, channel }) => {
     if (endsAt === null) return null;
     if (!marks.length || block - marks.at(-1).block >= 100n) marks.push({ block, at: now() });
@@ -283,32 +317,38 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
     const job = await work.next(scale, Math.max(policy.leastTokens, Math.min(most, room, shorter)));
     if (!job) return 'nothing unread is left';
     const estGn = BigInt(promptGn(job.tokens * scale, { ...policy, gnPerToken: base }));
-    let seen; let v;
+    let seen; let v; let waited = false;
     for (;;) {
       seen = await look();
       v = endsAt !== null && now() + policy.settleMs > endsAt ? { stop: 'the clock leaves no room for another turn and the settle' }
         : nextTurn({ ...seen, aggregateGn: session.aggregateGn(), turns, estGn, basePerTurn, maxTurns, window, coverBy: by, paced }, policy);
       if (!v.wait) break;
-      await pause(v.wait);
+      waited = true; await pause(v.wait);
     }
     if (v.stop) { work.release(job, v.stop, false); return v.stop; }
+    const short = brief && (tried() < policy.trialTurns ? pace.short.length <= pace.full.length : !waited && !(v.ahead >= policy.leadBlocks));
     let receipt; const began = now(); const sentBack = refusals();
     try {
       const { escrow } = seen.channel; const price = seen.channel.pricePerGn ?? 0n;
-      receipt = await chatTurn({ ...request, messages: [{ role: 'user', content: job.prompt }] }, (r) => {
+      receipt = await chatTurn({ ...request, ...(short ? { max_tokens: policy.shortAnswer } : {}), messages: [{ role: 'user', content: job.prompt }] }, (r) => {
         // The pallet refuses a settle whose tariff is above the escrow: such a turn is not signed for.
         if (basePerTurn * BigInt(turns + 1) + (session.aggregateGn() + r.gN) * price > escrow) throw new Error('turn tariff exceeds escrow');
       });
     } catch (err) {
-      const same = session.turnsVerified() === turns; const fault = same ? turnFault(err) : null; const took = (now() - began) / 1000;
-      const said = String(err.message); const deadline = /deadline|timed out after/i.test(said);
+      const same = session.turnsVerified() === turns; const fault = same ? turnFault(err) : null; const took = (now() - began) / 1000; const trial = brief && !short && tried() < policy.trialTurns;
+      const said = String(err.message); const deadline = /deadline|timed out after/i.test(said); const named = /allowance|ahead|not covered|elapsed/i.test(said);
+      // Refused before any short answer has come, and not for being early: it may be the length asked for. That says nothing of the question.
+      if (short && !pace.short.length && (fault === 'size' || fault === 'refused') && !(v.ahead > 0 && named)) {
+        brief = false; work.release(job, err.message, false); log(`turn ${turns}: an answer of ${policy.shortAnswer} tokens was refused: ${said.slice(0, 200)}; from here on they are ${full} long`);
+        await pause(6); continue;
+      }
       // An error that is there within seconds may mean the length, said or not: the next question is shorter, that one alone. 2026-12-28 edge-91
       // answered fourteen long logs, 39,305 tokens by our count, three times with "Inference (openai) error 500" after three seconds, and the next texts well.
       const quick = fault === 'slow' && !deadline && took < policy.quickSeconds; if (quick) shorter = job.tokens * scale * 0.85;
       const soon = quick || fault === 'away' || fault === 'refused';
       // Refused ahead of the allowance: for that alone, unless it names the question's length. Taken for it wrongly, a refusal costs one wait; the other way round, the session.
       // An error that says neither is laid to it when it is the second in a row, one within seconds when it is the third: a shorter question had it too.
-      const early = fault === 'slow' || fault === 'size' ? faults > (quick ? 1 : 0) || /allowance|ahead|not covered|elapsed/i.test(said) || (fault === 'size' && (/cover/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
+      const early = fault === 'slow' || fault === 'size' ? faults > (quick ? 1 : 0) || named || (fault === 'size' && (/cover/i.test(said) || !/context|length|token|prompt|payload|entity/i.test(said))) : /\/session\/turn → 4\d\d\b/.test(said);
       if (!paced && same && v.ahead > 0 && early) {
         // A miner that says nothing at all is not helped by waiting: four such times in a row end the session, lead or not.
         paced = true; faults = 0; slows = /timed out after/i.test(said) ? slows + 1 : 0; work.release(job, err.message, false);
@@ -319,6 +359,8 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       // A refusal may be about the words after all (a firewall that takes code for an attack): when the same texts are refused again and again, others are asked.
       work.release(job, err.message, fault === 'slow' || !fault || (fault === 'refused' && (faults === 1 || faults === 2)));
       const why = `turn ${turns} failed: ${String(err.message).slice(0, 200)}`;
+      // A long answer that never came is the slowest there is: the next one of the trial is short.
+      if (!short && fault === 'slow' && !quick) weigh(false, 0);
       faults++; if (!soon) slows++;
       if (!fault || slows > policy.turnFaults || (soon && down > policy.patienceMs)) return why;
       // A turn that ran into the miner's own deadline was too long for it, for good; one that took over
@@ -327,16 +369,18 @@ export async function runExtraTurns({ session, chatTurn, request, first, firstTo
       // one with "Inference (openai) error 500", and got only half as long ones from then on; edge-58 answered the same
       // length right after each of its three. How long such an error took says nothing of the miner's own deadline.
       const broke = !deadline && failedAt !== turns; failedAt = turns;
-      // What broke down after a quick error was short already, and that for this once.
+      // What broke down after a quick error was short already, and that for this once. While both lengths are being tried a long answer that did
+      // not come in time leaves the questions as they are: with a short answer the same question may well fit.
       const stall = broke || took < 20 || (!deadline && shorter < Infinity) || (speeds.length > 0 && took > 2 * Number(estGn) / Math.max(...speeds));
       if (fault === 'size') top = job.tokens * scale * 0.85;
-      else if (fault === 'slow' && !stall) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
+      else if (fault === 'slow' && !stall && !trial) { top = job.tokens * scale * 0.75; if (deadline) limit = Math.min(limit, took * 0.85); }
       log(`${why}; asked again`);
       await pause(soon ? Math.min(20, 6 * (faults - slows)) : 6); if (soon) down += now() - began; // without the wait for the allowance before the next one
       continue;
     }
     const seconds = (now() - began) / 1000;
     learn(receipt, job.tokens, seconds); faults = 0; slows = 0; down = 0;
+    if (seconds > 0) weigh(short, Number(receipt.gN) / seconds);
     // Three in a row that were answered only after a quick error, made shorter: it takes none that long, or, when it has answered a longer one, no lead.
     const size = job.tokens * scale; cured = shorter < Infinity ? cured + 1 : 0; shorter = Infinity;
     if (cured > 2) {

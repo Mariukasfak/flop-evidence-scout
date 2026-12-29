@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, paperRound, toQuestion, toPaper, stackGet, arxivGet, githubGet, FEED_POLICY, QUESTION_POLICY, PAPER_POLICY, QUESTIONS, PAPERS, TRACKERS } from '../chain/issue-feed.mjs';
+import { trimText, toItem, nextLink, feedRound, feedAll, feedMore, questionRound, paperRound, threadRound, toQuestion, toPaper, toThread, stackGet, arxivGet, threadGet, githubGet, FEED_POLICY, QUESTION_POLICY, PAPER_POLICY, THREAD_POLICY, QUESTIONS, PAPERS, THREADS, TRACKERS } from '../chain/issue-feed.mjs';
 import { workQueue, shelfOf, stock, estTokens, workPrompt, readNotes, refill, ANSWER_START, WORK_POLICY } from '../chain/work-queue.mjs';
 
 const at = (h) => new Date(Date.parse('2026-12-22T00:00:00Z') + h * 3600_000).toISOString();
@@ -14,6 +14,8 @@ test('trimText: identifiers keep their start, templates and pictures go, long lo
   const t = trimText(`Channel 0x${'ab'.repeat(32)} by 5HVb9WH9CKQZkQs7Ue3jeUCv79y2sfDAj3sR7eFvYhJ6ATSX\r\n\r\n\r\n\r\n<!-- hint -->![shot](https://x/y.png)\n==========\nimage sha256:${'0f'.repeat(32)}`);
   assert.equal(t, 'Channel 0xababab… by 5HVb9W…\n\n[image]\n---\nimage sha256:0f0f0…');
   assert.ok(trimText('word '.repeat(5000)).length <= FEED_POLICY.maxChars + 7);
+  // Blanks: none at the end of a line, two at the most within one, and a hundred thousand of them take no time (20 s until 2026-12-29).
+  assert.equal(trimText('a  b    c\t \t \n    d \n\n\n\ne\t'), 'a  b  c\n  d\n\ne'); const from = Date.now(); assert.equal(trimText(`a${' '.repeat(100_000)}b`), 'a  b'); assert.ok(Date.now() - from < 2000);
 });
 
 test('toItem: issues and comments become reading; bots, thanks and logins do not', () => {
@@ -413,18 +415,92 @@ test('paperRound: a field that always fails keeps no other one from being read (
   const r = await paperRound(state, f.get, { now: () => now }); assert.equal(r.items.length, 300); assert.equal(r.items[0].repo, bad);
 });
 
+/** A row of the open collection, as its interface gave them on 2026-12-29. */
+const THREAD = (id, answers = 2) => ({
+  Id: id, AnswerCount: answers, CreationDate: '2019-09-21T18:48:39.780Z', Title: `Gas cost of hash ${id}`,
+  ThreadText: [`# Gas cost of hash ${id}\n\n(Asked by: username_0 on 2019-09-21)\n\nMy experiment costs ${id} gas and the paper says 72. Where does the rest go?\n\n---\nA rule of the asker's.\n\n**Tags:** gas, hash\n\n> **Comments:**\n> **username_1**: Answered elsewhere, I believe.  \n\n---\n\n## ${answers} answer${answers === 1 ? '' : 's'}\n\n`,
+    ...Array.from({ length: answers }, (_, i) => `### Answer by username_${i + 2} on 2019-09-2${i + 2}. Score: ${3 - 4 * i}${i ? '' : ' | Accepted answer'}\n\nA contract call is ${700 + i} gas; the compiler adds its own.\n\n---\n\n`)].join('')
+});
+/** The collection with n rows a site; every seventh question has no answer. */
+const collection = (n) => {
+  const asked = [];
+  return { asked, get: async (url) => {
+    const u = new URL(url); assert.equal(u.origin + u.pathname, 'https://datasets-server.huggingface.co/rows'); assert.equal(u.searchParams.get('dataset'), 'HuggingFaceTB/stackexchange_2025_md'); assert.equal(u.searchParams.get('split'), 'train');
+    const repo = u.searchParams.get('config'); const from = Number(u.searchParams.get('offset')); const length = Number(u.searchParams.get('length')); assert.ok(THREADS.some((x) => x.repo === repo)); assert.ok(length <= 100 && from < n, url); asked.push([repo, from]);
+    return { status: 200, body: { rows: Array.from({ length: Math.min(length, n - from) }, (_, i) => ({ row_idx: from + i, row: THREAD(7000 + from + i, (from + i) % 7 ? 2 : 0), truncated_cells: [] })), num_rows_total: n } };
+  } };
+};
+
+test('toThread: a question with its answers in one text, nobody named, none without an answer (2026-12-29)', () => {
+  const repo = THREADS[0].repo; const x = toThread(THREAD(76110), repo);
+  assert.deepEqual({ ...x, text: '' }, { id: 't76110', issue: 76110, repo: 'ethereum.stackexchange.com', kind: 'issue', at: '2019-09-21T18:48:39.780Z', by: 'user', state: 'answered', title: 'Gas cost of hash 76110', text: '' });
+  assert.equal(x.text, "My experiment costs 76110 gas and the paper says 72. Where does the rest go?\n\n---\nA rule of the asker's.\n\n**Tags:** gas, hash\n\n> **Comments:**\n> **username_1**: Answered elsewhere, I believe.\n\n#### Answer (2019-09-22, score 3, accepted)\n\nA contract call is 700 gas; the compiler adds its own.\n\n#### Answer (2019-09-23, score -1)\n\nA contract call is 701 gas; the compiler adds its own.");
+  assert.equal(toThread(THREAD(5, 1), repo).text.match(/#### Answer/g).length, 1);
+  for (const row of [THREAD(5, 0), { ...THREAD(5), Id: undefined }, { ...THREAD(5), Id: null }, { ...THREAD(5), ThreadText: 'short' }, { ...THREAD(5), ThreadText: undefined }, {}, null]) assert.equal(toThread(row, repo), null, JSON.stringify(row)?.slice(0, 60));
+  assert.ok(toThread({ ...THREAD(5), ThreadText: 'The node answered nothing at all today. '.repeat(900) }, repo).text.length < FEED_POLICY.maxChars + 10);
+  // Read as questions and answers, each of our sites; its own title stands in it, so none is kept for later turns.
+  for (const at of THREADS) { const p = workPrompt([toThread(THREAD(76110), at.repo)]); assert.ok(p.startsWith(`You read public questions and answers of ${at.repo}. `), at.repo); assert.match(p, /### Question 76110 \(2019-09-21, answered\): Gas cost of hash 76110\nMy experiment/); assert.match(p, /NOTES on questions 76110\./); }
+  const dir = fresh(); const q = workQueue(dir); q.add([x, toPaper(ENTRY, PAPERS[0].repo), ...items(1), { id: 'q5', issue: 5, repo: QUESTIONS[0].repo, kind: 'issue', title: 'A block', text: x.text }]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(dir, 'titles.json'), 'utf8'))), ['100', `${QUESTIONS[0].repo}#5`]); fs.rmSync(dir, { recursive: true });
+  // Stack Exchange's own interface reads two sites: they are not read a second time here.
+  assert.ok(THREADS.every(({ repo: r }) => !QUESTIONS.some((s) => s.repo.startsWith(r)))); assert.equal(new Set(THREADS.map((s) => s.repo)).size, THREADS.length);
+});
+
+test('threadRound: every discussion of every site once, to the end (2026-12-29)', async () => {
+  const c = collection(250); let state; let now = 1e12; const got = []; let r;
+  for (let i = 0; i < 999; i++) { r = await threadRound(state, c.get, { now: () => now }); state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); now += 90_000; if (!r.items.length) break; }
+  assert.equal(r.why, 'everything read, Hugging Face'); assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length, 'none twice');
+  assert.deepEqual(c.asked, THREADS.flatMap(({ repo }) => [[repo, 0], [repo, 100], [repo, 200]])); const answered = Array.from({ length: 250 }, (_, i) => i).filter((i) => i % 7).length;
+  for (const { repo } of THREADS) { assert.equal(got.filter((x) => x.repo === repo).length, answered, repo); assert.deepEqual(state.places[repo], { before: 250, done: true, left: 0 }); }
+  const asked = c.asked.length; await threadRound(state, c.get, { now: () => now + 9e9 }); assert.equal(c.asked.length, asked, 'nothing is asked of a site that was read');
+  // 60 pages an hour, counted over any hour.
+  const many = collection(100_000); let s; let pages = 0; for (; pages < 99; pages++) { const x = await threadRound(s, many.get, { now: () => 5 }); s = x.state; if (!x.items.length) { assert.equal(x.why, 'hourly limit of 60 pages, Hugging Face'); break; } }
+  assert.equal(pages, THREAD_POLICY.hourlyLimit); assert.equal((await threadRound(s, many.get, { now: () => HOUR + 5 })).items[0].issue, 7000 + 6000);
+});
+
+test('threadRound: an answer that cannot be right moves nothing (2026-12-29)', async () => {
+  const c = collection(500); const repo = THREADS[0].repo; const first = await threadRound({}, c.get, { now: () => 5 }); const place = (r) => JSON.parse(JSON.stringify(r.state.places[repo])); assert.deepEqual(place(first), { before: 100, done: false, left: 400 });
+  const rows = (from, n) => Array.from({ length: n }, (_, i) => ({ row_idx: from + i, row: THREAD(7000 + from + i) }));
+  for (const [name, body] of Object.entries({ nothing: null, 'no rows': { num_rows_total: 500 }, 'none of them': { rows: [], num_rows_total: 500 }, 'an emptied set': { rows: [], num_rows_total: 0 }, 'the page before': { rows: rows(0, 100), num_rows_total: 500 }, 'no total': { rows: rows(100, 100) }, 'fewer than there are': { rows: rows(100, 100), num_rows_total: 150 },
+    'rows that are no list': { rows: { 0: rows(100, 1)[0] }, num_rows_total: 500 }, 'rows as text': { rows: 'none', num_rows_total: 500 }, 'an empty row among them': { rows: rows(100, 100).with(7, null), num_rows_total: 500 }, 'rows from further on': { rows: rows(300, 100), num_rows_total: 500 },
+    'a stray one': { rows: [...rows(100, 50), ...rows(480, 1)], num_rows_total: 500 }, 'the last three of them': { rows: rows(197, 3), num_rows_total: 500 }, 'a gap': { rows: rows(100, 100).toSpliced(40, 5), num_rows_total: 500 },
+    'texts under another name': { rows: rows(100, 100).map((x) => ({ ...x, row: { ...x.row, ThreadText: undefined, Text: x.row.ThreadText } })), num_rows_total: 500 }, 'nobody answered': { rows: rows(100, 100).map((x) => ({ ...x, row: { ...x.row, AnswerCount: null } })), num_rows_total: 500 }
+  })) {
+    const r = await threadRound(first.state, async () => ({ status: 200, body }), { now: () => 6 }); assert.deepEqual([r.items.length, place(r), r.why], [0, { ...place(first), failed: 1 }, `Hugging Face gave no page of ${repo}`], name);
+    assert.equal((await threadRound(r.state, null, { now: () => 7 })).why, 'Hugging Face rests', name); const later = await threadRound(r.state, c.get, { now: () => HOUR + 6 }); assert.deepEqual([later.items[0].issue, place(later)], [7100, { before: 200, done: false, left: 300 }], name);
+  }
+  // Rows of the page before it are not read again.
+  const shifted = await threadRound(first.state, async () => ({ status: 200, body: { rows: rows(90, 100), num_rows_total: 500 } }), { now: () => 6 }); assert.deepEqual([shifted.items[0].issue, shifted.items.length, place(shifted).before], [7100, 90, 190]);
+  // In any order; and few rows of which none can be read are passed by.
+  const turned = await threadRound(first.state, async () => ({ status: 200, body: { rows: rows(100, 100).reverse(), num_rows_total: 500 } }), { now: () => 6 }); assert.deepEqual([turned.items.length, place(turned)], [100, { before: 200, done: false, left: 300 }]);
+  const end = { rows: rows(100, 12).map((x) => ({ ...x, row: THREAD(x.row.Id, 0) })), num_rows_total: 112 }; const past = await threadRound(first.state, async (url) => (url.includes(`config=${repo}&`) ? { status: 200, body: end } : c.get(url)), { now: () => 6 }); assert.deepEqual([place(past), past.items[0].repo], [{ before: 112, done: true, left: 0 }, THREADS[1].repo]);
+  assert.ok(THREAD_POLICY.waitMs >= 30_000 && THREAD_POLICY.pauseMs >= 2_000);
+  // Asked too often, or out of reach: again after ten minutes. A plain no: after an hour.
+  for (const [status, minutes] of [[429, 10], [503, 10], ['ECONNRESET', 10], [404, 60], [401, 60]]) {
+    const no = await threadRound(first.state, async () => { if (typeof status === 'string') throw Object.assign(new TypeError('fetch failed'), { cause: { code: status } }); return { status, body: null }; }, { now: () => 6 });
+    assert.deepEqual([no.why, no.state.quietUntil, place(no)], [`Hugging Face answered ${status}`, 6 + minutes * 60_000, { ...place(first), failed: 1 }]); assert.equal((await threadRound(no.state, c.get, { now: () => 7 + minutes * 60_000 })).items[0].issue, 7100, status);
+  }
+  // A site that always fails keeps no other one from being read.
+  const some = collection(100); const get = async (url) => (url.includes(`config=${repo}&`) ? { status: 500, body: null } : some.get(url)); let state; const got = new Set(); let now = 1e12;
+  for (let i = 0; i < 40; i++) { const r = await threadRound(state, get, { now: () => now }); state = r.state; for (const x of r.items) got.add(x.repo); now += r.items.length ? 60_000 : HOUR; }
+  assert.deepEqual([...got], THREADS.map((x) => x.repo).slice(1));
+  await assert.rejects(threadGet(async () => { throw new Error('asked'); })('https://datasets-server.huggingface.co/rows?dataset=somebody%2Felse&split=train&config=x&offset=0&length=100'), /not the open collection/);
+});
+
 test('feedMore: GitHub first, questions when its hour is used up, both places kept (2026-12-24)', async () => {
-  const t = tracker(); const s = site(150); const f = arxiv(500); const now = Date.parse(at(300)); const why = []; let state; const got = [];
-  for (let i = 0; i < 90; i++) { const r = await feedMore(state, t.get, { now: () => now, getQuestions: s.get, getPapers: f.get }); if (!r.items.length) { why.push(r.why); break; } state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); why.push(r.why); }
+  const t = tracker(); const s = site(150); const f = arxiv(500); const c = collection(40); const now = Date.parse(at(300)); const why = []; let state; const got = [];
+  for (let i = 0; i < 90; i++) { const r = await feedMore(state, t.get, { now: () => now, getQuestions: s.get, getPapers: f.get, getThreads: c.get }); if (!r.items.length) { why.push(r.why); break; } state = JSON.parse(JSON.stringify(r.state)); got.push(...r.items); why.push(r.why); }
   assert.equal(t.asked.length, FEED_POLICY.hourlyLimit); assert.ok(why.slice(0, -1).every((w) => w.startsWith('round done')), why.join(' | '));
-  // Last the papers, each field to its end (its first page and a look for older ones); then the reasons of all of them.
-  assert.equal(f.asked.length, 2 * PAPERS.length); assert.deepEqual([...new Set(got.map((x) => x.repo))].slice(-PAPERS.length), PAPERS.map((x) => x.repo)); assert.match(why.at(-1), /hourly limit.*everything read, Stack Exchange; everything read, arXiv$/); assert.ok(s.asked.length > 3, `${why.join(' | ')}`);
+  // Then the papers, each field to its end (its first page and a look for older ones), last the discussions; then the reasons of all of them.
+  assert.equal(f.asked.length, 2 * PAPERS.length); assert.equal(c.asked.length, THREADS.length); assert.deepEqual([...new Set(got.map((x) => x.repo))].slice(-PAPERS.length - THREADS.length), [...PAPERS, ...THREADS].map((x) => x.repo)); assert.match(why.at(-1), /hourly limit.*everything read, Stack Exchange; everything read, arXiv; everything read, Hugging Face$/); assert.ok(s.asked.length > 3, `${why.join(' | ')}`);
   assert.equal(new Set(got.map((x) => `${x.repo} ${x.id}`)).size, got.length); assert.ok(state.trackers && state.questions.places[QUESTIONS[0].repo].done);
   // Two sources out of reach: the third is read all the same, and the places of the others stay.
   const gone = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); }; const g = arxiv(60);
   const r = await feedMore({ trackers: { a: 1 }, forums: { y: 2 } }, gone, { now: () => now, getQuestions: gone, getPapers: g.get }); assert.equal(r.items.length, g.papers.filter((p) => p.cats.includes('cs.DC')).length); assert.equal(r.why, `round done, ${PAPERS[0].repo}`); assert.deepEqual(r.state.trackers, { a: 1 }); assert.ok(r.state.questions.quietUntil > now);
-  assert.equal((await feedMore({}, gone, { now: () => now, getQuestions: gone, getPapers: gone })).why, 'GitHub: ECONNRESET; Stack Exchange answered ECONNRESET; arXiv answered ECONNRESET');
-  const kept = await feedMore({ asked: [], trackers: {}, questions: { places: { x: 1 } }, papers: { y: 2 } }, t.get, { now: () => now, getQuestions: null }); assert.deepEqual([kept.state.questions, kept.state.papers], [{ places: { x: 1 } }, { y: 2 }]);
+  const last = await feedMore({ papers: r.state.papers }, gone, { now: () => now, getQuestions: gone, getPapers: gone, getThreads: c.get }); assert.deepEqual([last.items[0].repo, last.why, last.state.papers.places[PAPERS[0].repo].failed], [THREADS[0].repo, `round done, ${THREADS[0].repo}`, 1]);
+  assert.equal((await feedMore({}, gone, { now: () => now, getQuestions: gone, getPapers: gone, getThreads: gone })).why, 'GitHub: ECONNRESET; Stack Exchange answered ECONNRESET; arXiv answered ECONNRESET; Hugging Face answered ECONNRESET');
+  const kept = await feedMore({ asked: [], trackers: {}, questions: { places: { x: 1 } }, papers: { y: 2 }, threads: { z: 3 } }, t.get, { now: () => now, getQuestions: null }); assert.deepEqual([kept.state.questions, kept.state.papers, kept.state.threads], [{ places: { x: 1 } }, { y: 2 }, { z: 3 }]);
+  const paged = await feedMore({ threads: { z: 3 } }, gone, { now: () => now, getQuestions: site(9).get, getPapers: null }); assert.ok(paged.items.length); assert.deepEqual(paged.state.threads, { z: 3 }); const read = await feedMore({ threads: { z: 3 } }, gone, { now: () => now, getQuestions: gone, getPapers: arxiv(60).get }); assert.ok(read.items.length); assert.deepEqual(read.state.threads, { z: 3 });
 });
 
 // For three days three forums were read here whose terms let no program do so; robots.txt had not said it. A new site gets
@@ -432,17 +508,19 @@ test('feedMore: GitHub first, questions when its hour is used up, both places ke
 const TERMS = {
   'api.github.com': 'https://docs.github.com/en/site-policy/github-terms/github-terms-of-service (H. API Terms)',
   'api.stackexchange.com': 'https://stackoverflow.com/legal/api-terms-of-use',
+  'datasets-server.huggingface.co': 'https://huggingface.co/terms-of-service, https://huggingface.co/docs/dataset-viewer/rows, https://huggingface.co/docs/hub/rate-limits',
   'export.arxiv.org': 'https://info.arxiv.org/help/api/tou.html'
 };
 test('the feed asks no site but those whose terms let programs read them (2026-12-28)', async (t) => {
   const { fetch, setTimeout: later } = globalThis; t.after(() => { Object.assign(globalThis, { fetch, setTimeout: later }); });
-  const pauses = []; globalThis.setTimeout = (f, ms, ...a) => { pauses.push(ms); return later(f, 0, ...a); }; const hosts = new Set(); let pages = 0;
+  const pauses = []; globalThis.setTimeout = (f, ms, ...a) => { pauses.push(ms); return later(f, 0, ...a); }; const hosts = new Set(); let pages = 0; let rows = 0;
   // Every site says it has nothing (more), so each of them is asked.
-  const empty = { 'api.github.com': '[]', 'api.stackexchange.com': '{"items":[],"has_more":false,"quota_remaining":290}', 'export.arxiv.org': '<opensearch:totalResults>0</opensearch:totalResults>' };
-  globalThis.fetch = async (url) => { const { host } = new URL(url); hosts.add(host); if (host === 'export.arxiv.org') pages++; return { status: 200, headers: new Headers({ 'x-ratelimit-remaining': '55' }), text: async () => empty[host] ?? '{}' }; };
+  const empty = { 'api.github.com': '[]', 'api.stackexchange.com': '{"items":[],"has_more":false,"quota_remaining":290}', 'export.arxiv.org': '<opensearch:totalResults>0</opensearch:totalResults>', 'datasets-server.huggingface.co': '{"rows":[],"num_rows_total":0}' };
+  globalThis.fetch = async (url) => { const { host } = new URL(url); hosts.add(host); if (host === 'export.arxiv.org') pages++; if (host === 'datasets-server.huggingface.co') rows++; return { status: 200, headers: new Headers({ 'x-ratelimit-remaining': '55' }), text: async () => empty[host] ?? '{}' }; };
   let state; for (let i = 0; i < 12; i++) ({ state } = await feedMore(state, githubGet(), { now: () => Date.parse(at(300)) + i * 7_200_000 }));
   assert.deepEqual([...hosts].sort(), Object.keys(TERMS), 'read the terms of use of a new site first, then name the page here');
   assert.ok(pages > 9); assert.equal(pauses.filter((ms) => ms > 3_000).length, pages, 'arXiv\'s terms: no more than one request every three seconds');
+  assert.ok(rows > 9); assert.equal(pauses.filter((ms) => ms > 2_000 && ms < 3_000).length, rows, 'Hugging Face refuses an address that asks too fast');
 });
 
 test('questions are read as questions (2026-12-24)', () => {

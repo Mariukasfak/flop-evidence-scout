@@ -1,7 +1,8 @@
 /**
  * Reading matter for our paid turns: public issue trackers, each issue and comment once. First the
  * one of flop-labs/network, then the others of TRACKERS; while GitHub's hour is used up, public
- * questions with their answers (QUESTIONS), and then the abstracts of papers (PAPERS).
+ * questions with their answers (QUESTIONS), then the abstracts of papers (PAPERS), and last whole
+ * discussions of more help sites (THREADS).
  *
  * 2026-12-22: about 4,300 issues and 17,400 comments, where operators, buyers and the FLOP team
  * describe the same failures we meet (challenges changing mid-session, settles that never land,
@@ -52,7 +53,7 @@ export function trimText(s, maxChars = FEED_POLICY.maxChars) {
     .replace(/\b[1-9A-HJ-NP-Za-km-z]{44,}\b/g, (h) => `${h.slice(0, 6)}…`)
     .replace(/[A-Za-z0-9+/=_-]{120,}/g, (h) => `${h.slice(0, 16)}…`)
     .replace(/[=\-_*#~]{6,}/g, '---')
-    .replace(/[ \t]+$/gm, '').replace(/[ \t]{3,}/g, '  ').replace(/\n{3,}/g, '\n\n').trim();
+    .replace(/[ \t]{3,}/g, '  ').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   return t.length > maxChars ? `${t.slice(0, maxChars)}\n[cut]` : t;
 }
 
@@ -227,6 +228,19 @@ const ARXIV = 'https://export.arxiv.org/api/query?search_query=';
 // arXiv has hours in which it refuses almost every other question ("429 Rate exceeded.") and takes 13 to 46 s for the rest
 // (2026-12-28, 00:07 UTC: 6 of 13 refused; an hour before none of 19): asked three times half a minute apart, then after busyMs.
 export const PAPER_POLICY = Object.freeze({ hourlyLimit: 40, page: 300, pauseMs: 3500, waitMs: 90_000, tries: 3, againMs: 30_000, busyMs: 8 * 60_000 });
+/**
+ * Whole discussions of more help sites, read when nothing else gives more: an open collection at Hugging Face of what their
+ * users wrote until March 2025 (CC BY-SA, without anybody's name), a hundred a page and without an account. Its terms, and
+ * its pages on this interface, set programs no other bound than a rate, read 2026-12-29; that day it refused after about 200
+ * pages in ten minutes. The sites nearest to our trade first, and none that QUESTIONS reads. Ten pages of ten sites had 65,000
+ * to 145,000 tokens each: by them the first nine sites hold some 90 million, all of them about 1.6 billion.
+ */
+export const THREADS = Object.freeze([
+  ...['ethereum', 'crypto', 'bitcoin', 'solana', 'cardano', 'tezos', 'stellar', 'eosio', 'iota', 'networkengineering', 'devops', 'ai', 'genai', 'datascience'].map((s) => `${s}.stackexchange.com`),
+  'serverfault.com', ...['unix', 'dba', 'cs', 'cstheory', 'softwareengineering'].map((s) => `${s}.stackexchange.com`), 'superuser.com', 'askubuntu.com', 'quant.stackexchange.com', 'stats.stackexchange.com'
+].map((repo) => Object.freeze({ repo })));
+const ROWS = 'https://datasets-server.huggingface.co/rows?dataset=HuggingFaceTB%2Fstackexchange_2025_md&split=train&config=';
+export const THREAD_POLICY = Object.freeze({ hourlyLimit: 60, page: 100, pauseMs: 2_500, waitMs: 60_000, busyMs: 10 * 60_000 });
 /** Too much to do over there, or no answer at all: worth another try soon. A plain no is not. */
 const tooBusy = (status) => status === 429 || !(status < 500);
 const MINUTE = 60_000;
@@ -249,6 +263,15 @@ export function toPaper(entry, repo, policy = FEED_POLICY) {
   const issue = Number(id.replace(/\D/g, '') || NaN); // 2612.00416 is paper 261200416
   if (!Number.isSafeInteger(issue) || text.length < policy.minChars) return null;
   return { id: `x${id}`, issue, repo, kind: 'issue', at: of('published'), by: 'author', state: /primary_category term="([^"]+)"/.exec(entry)?.[1] ?? 'paper', title: trimText(of('title'), 200), text };
+}
+
+/** A row of the collection as a reading item: a question with its comments and answers, or null when nobody answered it. */
+export function toThread(row, repo, policy = FEED_POLICY) {
+  const issue = Number(row?.Id ?? NaN);
+  const text = trimText(String(row?.ThreadText ?? '').replace(/^# [^\n]*\n+\(Asked by: [^\n]*\n+/, '').replace(/\n---\n+(?=## \d+ answers?\n|### Answer by |$)/g, '\n').replace(/^## \d+ answers?\n+/gm, '')
+    .replace(/^### Answer by \S+ on ([\d-]+)\. Score: (-?\d+)(?: \| (Accepted) answer)?/gm, (_, at, score, yes) => `#### Answer (${at}, score ${score}${yes ? ', accepted' : ''})`), policy.maxChars);
+  if (!Number.isSafeInteger(issue) || !(row.AnswerCount > 0) || text.length < policy.minChars) return null;
+  return { id: `t${issue}`, issue, repo, kind: 'issue', at: row.CreationDate, by: 'user', state: 'answered', title: trimText(row.Title, 200), text };
 }
 
 /**
@@ -320,17 +343,33 @@ export const paperRound = (state, get, { now = () => Date.now(), policy = PAPER_
 }, state, get, { now, policy });
 
 /**
- * One round of reading: GitHub's while it gives any, else a page of questions, else one of papers.
- * Their places are state.questions and state.papers.
+ * A page of whole discussions. The collection does not change: before is the number of the next row. A page holds the rows from that one on
+ * without a gap, in any order, and may hold older ones. Without rows, with others, or with twenty and more of which none can be read it is none.
  */
-export async function feedMore(state, get, { getQuestions = stackGet(), getPapers = arxivGet(), ...opts } = {}) {
-  const { questions, papers, ...trackers } = state ?? {}; const clock = opts.now ? { now: opts.now } : {};
+export const threadRound = (state, get, { now = () => Date.now(), policy = THREAD_POLICY } = {}) => siteRound({
+  name: 'Hugging Face', places: THREADS,
+  url: ({ repo }, before = 0) => `${ROWS}${repo}&offset=${before}&length=${policy.page}`,
+  read: (body, repo, { before = 0 }) => {
+    const rows = (Array.isArray(body?.rows) ? body.rows : []).filter((x) => x?.row_idx >= before);
+    const next = before + new Set(rows.map((x) => x.row_idx)).size; const left = body?.num_rows_total - next; const items = rows.map((x) => toThread(x.row, repo)).filter(Boolean);
+    return rows.length && rows.every((x) => x.row_idx < next) && (items.length || rows.length < 20) && left >= 0 ? { items, before: next, done: left === 0, left } : null;
+  }
+}, state, get, { now, policy });
+
+/**
+ * One round of reading: GitHub's while it gives any, else a page of questions, else one of papers, else one of discussions.
+ * Their places are state.questions, state.papers and state.threads.
+ */
+export async function feedMore(state, get, { getQuestions = stackGet(), getPapers = arxivGet(), getThreads = threadGet(), ...opts } = {}) {
+  const { questions, papers, threads, ...trackers } = state ?? {}; const clock = opts.now ? { now: opts.now } : {};
   const r = await feedAll(trackers, get, opts).catch((err) => ({ items: [], state: trackers, why: `GitHub: ${failed(err).status}` }));
-  if (r.items.length) return { ...r, state: { ...r.state, questions, papers }, why: r.why.startsWith('round done') ? r.why : `round done, then ${r.why}` };
+  if (r.items.length) return { ...r, state: { ...r.state, questions, papers, threads }, why: r.why.startsWith('round done') ? r.why : `round done, then ${r.why}` };
   const q = await questionRound(questions, getQuestions, clock);
-  if (q.items.length) return { ...q, state: { ...r.state, questions: q.state, papers } };
+  if (q.items.length) return { ...q, state: { ...r.state, questions: q.state, papers, threads } };
   const p = await paperRound(papers, getPapers, clock);
-  return { items: p.items, state: { ...r.state, questions: q.state, papers: p.state }, why: p.items.length ? p.why : [r.why, q.why, p.why].join('; ') };
+  if (p.items.length) return { ...p, state: { ...r.state, questions: q.state, papers: p.state, threads } };
+  const t = await threadRound(threads, getThreads, clock);
+  return { items: t.items, state: { ...r.state, questions: q.state, papers: p.state, threads: t.state }, why: t.items.length ? t.why : [r.why, q.why, p.why, t.why].join('; ') };
 }
 
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -350,6 +389,7 @@ const pageGet = (allowed, what, { pauseMs = 0, waitMs = 30_000, tries = 1, again
 };
 export const stackGet = pageGet((url) => url.startsWith(STACK), 'the Stack Exchange API');
 export const arxivGet = pageGet((url) => url.startsWith(ARXIV), "arXiv's interface for programs", { ...PAPER_POLICY, accept: 'application/atom+xml', parse: String });
+export const threadGet = pageGet((url) => url.startsWith(ROWS), 'the open collection of discussions', THREAD_POLICY);
 
 /** The GitHub API over fetch, without any account. */
 export function githubGet(fetchImpl = (...a) => globalThis.fetch(...a)) {

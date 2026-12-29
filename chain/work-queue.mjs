@@ -1,6 +1,6 @@
 /**
  * What our paid turns read. Every turn gets text nobody here has read yet, once: issues and comments
- * of public trackers, questions and answers of public help sites, abstracts of papers
+ * of public trackers, questions and answers of public help sites, abstracts of papers, discussions
  * (issue-feed.mjs). The answers are notes our own checks search when a session fails. When nothing unread is left there is no job, and a
  * session simply has fewer turns: never pad a turn and never send the same text twice.
  *
@@ -44,8 +44,10 @@ export function estTokens(text) {
 /** A text in a question, with its heading. */
 const textTokens = (item) => estTokens(item.text) + 40;
 
-/** What the texts of a source are called: a help site's, arXiv's, or null for an issue tracker's. */
-const words = (repo) => (/^(?:substrate\.stackexchange|stackoverflow)\.com\b/.test(String(repo)) ? { of: 'public questions and answers of', all: 'questions', first: 'Question', next: 'Answer to question' }
+/** What the texts of a source are called: a help site's (its answers after it, or all in one text), arXiv's, or null for an issue tracker's. */
+const HELPERS = { of: 'public questions and answers of', all: 'questions', first: 'Question' };
+const words = (repo) => (/^(?:substrate\.stackexchange|stackoverflow)\.com\b/.test(String(repo)) ? { ...HELPERS, next: 'Answer to question' }
+  : /^(?:[a-z]+\.stackexchange|serverfault|superuser|askubuntu)\.com\b/.test(String(repo)) ? HELPERS
   : /^arxiv\.org\b/.test(String(repo)) ? { all: 'papers', first: 'Paper' } : null);
 const head = (x, title) => (words(x.repo) ? (x.kind === 'issue'
   ? `### ${words(x.repo).first} ${x.issue} (${String(x.at).slice(0, 10)}, ${x.state}): ${x.title ?? ''}`
@@ -192,7 +194,8 @@ export function workQueue(dir, { store = dir, policy = WORK_POLICY, log = () => 
       if (!items.length) return 0;
       if (store === dir) {
         const titles = readJson('titles.json', {});
-        for (const x of items) if (x.kind === 'issue' && x.title && !/^arxiv\.org\b/.test(x.repo)) titles[titleKey(x)] = x.title; // nothing follows a paper that would name it
+        // Nothing follows a paper or a whole discussion that would name it, and every turn reads this file.
+        for (const x of items) if (x.kind === 'issue' && x.title && (!words(x.repo) || words(x.repo).next)) titles[titleKey(x)] = x.title;
         writeJson('titles.json', titles);
       }
       const s = state();
