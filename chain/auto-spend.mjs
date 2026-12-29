@@ -302,7 +302,7 @@ try {
   // and the session that has no first answer yet.
   const doing = new Map();
   const beside = (a, what) => [...doing].some(([b, now]) => b !== a && now === what);
-  let opening = null;
+  let opening = null; let begun = 0; // begun: how many sessions this run has started
   /** May agent a look again in ms (a grant came, a pause is over)? Yes while the other one's session leaves time for one beside it; at once when that one ends. */
   const stay = async (a, ms) => {
     doing.set(a, 'resting');
@@ -325,7 +325,7 @@ try {
     const later = async (ms) => { if (!check && await stay(a, ms)) queue.unshift(a); };
     const least = beside(a, 'session') ? BESIDE_LEAST_MS : SESSION_KILL_MS - START_MS;
     if (!check && runLeft() < least) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, another session needs ${Math.round(least / 60_000)}; the next run goes on`); continue; }
-    const now = await read(a);
+    const begunThen = begun; const now = await read(a);
     free[a] = now.bal;
     if (escrowMilli(free[a]) === null) { tell(a, `free ${flop(free[a])} FLOP, below ${Number(SPEND_POLICY.minEscrowMilli) / 1000} escrow + 0.3 reserve; nothing to spend`); await later(LOOK_AGAIN_MS); continue; }
     const j = journal();
@@ -530,13 +530,15 @@ try {
     // A session costs the same whatever it reads. An overdue grant needs its settle, texts or not.
     if (lying < need / 3 && !due.overdue) { console.log(`${a}: too little unread text for a session of ${Math.round(load.tokens / 1000)}k tokens; more comes in by the hour; nothing signed`); await later(LOOK_AGAIN_MS); continue; }
     if (opening) { console.log(`${a}: looks again once the session beside it has its first answer`); await opening.answered; queue.unshift(a); continue; }
+    // Its texts took so long that the other one opened and got its answer meanwhile: the places it chose may be gone.
+    if (begun !== begunThen) { console.log(`${a}: another session began meanwhile; it looks again`); queue.unshift(a); continue; }
     // The looks and the fetch took their time: what is left must still be worth an open.
     if (windowSeconds() < SHORTEST_SESSION_S || runLeft() < least - 10 * 60_000) { console.log(`${a}: ${Math.round((Date.now() - RUN_STARTED) / 60_000)} min into this run, too little left for a session; the next run goes on`); continue; }
     holdLock();
     const route = pick.via === 'offer' ? ['--via', 'offer', '--indexer', TM_OFFERS.replace(/\/api\/session-offers$/, '')] : ['--via', 'force', '--lifetime', String(load.window)];
     const began = Date.now(); const limitMs = sessionLimitMs();
     const mine = {}; mine.answered = new Promise((ok) => { mine.end = () => { if (opening === mine) opening = null; ok(); }; });
-    const late = setTimeout(mine.end, OPENING_MS); opening = mine; doing.set(a, 'session');
+    const late = setTimeout(mine.end, OPENING_MS); opening = mine; begun++; doing.set(a, 'session');
     const r = await runBeside([
       'direct-session.mjs', '--agent', a, '--miner', pick.miner, '--endpoint', pick.endpoint, '--model', pick.model,
       ...route, '--escrow-milli', String(sent), '--scored', '--max-tokens', String(sessionTokens(pick.maxTokens)),

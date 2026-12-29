@@ -283,6 +283,24 @@ export function fundedGrants(jsonl) {
 }
 
 /**
+ * The paid settles of an agent that count for its next refill: those whose channel was OPENED after the last grant, too. 2026-12-29: Scout
+ * had settled 32.26 FLOP since its grant of 12-28 09:13:48, 10.018 of them in a channel opened at 08:15, and got 44, twice the other 22.24
+ * (network#4602 has two more). rows: the journal; since: ms of the grant. A channel's opening is the start row before the first row that
+ * names it; a row without one counts by its own time.
+ */
+export function spentSince(rows, agent, since) {
+  const opened = new Map(); let start = null; const out = [];
+  for (const e of rows) {
+    if (e?.agent !== agent) continue;
+    if (e.event === 'start') { start = Date.parse(e.at); continue; }
+    if (e.channelId && !opened.has(e.channelId)) { opened.set(e.channelId, start ?? Date.parse(e.at)); start = null; }
+    // minerPaid null = a forced settlement still in its challenge window
+    if (e.event === 'settled' && e.minerPaid !== null && Date.parse(e.at) > since && (e.channelId ? opened.get(e.channelId) : Date.parse(e.at)) > since) out.push(e);
+  }
+  return out;
+}
+
+/**
  * May this wallet ask again although its last grant is less than 24 h old? Until 2026-12-26 it never
  * did: Scout stood at 10 to 18 FLOP a day for ten days, while other wallets drew four refills a day.
  * Yes when the refill due (rules.times x the escrow settled since the last grant) is worth one of
@@ -301,14 +319,15 @@ export function earlyRefill({ log, sessions, agent, rules, now = Date.now(), wor
   const day = all.filter((g) => now - Date.parse(g.at) < 24 * 3600_000);
   const mine = day.filter((g) => g.agent === agent);
   if (mine.some((g) => g.amount === null)) return no('the amount of a grant is not known');
-  let settled = 0; let paid = 0; let free = null;
+  let settled = 0; let paid = 0; let free = null; const rows = [];
   for (const line of String(sessions ?? '').split(/\r?\n/)) {
     if (!line.trim()) continue;
     let e; try { e = JSON.parse(line); } catch { continue; }
+    rows.push(e);
     if (e.agent !== agent || !(Date.parse(e.at) > Date.parse(last.at))) continue;
     if (e.freeAfter != null && Number.isFinite(Number(e.freeAfter))) free = Number(e.freeAfter) / 1e18;
-    // minerPaid null = a forced settlement still in its challenge window
-    if (e.event !== 'settled' || e.minerPaid === null) continue;
+  }
+  for (const e of spentSince(rows, agent, Date.parse(last.at))) {
     const m = Number(e.minerPaid ?? 0) / 1e18;
     settled += Number(e.maxFlop ?? 0) / 1e18 || m / 0.85; paid += m;
   }

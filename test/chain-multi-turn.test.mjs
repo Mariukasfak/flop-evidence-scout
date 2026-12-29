@@ -19,8 +19,8 @@ test('nextTurn: a turn starts so far ahead of the allowance at most, and never w
   // Since 2026-12-28 the questions run ahead of it; one the miner refused so early is asked again when it is covered (paced).
   assert.deepEqual(ask({}, {}), { go: true, ahead: 5 }); assert.deepEqual(ask({ paced: true }, {}), { wait: 5 });
   const far = { block: 1010n, aggregateGn: 6_500_000n, channel: { maxDuration: 3600n } }; assert.deepEqual(ask(far, {}), { wait: 1219 - 30 - 10 - 900 }); assert.deepEqual(ask({ ...far, block: 1300n }, {}), { go: true, ahead: 1219 - 30 - 300 });
-  // A miner whose channel holds half of its capacity or more is asked nothing ahead: were that capacity to fall, the work would find no settle.
-  assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 12_999n } }, {}), { wait: 1219 - 30 - 10 }); assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 13_000n } }, {}), ask(far, {}));
+  // A miner whose channel holds more than two thirds of its capacity is asked nothing ahead: were that capacity to fall, the work would find no settle.
+  assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 9_749n } }, {}), { wait: 1219 - 30 - 10 }); assert.deepEqual(ask({ ...far, channel: { maxDuration: 3600n, currentCap: 9_750n } }, {}), ask(far, {}));
   // The allowance has to hold the work by coverBy too, however early it is asked for.
   assert.deepEqual(ask({ coverBy: 1135n }, {}), { go: true, ahead: 5 }); assert.match(ask({ coverBy: 1134n }, {}).stop, /the clock leaves no room/);
   assert.match(ask({ turns: 12 }).stop, /turn limit 12/);
@@ -44,12 +44,12 @@ test('promptGn follows the measured turns and tokensFor is its inverse', () => {
 test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves more of the window for work (2026-12-28)', () => {
   const e53 = { maxTurns: 120, maxDurationBlocks: 3600, places: 28, session_gflops: 62_628, cap_gflops: 292_276, in_progress: 12 }; const at = { blockSeconds: 2, seconds: 7320 };
   const usual = sessionLoad(e53, at); const early = sessionLoad(e53, { ...at, early: true }); const blocks = (l) => Math.round(l.gn / (62_628 * Number(TURN_POLICY.capPct) / 100));
-  assert.deepEqual([usual.turns, usual.closeShare, usual.coverShare, blocks(usual)], [106, 5, 5, 2850]); assert.deepEqual([early.turns, early.closeShare, early.coverShare, blocks(early)], [117, 5, 8, 3120]);
+  assert.deepEqual([usual.turns, usual.closeShare, usual.coverShare, blocks(usual)], [120, 5, 5, 2850]); assert.deepEqual([early.turns, early.closeShare, early.coverShare, blocks(early)], [120, 5, 8, 3120]);
   assert.ok(promptGn(early.firstTokens) + 116 * promptGn(TURN_POLICY.mostTokens) > 1.02 * early.gn, 'the answers paid for suffice'); assert.equal(sessionLoad({ ...e53, maxTurns: 100 }, { ...at, early: true }).turns, 100);
   // Slow blocks: the clock ends it, twelve minutes before the end instead of twenty.
   const slow = { blockSeconds: 2.4, seconds: 7320 }; assert.deepEqual([blocks(sessionLoad(e53, slow)), blocks(sessionLoad(e53, { ...slow, early: true }))], [3050 - 500 - 30, 3050 - 300 - 30]);
   // The miner with 64 places, however many are taken, and one that is not on the list: as before.
-  for (const m of [{ ...e53, places: 64, in_progress: 60 }, { ...e53, places: 64 }, { ...e53, cap_gflops: 125_255 }, { ...e53, places: undefined }, { ...e53, places: null, in_progress: 61 }, null]) assert.deepEqual(sessionLoad(m, { ...at, early: true }), sessionLoad(m, at));
+  for (const m of [{ ...e53, places: 64, in_progress: 60 }, { ...e53, places: 64 }, { ...e53, cap_gflops: 93_941 }, { ...e53, places: undefined }, { ...e53, places: null, in_progress: 61 }, null]) assert.deepEqual(sessionLoad(m, { ...at, early: true }), sessionLoad(m, at)); assert.equal(sessionLoad({ ...e53, cap_gflops: 93_942 }, { ...at, early: true }).coverShare, 8, 'two thirds of its capacity');
   assert.deepEqual(sharesOf(), { ...TURN_POLICY, coverShare: 5n }); assert.deepEqual(sharesOf(4, 4), { ...TURN_POLICY, closeShare: 4n, coverShare: 4n }); assert.deepEqual(sharesOf(4), sharesOf(4, 4)); assert.deepEqual(sharesOf(5, 8), { ...TURN_POLICY, coverShare: 8n, coverMs: TURN_POLICY.earlyMs });
   // The allowance holds the work by block 3,150 of 3,600 then; the last question is still asked by 2,850, and where nothing is answered ahead a fifth is kept.
   const c = channel({ openedAt: 1000n, authoredOpenedAt: 1000n, maxDuration: 3600n, snapshotCap: 100_000n, currentCap: 400_000n, escrow: 10n ** 21n }); const rate = 99_000n;
@@ -57,8 +57,20 @@ test('sessionLoad, sharesOf: what the miner proves ahead of the allowance leaves
   assert.ok(ask(2500n, 2880n, sharesOf(5, 5)).go); assert.match(ask(2500n, 2881n, sharesOf(5, 5)).stop, /the window/); assert.ok(ask(2500n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2500n, 3151n, sharesOf(5, 8)).stop, /the window/);
   assert.ok(ask(2850n, 3150n, sharesOf(5, 8)).go); assert.match(ask(2851n, 3150n, sharesOf(5, 8)).stop, /the window/); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), { paced: true }).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), { paced: true }).stop, /the window/);
   const room = (policy, paced) => roomLeft({ channel: c, aggregateGn: 0n, paced }, policy); assert.deepEqual([room(sharesOf(5, 5)), room(sharesOf(5, 8)), room(sharesOf(5, 8), true)], [2880, 3150, 2880].map((n) => 99_000 * n));
-  // A miner whose channel holds more than half of its capacity is asked nothing ahead, so a fifth is kept there too.
-  const full = (o) => ({ channel: { ...c, currentCap: 199_999n }, ...o }); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), full()).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), full()).stop, /the window/); assert.equal(roomLeft(full({ aggregateGn: 0n }), sharesOf(5, 8)), 99_000 * 2880);
+  // A miner whose channel holds more than two thirds of its capacity is asked nothing ahead, so a fifth is kept there too.
+  const full = (o) => ({ channel: { ...c, currentCap: 149_999n }, ...o }); assert.ok(ask(2800n, 2880n, sharesOf(5, 8), full()).wait > 0); assert.match(ask(2800n, 2881n, sharesOf(5, 8), full()).stop, /the window/); assert.equal(roomLeft(full({ aggregateGn: 0n }), sharesOf(5, 8)), 99_000 * 2880);
+});
+
+test('sessionLoad: one session settles no more than it can read for (2026-12-28)', () => {
+  const gn = (session_gflops, cap_gflops, blockSeconds = 2) => sessionLoad({ maxTurns: 240, maxDurationBlocks: 1800, places: 12, in_progress: 5, session_gflops, cap_gflops }, { blockSeconds, seconds: 7320 }).gn; const usable = 1800 - 360 - 30;
+  // edge-29 gives 132,085 G_n a second, a quarter of it to one session: 66,042 in a block of two seconds. Five of its places settle less, six more; in slower blocks six fit.
+  assert.equal(gn(5 * 13_208, 132_085), Math.round(5 * 13_208 * 0.99 * usable)); assert.equal(gn(6 * 13_208, 132_085), Math.round(132_085 / 4 * 2 * usable)); assert.equal(gn(6 * 13_208, 132_085, 2.4), Math.round(6 * 13_208 * 0.99 * usable));
+  // Settled early: more blocks for the allowance, none for the reading. Nothing known of the miner's speed and no time left: nothing, not NaN.
+  const row = { maxTurns: 240, maxDurationBlocks: 3600, places: 12, in_progress: 5, cap_gflops: 132_085 }; const both = (n) => [false, true].map((early) => sessionLoad({ ...row, session_gflops: n * 13_208 }, { blockSeconds: 1.8, seconds: 7320, early }).gn);
+  const [slow, slowEarly] = both(8); assert.equal(slowEarly, slow); const [few, fewEarly] = both(2); assert.ok(fewEarly > 1.05 * few);
+  assert.equal(sessionLoad({ maxTurns: 5, maxDurationBlocks: 30 }, { blockSeconds: 2 }).gn, 0);
+  // edge-58 has fifteen times as much, and no session read more than 101,000 a second there.
+  assert.equal(gn(7 * 31_702, 2_028_936), 100_000 * 2 * usable); assert.equal(gn(4 * 31_702, 2_028_936), Math.round(4 * 31_702 * 0.99 * usable));
 });
 
 test('paceOf: the middle one of the last nine stretches of blocks (2026-12-28)', () => {
@@ -246,11 +258,21 @@ test('runExtraTurns: a turn the miner refused or did not finish is asked again, 
   for (const m of words) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n === 3) throw new Error(m); } }); assert.equal(r.ended, 'turn limit 10', m); assert.deepEqual([r.strikes, waits(r)], [[false], 1], m); assert.ok(full(r).every(Boolean), `${m}: ${r.asked}`); }
   // Refused when it is covered too: asked for ten minutes more, at the third time with other texts. What is no refusal of a question ends the session at once.
   const never = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error('https://edge/session/turn → 402 not covered'); } }); assert.match(never.ended, /^turn 3 failed: .*402/); assert.ok(never.strikes.length > 8); assert.deepEqual(never.strikes.map((x, i) => x && i).filter(Boolean), [2, 3]); assert.equal(waits(never), 1); assert.ok(never.seconds > 600 && never.seconds < 1000, `${never.seconds}`);
-  for (const [m, waited] of [['https://edge/session/turn → 409 turn index', 1], ['https://edge/session/turn → 409 channel close is in progress', 1], ['https://edge/session/ack → 401 unauthorized', 0], ['turn 5 timed out after 255000ms', 0], ['receipt signature invalid', 0]]) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), waited, m); assert.equal(r.strikes.length > 2, /close is in progress/.test(m), m); }
+  for (const [m, waited] of [['https://edge/session/turn → 409 turn index', 1], ['https://edge/session/turn → 409 channel close is in progress', 1], ['https://edge/session/ack → 401 unauthorized', 0], ['receipt signature invalid', 0]]) { const r = await turnsAt(() => 16, { ...early, fail: (_t, n) => { if (n > 2) throw new Error(m); } }); assert.match(r.ended, /^turn 3 failed/, m); assert.equal(waits(r), waited, m); assert.equal(r.strikes.length > 2, /close is in progress/.test(m), m); }
   const dead = await turnsAt(() => 5, { fail: late }); assert.match(dead.ended, /^turn 1 failed: .*deadline exceeded/); assert.equal(dead.strikes.length, TURN_POLICY.turnFaults + 1);
   // Anything else ends the session at once: our own limit, a receipt that does not check, a counted turn.
-  for (const text of ['turn 5 timed out after 255000ms', 'receipt signature invalid', 'https://edge/session/turn → 409 turn index', 'https://edge/session/ack → 401 unauthorized', 'turn tariff exceeds escrow']) assert.equal(turnFault(new Error(text)), null, text);
-  for (const [text, fault] of [['miner turn failed: inference backend busy', 'slow'], ['https://edge/session/turn → 500 {"error":"Error: Inference (openai) error 500"}', 'slow'], ['https://edge/session/turn → 504 gateway time-out', 'slow'], ['https://edge/session/turn → 503 miner session port unavailable', 'away'], ['https://edge/session/turn → 502 <html>', 'away'], ['fetch failed', 'away'], ['terminated', 'away'], ['the session was terminated by the miner', null], ['https://edge/session/turn → 429 slow down', 'refused'], ['https://edge/session/turn → 404 unknown channel', 'refused'], ['https://edge/session/turn → 413 too large', 'size']]) assert.equal(turnFault(new Error(text)), fault, text);
+  for (const text of ['receipt signature invalid', 'https://edge/session/turn → 409 turn index', 'https://edge/session/ack → 401 unauthorized', 'turn tariff exceeds escrow']) assert.equal(turnFault(new Error(text)), null, text);
+  for (const [text, fault] of [['turn 13 timed out after 255017ms', 'slow'], ['connection to the node timed out after 30s', null], ['miner turn failed: inference backend busy', 'slow'], ['https://edge/session/turn → 500 {"error":"Error: Inference (openai) error 500"}', 'slow'], ['https://edge/session/turn → 504 gateway time-out', 'slow'], ['https://edge/session/turn → 503 miner session port unavailable', 'away'], ['https://edge/session/turn → 502 <html>', 'away'], ['fetch failed', 'away'], ['terminated', 'away'], ['the session was terminated by the miner', null], ['https://edge/session/turn → 429 slow down', 'refused'], ['https://edge/session/turn → 404 unknown channel', 'refused'], ['https://edge/session/turn → 413 too large', 'size']]) assert.equal(turnFault(new Error(text)), fault, text);
+});
+
+test('runExtraTurns: one answer that stays away for 255 s costs that time, not the session (gc-49, 2026-12-28)', async () => {
+  const gone = () => { throw new Error('turn 13 timed out after 255017ms'); }; const long = { turns: 40, chan: { snapshotCap: 400_000n, currentCap: 1_600_000n } };
+  const once = await turnsAt((_t, n) => (n === 12 ? 255 : 16), { ...long, fail: (_t, n) => { if (n === 12) gone(); } }); assert.equal(once.ended, 'turn limit 40');
+  // Four in a row and it is over, as with the miner's own deadline.
+  const four = await turnsAt((_t, n) => (n > 11 ? 255 : 16), { ...long, fail: (_t, n) => { if (n > 11) gone(); } }); assert.match(four.ended, /^turn 12 failed: .*timed out after 255017ms/); assert.equal(four.strikes.length, TURN_POLICY.turnFaults + 1);
+  // Also while the questions run ahead of the allowance, where the second one turns the lead off.
+  const ahead = await turnsAt((_t, n) => (n > 11 ? 255 : 16), { turns: 40, chan: { snapshotCap: 60_000n, currentCap: 240_000n }, fail: (_t, n) => { if (n > 11) gone(); } });
+  assert.ok(ahead.lines.some((l) => /from here on each waits for it/.test(l)), ahead.lines.join('\n')); assert.equal(ahead.strikes.length, TURN_POLICY.turnFaults + 1);
 });
 
 test('only refusals and lost answers are sent again', () => {
@@ -650,7 +672,8 @@ test('a session on the SDK itself: one place at edge-58 for the whole 3,600 bloc
 test('a session on the SDK itself: a turn the miner served but we never saw is left out, the rest settles in time', { skip: !SDK && 'chain/node_modules is not installed' }, async () => {
   // deliverClose checks that the miner still holds our acknowledgement for exactly what is claimed.
   const s = await rehearse({ lostAnswer: 8 });
-  assert.match(s.ended, /^turn 8 failed: .*timed out/);
+  // The question is asked once more; this miner has counted it and refuses the next one, so what was verified before is settled.
+  assert.match(s.ended, /^turn 8 failed: /); assert.ok(s.log.some((l) => /^turn 8 failed: .*timed out.*asked again/.test(l)));
   assert.equal(s.live.turnsVerified(), 8); assert.equal(s.r.settlement.aggregateGn, s.live.aggregateGn()); assert.ok(s.blocks < 1200);
 });
 

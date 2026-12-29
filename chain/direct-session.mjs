@@ -75,7 +75,7 @@ const promptFile = opt('prompt-file');
 const sessionLog = path.join(DATA, 'data/local', `session-${agent}.log`);
 const say = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); try { fs.appendFileSync(sessionLog, `${l}\n`); } catch { /* only for looking */ } };
 const maxTurns = Number(opt('max-turns', '1'));
-if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.earlyTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.earlyTurns}`); process.exit(1); }
+if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
 const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 39_000) { console.log(`--${name} must be 1000..39000`); process.exit(1); } return n; };
 const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
 const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);

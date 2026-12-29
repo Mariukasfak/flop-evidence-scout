@@ -156,6 +156,24 @@ test('earlyRefill: a spent grant is asked for again the same day, inside the lim
   assert.equal(at('2026-12-25T08:00:00Z', { log: log.replace('"amount\\":18,', '') }).ok, false, 'an unknown amount could be the whole 100');
 });
 
+test('spentSince: a channel opened before the grant does not count for the next one (Scout, 44 FLOP on 2026-12-29)', async () => {
+  const { spentSince, earlyRefill, refillRules } = await import('../chain/faucet-lib.mjs'); const FL = (x) => String(Math.round(x * 1000)) + '0'.repeat(15);
+  const start = (at, x) => ({ at, agent: 'scout', event: 'start', maxFlop: FL(x) }); const end = (at, x, channelId, o = {}) => ({ at, agent: 'scout', event: 'settled', maxFlop: FL(x), minerPaid: FL(x * 0.85), channelId, freeAfter: FL(1.6), ...o });
+  const rows = [start('2026-12-28T08:15:00Z', 10.018), { ...start('2026-12-28T08:20:00Z', 7), agent: 'scribe' }, end('2026-12-28T10:00:00Z', 10.018, '0xa'),
+    start('2026-12-28T10:05:00Z', 8), end('2026-12-28T12:20:00Z', 8, '0xb', { event: 'failed' }), start('2026-12-28T12:30:00Z', 7.96), end('2026-12-28T14:00:00Z', 7.96, '0xc'), start('2026-12-28T14:05:00Z', 12), end('2026-12-28T15:58:00Z', 12, '0xd'),
+    // Killed, and settled after all while the next one was already running.
+    start('2026-12-28T17:54:00Z', 2.284), end('2026-12-28T19:59:00Z', 2.284, '0xe', { event: 'failed' }), start('2026-12-28T20:05:00Z', 6), end('2026-12-28T20:11:00Z', 2.284, '0xe')];
+  const since = Date.parse('2026-12-28T09:13:48Z'); const sum = (t) => spentSince(rows, 'scout', t).reduce((n, e) => n + Number(e.maxFlop) / 1e18, 0);
+  assert.equal(Math.floor(2 * sum(since)), 44); assert.equal(Math.floor(2 * sum(Date.parse('2026-12-28T08:00:00Z'))), 64);
+  assert.deepEqual(spentSince(rows, 'scout', Date.parse('2026-12-28T18:00:00Z')), [], '0xe was opened before that'); assert.deepEqual(spentSince([], 'scout', since), []);
+  assert.equal(spentSince([end('2026-12-28T10:00:00Z', 5, '0xf')], 'scout', since).length, 1, 'no start on record: its own time'); assert.equal(spentSince([end('2026-12-28T10:00:00Z', 5, '0xf', { minerPaid: null })], 'scout', since).length, 0);
+  const ask = earlyRefill({ log: paidRow('2026-12-28T09:13:48Z', 'scout', 28), sessions: rows.map((r) => JSON.stringify(r)).join('\n'), agent: 'scout', rules: refillRules(LIMITS), now: Date.parse('2026-12-28T21:00:00Z') });
+  assert.deepEqual([ask.ok, ask.pays], [true, 44]); const only = earlyRefill({ log: paidRow('2026-12-28T09:13:48Z', 'scout', 28), sessions: rows.slice(0, 3).map((r) => JSON.stringify(r)).join('\n'), agent: 'scout', rules: refillRules(LIMITS), now: Date.parse('2026-12-28T21:00:00Z') });
+  assert.equal(only.ok, false, 'asked then, the faucet says agent_spend_missing'); assert.match(only.why, /nothing settled/);
+  const { grantOverdue, grantSoon } = await import('../chain/spend-lib.mjs'); const state = { scout: { result: 'funded', doneAt: '2026-12-28T09:13:48Z' } };
+  assert.equal(grantOverdue(state, rows.slice(0, 3), 'scout', Date.parse('2026-12-28T11:00:00Z')).unspent, true); assert.equal(grantSoon(state, rows.slice(0, 3), 'scout', Date.parse('2026-12-29T08:00:00Z')), false); assert.equal(grantSoon(state, rows, 'scout', Date.parse('2026-12-29T08:00:00Z')), true);
+});
+
 test('earlyRefill: the 100 FLOP a day and the three places of one address are kept', async () => {
   const { earlyRefill, refillRules } = await import('../chain/faucet-lib.mjs');
   const rules = refillRules(LIMITS);

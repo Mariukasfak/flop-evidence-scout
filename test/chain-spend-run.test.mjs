@@ -19,7 +19,7 @@ const START = Date.parse('2026-12-28T00:00:00Z');
 const BEST = '5DAG35W6WybCbQDUrjTdkPR8KAJBacWQm2ywkWqXfcZMtEdk';
 const POOR = '5FCwis1yFDHgxMAzRZaNxjJVCfV8wDFzwJ4oLrGSzoZWUuD9'; const NEXT = '5GsnKHvLBJsWSyCGQFe8YzFwqTHqGJyqNkW1fd9i6eYJ6fUx';
 // As the operator's list showed edge-58 on 2026-12-27 21:57 UTC, at a twentieth of its speed: a session then reads
-// 60 texts and not a thousand. With 14 places it gives a visit one of them at any time (spend-lib.mjs plainTerms), so nobody waits for more.
+// 60 texts and not a thousand. It sells 60 answers, so a visit gets one place at any time (spend-lib.mjs plainTerms) and nobody waits for more.
 const row = (miner, name, more = {}) => ({ miner, endpoint: `https://${name}.f.tensornet.app`, model: 'qwen/qwen3-14b', ready: true, minEscrowFlop: '19', maxTurns: 20, maxDurationSeconds: 7152, name, operator: 'TensorNet', acceptingNow: true, maxDurationBlocks: 3600,
   cap_gflops: 2028936, session_gflops: 1585, places: 14, in_progress: 11, capacity_free_slots: 3, capacity_fits: true, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 60, maxDurationBlocks: 3600 } }, ...more });
 
@@ -107,7 +107,7 @@ async function spendRun(t, { args = [], journal = [], claims = null, store = 400
   if (!dir) {
     t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
     fs.mkdirSync(path.join(local, 'work'), { recursive: true });
-    for (const f of ['auto-spend.mjs', 'spend-lib.mjs', 'multi-turn.mjs', 'work-queue.mjs']) fs.copyFileSync(path.join(CHAIN, f), path.join(home, f));
+    for (const f of ['auto-spend.mjs', 'spend-lib.mjs', 'faucet-lib.mjs', 'multi-turn.mjs', 'work-queue.mjs']) fs.copyFileSync(path.join(CHAIN, f), path.join(home, f));
     for (const [f, text] of Object.entries({ 'clock.mjs': CLOCK, 'world.mjs': WORLD, 'net.mjs': NET, 'issue-feed.mjs': FEED, 'direct-session.mjs': SESSION, 'channel-timeout.mjs': '', 'settle-reconcile.mjs': '',
       'channel-opened.mjs': "import { event, world } from './world.mjs'; event({ what: 'searched', args: process.argv.slice(2) }); console.log(world.found ?? 'CHANNEL none');\n" })) fs.writeFileSync(path.join(home, f), text);
     const old = (h, e) => ({ at: new Date(START - h * 3600_000).toISOString(), agent: 'scribe', miner: BEST, via: 'force', operator: 'tensormesh', maxFlop: '7000000000000000000', planGn: 5_000_000, ...e });
@@ -154,11 +154,12 @@ test('both agents have FLOP: two long sessions at the same time, each with texts
   assert.ok(y.t < r.of(x.agent, 'settled')[0].t - 60, 'side by side'); assert.ok(r.took > 100);
 });
 
-test('six places of a small edge: up to 100 answers at the listed price, and the second agent finds what the first one left', async (t) => {
-  const hundred = { withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 100, maxDurationBlocks: 3600 } } }; const small = { session_gflops: 400, cap_gflops: 10_000, places: 25, in_progress: 10, ...hundred };
-  const r = await spendRun(t, { grants: rich, store: 900, list: [[0, [row(BEST, 'edge-58', { session_gflops: 1000, ...hundred }), row(NEXT, 'edge-69', { ...small, capacity_free_slots: 15 }), row(POOR, 'edge-53', { ...small, capacity_free_slots: 5 })]], [6, [row(BEST, 'edge-58', { session_gflops: 1000, ...hundred }), row(NEXT, 'edge-69', { ...small, capacity_free_slots: 9 }), row(POOR, 'edge-53', { ...small, capacity_free_slots: 5 })]]] });
-  assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x.miner, y.miner], [NEXT, NEXT], r.out);
-  for (const e of [x, y]) { assert.ok(e.turns >= 60 && e.turns <= 100, `${e.turns} answers`); assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
+test('all free places of a small edge: 24 answers for each at the listed price, and the second agent finds what the first one left', async (t) => {
+  const many = { withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 240, maxDurationBlocks: 3600 } } }; const small = { session_gflops: 800, cap_gflops: 20_000, places: 12, in_progress: 6, ...many };
+  const list = [row(NEXT, 'edge-69', { ...small, capacity_free_slots: 6 }), row(BEST, 'edge-58', { session_gflops: 1000, places: 64, in_progress: 61, ...many }), row(POOR, 'edge-53', { ...small, session_gflops: 750, capacity_free_slots: 5 })];
+  const r = await spendRun(t, { grants: rich, store: 900, list: [[0, list]], lastUntil: 999 });
+  assert.equal(r.code, 0, r.out); const [x, y] = r.events.filter((e) => e.what === 'begin'); assert.deepEqual([x?.miner, x?.turns, y?.miner, y?.turns], [NEXT, 6 * 24, POOR, 5 * 24], r.out);
+  for (const e of [x, y]) { assert.equal(e.escrow, 6000 + 20 * e.turns, 'exactly what the list asks'); assert.equal(e.share, 5); }
   assert.equal(r.of('scout', 'settled').length + r.of('scribe', 'settled').length, 2);
 });
 
@@ -170,14 +171,14 @@ test('two sessions of ours that settled as soon as their work was covered: the n
   assert.match(runs[0].out, /a part in 8 of them for the settle/); assert.ok(runs.every((r) => r.of('scout', 'settled').length === 1));
 });
 
-test('a small balance goes into as many sessions of 60 answers as it holds, not into one of 12 FLOP (2026-12-28)', async (t) => {
-  const list = [[0, [row(NEXT, 'edge-53', { session_gflops: 10_438, cap_gflops: 292_264, places: 28, in_progress: 12, capacity_free_slots: 11, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 120, maxDurationBlocks: 3600 } } })]]];
-  const [two, one] = await Promise.all([[18_131], [10_300, { looks: { hours: {}, since: { scout: 'x', list: 'y' }, seen: { scout: 'z' } } }]].map(([milli, o]) => spendRun(t, { list, store: 1400, grants: { scout: [[0, milli]] }, ...o })));
-  const [x] = two.of('scout', 'begin'); assert.ok(x?.turns >= 60 && x.turns < 70, two.out); assert.equal(x.escrow, 6000 + 20 * x.turns); assert.equal(two.of('scout', 'settled').length, 1);
+test('a small balance goes into as many good sessions as it holds, not into one of 12 FLOP (2026-12-28)', async (t) => {
+  const list = [[0, [row(NEXT, 'edge-29', { session_gflops: 13_208, cap_gflops: 132_085, places: 10, in_progress: 4, capacity_free_slots: 6, withoutSignedOffer: { otherwise: { baseFlop: '6', perAnswerFlop: '0.02', maxTurns: 240, maxDurationBlocks: 3600 } } })]]];
+  const [two, one] = await Promise.all([[19_600], [10_300, { looks: { hours: {}, since: { scout: 'x', list: 'y' }, seen: { scout: 'z' } } }]].map(([milli, o]) => spendRun(t, { list, store: 1400, grants: { scout: [[0, milli]] }, ...o })));
+  const [x] = two.of('scout', 'begin'); assert.ok(x?.turns >= 90 && x.turns < 105, two.out); assert.equal(x.escrow, 6000 + 20 * x.turns); assert.equal(two.of('scout', 'settled').length, 1);
   // The hour is noted with what a whole session brings, whoever looks.
   const noted = Object.values(JSON.parse(fs.readFileSync(path.join(two.home, 'data/local/lane-looks.json'), 'utf8')).hours); assert.ok(noted.length > 0 && noted.every((v) => v > 14e6), `${noted}`);
   // What is left pays for the second one, in the next run.
-  const next = await spendRun(t, { list, store: 1400, grants: { scout: [[0, 18_131]] }, dir: two.home, after: 140 }); const y = next.of('scout', 'begin')[1]; assert.ok(y?.turns >= 60 && y.escrow <= 18_131 - 2 * 790 - x.escrow, next.out);
+  const next = await spendRun(t, { list, store: 1400, grants: { scout: [[0, 19_600]] }, dir: two.home, after: 140 }); const y = next.of('scout', 'begin')[1]; assert.ok(y?.turns >= 90 && y.escrow <= 19_600 - 2 * 790 - x.escrow, next.out);
   // One session: no more answers than the balance holds; and what was noted about the lanes may be damaged.
   const [z] = one.of('scout', 'begin'); assert.ok(z?.turns >= 80 && z.turns < 90 && z.escrow === 6000 + 20 * z.turns, one.out);
 });
