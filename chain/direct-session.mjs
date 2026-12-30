@@ -47,7 +47,7 @@ import { runDirectSession, computeChannel } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
-import { tuneRuntime, closeDelivery, quickSigner } from './session-runtime.mjs';
+import { tuneRuntime, closeDelivery, quickSigner, noRoomWords } from './session-runtime.mjs';
 import { installExtraTurns, runExtraTurns, pauseMs, sharesOf, TURN_POLICY } from './multi-turn.mjs';
 import { workQueue, shelfOf } from './work-queue.mjs';
 import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
@@ -110,7 +110,7 @@ if (milli <= 0n || milli > capMilli) { console.log(`escrow must be 1..${capMilli
 const maxFlop = milli * 10n ** 15n;
 const FEE_RESERVE = 300n * 10n ** 15n;
 // How many blocks a chain call of this session has to get into one, before it is signed again (quickSigner).
-const CALL_LIFE = 8;
+const CALL_LIFE = 12;
 
 const logPath = path.join(DATA, 'data/local/flop-direct-sessions.jsonl');
 // Receipts carry bigint fields (completionTokens and others). 2026-11-23 a settled,
@@ -167,20 +167,25 @@ try {
   // An open the miner has no room for fails on chain and costs its fee all the same, 1.1 FLOP at
   // 100x (2026-12-19 edge-17, 12-20 edge-38: MinerCapacityFullyReserved): so the chain is asked first.
   // Without an offer the miner could not acknowledge it, which costs the same.
-  if (via === 'offer' || TENSORMESH.test(String(endpoint))) {
-    const room = await computeChannel.readMinerCapacity(api, miner).catch(() => null);
-    if (room && !room.fits) throw new Error(`the miner has no room on chain (${room.reason}: ${room.reserved} of ${room.cap} G_n/s reserved, a session takes ${room.rate}). No channel was submitted`);
+  const noRoom = async (waitMs = 10_000) => {
+    if (via !== 'offer' && !TENSORMESH.test(String(endpoint))) return null;
+    // Between two signings ten seconds at the most: an offer in the call runs out meanwhile.
+    const room = await Promise.race([computeChannel.readMinerCapacity(api, miner).catch(() => null), new Promise((r) => setTimeout(r, waitMs, null))]);
+    return room && !room.fits ? `the miner has no room on chain (${room.reason}: ${room.reserved} of ${room.cap} G_n/s reserved, a session takes ${room.rate}). No channel was submitted` : null;
+  };
+  {
+    const full = await noRoom(120_000); if (full) throw new Error(full);
   }
   const options = { api, signer, miner, model, endpoint, maxFlop, maxTokens, via, indexerUrl: INDEXER, prompt, ...feeCap, ...(lifetime ? { maxDurationSeconds: lifetime } : {}) };
   // The SDK exports its session flow but not the runtime it builds for itself, so by file.
   const { createDirectSessionRuntime } = await import(new URL('./node_modules/@flop-labs/sdk/dist/compute-channel/direct-session-chain.js', import.meta.url).href);
   const { notifyMinerClose, signSessionRequest, decodeTextTurnOutput, ChannelSession } = computeChannel;
   const rt = tuneRuntime(await createDirectSessionRuntime(options), {
-    maxTurns, log: say, notTaken: () => quick?.dead ?? null, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
+    maxTurns, log: say, notTaken: () => quick?.dead ?? null, noRoom, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = { ...close, ...blocks }; }
   });
   // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
-  quick = quickSigner(api, signer, { era: 2 * CALL_LIFE, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
+  quick = quickSigner(api, signer, { era: 32, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
   installExtraTurns(ChannelSession, async ({ session: live, chatTurn, request, first, seconds, channelId }) => {
     const id = u8aToHex(channelId);
@@ -231,7 +236,9 @@ try {
 } catch (thrown) {
   // An open that was not included in its short life never will be: no channel, no fee. One that every node refused may still have some of that life left.
   const late = quick?.dead && /open (?:submission )?outcome unknown/.test(thrown.message) && (!quick.dead.refused || await quick.gone());
-  const err = late ? new Error(`the opening was not included before block ${quick.dead.death} and no longer can be. No channel was submitted`) : thrown;
+  // The SDK wraps our own reason not to sign again (tuneRuntime noRoom); auto-spend looks for its words.
+  const full = late ? noRoomWords(thrown) : null;
+  const err = full ? new Error(full) : late ? new Error(`the opening was not included before block ${quick.dead.death} and no longer can be. No channel was submitted`) : thrown;
   exit = 2;
   const after = await free().catch(() => null);
   const channelId = err.channelId ? (typeof err.channelId === 'string' ? err.channelId : u8aToHex(err.channelId)) : null;

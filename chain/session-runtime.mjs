@@ -44,20 +44,32 @@ export const worthResending = (err) => !/→ (400|404|409|413|422)\b/.test(text(
 
 const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString('hex')}`);
 
+/** The words of noRoom (tuneRuntime) in an error the SDK wrapped around them, or null. */
+export function noRoomWords(err) {
+  for (let e = err, i = 0; e && i < 6; e = e.cause, i++) if (/^the miner has no room on chain\b/.test(text(e))) return text(e);
+  return null;
+}
+
 export function tuneRuntime(rt, {
   maxTurns = 1, deliverClose, findOutcome, sleep = sleepMs, now = () => Date.now(), log = () => {},
   pauseMs = 2000, resendMs = 6000, resends = 10, capWaitMs = 8 * 60_000, absentMs = 3 * 60_000,
   redeliverMs = 60_000, redeliverSlowMs = 15_000, redeliverErrorMs = 10_000, earlyMs = 60_000, graceBlocks = 40n, chainFaultMs = 10 * 60_000, onClose = () => {},
-  notTaken = () => null, landTries = 6, offerRoom = 24, offerTries = 8, offerMs = 12_000
+  notTaken = () => null, noRoom = async () => null, landTries = 6, offerRoom = 24, offerTries = 8, offerMs = 12_000
 } = {}) {
   // notTaken: quickSigner's dead, set only when the call was not included and never can be: nothing was
   // paid and there is no second one. until: the last block its content is good for (an offer's expiry);
   // offerRoom: how many blocks after the old life the new one is over.
-  const landed = async (send, until = null) => {
+  // noRoom: why the miner can no longer take an open, or null. The open is signed again for minutes, and meanwhile others
+  // take the place. 2026-12-30 gc-18 and gc-113: ours landed 104 and 16 blocks after the last place was gone, was never
+  // acknowledged, and cost 1.73 FLOP and half an hour each.
+  const landed = async (send, until = null, opens = false) => {
     for (let i = 1; ; i++) {
       try { return await send(); } catch (err) {
         const dead = notTaken();
         if (!dead || i >= landTries || (until !== null && dead.death + offerRoom > Number(until))) throw err;
+        // A call that was refused may still have some of its life left: then nothing can be said about the channel yet.
+        const full = opens && !dead.refused ? await noRoom().catch(() => null) : null;
+        if (full) throw new Error(full);
         log(`no block took our call before ${dead.death}; signed again (${i + 1} of ${landTries})`);
       }
     }
@@ -66,8 +78,8 @@ export function tuneRuntime(rt, {
   // after (spend-lib openedId).
   const named = (r) => { if (r?.channelId) log(`channel ${hex(r.channelId)} is on the chain`); return r; };
   const forceOpen = rt.chain.forceOpen.bind(rt.chain); const offerOpen = rt.chain.openChannelWithOffer?.bind(rt.chain);
-  rt.chain.forceOpen = async (open) => named(await landed(() => forceOpen({ ...open, maxTurns })));
-  if (offerOpen) rt.chain.openChannelWithOffer = async (open) => named(await landed(() => offerOpen(open), open.offer?.expiry ?? 0));
+  rt.chain.forceOpen = async (open) => named(await landed(() => forceOpen({ ...open, maxTurns }), null, true));
+  if (offerOpen) rt.chain.openChannelWithOffer = async (open) => named(await landed(() => offerOpen(open), open.offer?.expiry ?? 0, true));
   for (const call of ['timeout', 'expireForceOpen']) { const send = rt.chain[call]?.bind(rt.chain); if (send) rt.chain[call] = (id) => landed(() => send(id)); }
   rt.chain.forceSettle = async () => { throw new Error('force settle is off (it needs evidence only the miner has, or locks the escrow for 12 days); the escrow comes back after the window'); };
   rt.pause = () => sleep(pauseMs);
@@ -230,8 +242,9 @@ export async function signingBlock(api, { looks = 3, maxLag = 5, back = 0 } = {}
  * life (TOP_TIP), so a shorter one is in sooner and far from the SDK's own limit of two minutes, after
  * which it gives up a channel that did open (2026-12-26 14:22 UTC, 0x61e83b7c, 2.4 FLOP). Meanwhile others
  * take the places that were free when we chose. 2026-12-28 11:20 UTC: of the calls first seen with 5 to 8 blocks to
- * live 123 of 175 got in, with 3 or 4 of them 24 of 56, with one or two none of 11. So a session's call has 8 to live
- * (direct-session): as good a try as with 16, in half of the time. life: how many blocks after the best one it is over; it is
+ * live 123 of 175 got in, with 3 or 4 of them 24 of 56, with one or two none of 11. 2026-12-30: signing and sending eat
+ * three to six blocks, so our calls of 8 blocks had 4 left at the signature; of 110 none got in that had fewer than 4, about
+ * one in four of the others, and an open took up to 24 tries. So a session's call has 12 to live (direct-session). life: how many blocks after the best one it is over; it is
  * signed on an older one then, era before its end, which a node up to era - life blocks behind knows too.
  *
  * The result is the SDK submitter's prepareSigned hook; .dead is set when a call was not included in

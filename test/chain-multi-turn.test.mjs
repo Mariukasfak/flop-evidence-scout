@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nextTurn, runExtraTurns, installExtraTurns, pauseMs, sessionLoad, promptGn, tokensFor, turnFault, roomLeft, closing, sharesOf, paceOf, TURN_POLICY } from '../chain/multi-turn.mjs';
 import { openedId } from '../chain/spend-lib.mjs';
-import { tuneRuntime, refusedEarly, worthResending, closeDelivery } from '../chain/session-runtime.mjs';
+import { tuneRuntime, refusedEarly, worthResending, closeDelivery, noRoomWords } from '../chain/session-runtime.mjs';
 import { workQueue, estTokens } from '../chain/work-queue.mjs';
 
 const channel = (o = {}) => ({ state: 'Open', snapshotCap: 6500n, currentCap: 26_000n, pricePerGn: 0n, escrow: 10n ** 18n, authoredOpenedAt: 1000n, openedAt: 1003n, maxDuration: 1200n, ...o });
@@ -392,6 +392,24 @@ test('a call of ours that no block took is signed again, an offer only while it 
   assert.deepEqual(await run('forceOpen', Array(9).fill('dead'), {}), ['outcome unconfirmed (dead)', 6]);
   assert.deepEqual(await run('forceOpen', ['lost', null], {}), ['outcome unconfirmed (lost)', 1], 'it may still land: never a second one');
   assert.deepEqual(await run('forceOpen', ['dead', 'lost', null], {}), ['outcome unconfirmed (lost)', 2]);
+  // 2026-12-30: others took the last place while our open was signed again; what lands then is never acknowledged. Refunds need no place.
+  {
+    const gone = 'the miner has no room on chain (x). No channel was submitted';
+    const tried = async (call, { rooms, refused = false, arg = {} }) => {
+      let dead = null; let sent = 0; let asked = 0;
+      const send = async () => { sent++; dead = { death: 100, refused }; throw new Error('outcome unconfirmed (dead)'); };
+      const rt = tuneRuntime(plainRuntime({ chain: { forceOpen: send, openChannelWithOffer: send, forceSettle: send, timeout: send, expireForceOpen: send } }), { notTaken: () => dead, noRoom: async () => { asked++; const r = rooms[Math.min(asked, rooms.length) - 1]; if (r instanceof Error) throw r; return r; }, landTries: 4 });
+      return [await rt.chain[call](arg).then(() => 'landed', (e) => e.message), sent, asked];
+    };
+    assert.deepEqual(await tried('forceOpen', { rooms: [null, gone] }), [gone, 2, 2]);
+    // As the SDK hands it on; auto-spend waits for another lane when it reads these words.
+    assert.equal(noRoomWords(new Error('force open submission outcome unknown', { cause: new Error('x', { cause: new Error(gone) }) })), gone);
+    assert.equal(noRoomWords(new Error('force open submission outcome unknown', { cause: new Error('dead') })), null);
+    assert.deepEqual(await tried('openChannelWithOffer', { rooms: [gone], arg: { offer: { expiry: 900n } } }), [gone, 1, 1]);
+    assert.deepEqual(await tried('forceOpen', { rooms: [new Error('no answer')] }), ['outcome unconfirmed (dead)', 4, 3], 'a look that fails stops nothing');
+    assert.deepEqual(await tried('forceOpen', { rooms: [gone], refused: true }), ['outcome unconfirmed (dead)', 4, 0], 'a refused call may still be alive: "no channel" cannot be said');
+    assert.deepEqual(await tried('timeout', { rooms: [gone], arg: id }), ['outcome unconfirmed (dead)', 4, 0]);
+  }
   for (const call of ['timeout', 'expireForceOpen']) assert.deepEqual(await run(call, ['dead', null], id), ['landed', 2]);
   // The offer ends at block 150: the first life was over at 120, a second fits (144), a third (164) does not.
   assert.deepEqual(await run('openChannelWithOffer', ['dead', null], { offer: { expiry: 150n } }), ['landed', 2]); assert.equal(openedId(lines.at(-1)), id);
