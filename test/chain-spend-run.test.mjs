@@ -55,7 +55,7 @@ export const connect = async () => { let known = false; return { api: { query: {
   transactionPayment: { nextFeeMultiplier: async () => (!known && during(world.calmSilent) ? new Promise(() => {}) : { toBigInt: () => BigInt(fees()) * 10n ** 18n }) } },
   rpc: { chain: { getHeader: async () => head, getBlockHash: async () => 'then' } }, at: async (h) => ({ query: { timestamp: { now: async () => ({ toNumber: () => (h === 'now' ? 525_000 : 0) }) } } }), disconnect: async () => {} } }; };
 // world.badGateway: the list's server answers, but not with a list.
-export const getJson = async (url) => { if (!url.endsWith('/api/miners')) return { status: 404, body: { error: 'not in this test' } }; if (during(world.badGateway)) { event({ what: 'bad gateway' }); return { status: 502, body: { error: 'bad gateway' } }; } return { status: 200, body: { data: list() } }; };\n`;
+export const getJson = async (url) => { if (url.endsWith('/limits')) return { status: 200, body: world.limits ?? { faucet: { agent: { rolling24HourCapFlop: 10000 } } } }; if (!url.endsWith('/api/miners')) return { status: 404, body: { error: 'not in this test' } }; if (during(world.badGateway)) { event({ what: 'bad gateway' }); return { status: 502, body: { error: 'bad gateway' } }; } return { status: 200, body: { data: list() } }; };\n`;
 const FEED = `import { world, event, minute } from './world.mjs';
 // Each page holds texts nobody gave out before and takes world.page minutes; so many pages an hour. world.slowFrom: from that minute on it takes 20.
 export const githubGet = () => null;

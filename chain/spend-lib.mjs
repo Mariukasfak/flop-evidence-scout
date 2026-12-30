@@ -45,7 +45,11 @@ export const SPEND_POLICY = Object.freeze({
   // than its open fee; a session of at least twice the open still grows the next refill
   // (2 x escrow > escrow + open).
   sessionFeeRatio: 2n,
-  refillCapMilli: 100_000n,  // faucet /limits rolling24HourCapFlop
+  refillCapMilli: 100_000n,  // faucet /limits rolling24HourCapFlop, when the page does not answer (refillCap)
+  // The refill we work towards while the faucet's cap allows more: two days of sessions, because a claim waits a day
+  // or longer for its turn. 2026-12-30: the cap went from 100 to 10,000 FLOP overnight; the sessions themselves settle
+  // enough for this, so nothing is added to them for a refill nobody could use.
+  refillAimMilli: 200_000n,
   refillMultiplier: 2n,      // faucet /limits refillSpendMultiplier
   sessionLossPct: 220n,      // a settled session's overhead in % of its open fee: the open plus half a failure (~2.2 FLOP at 100x)
   // What it really was from 2026-12-24 to 26, for the plan of a day (growthPolicy): 16 sessions at 100x
@@ -425,9 +429,20 @@ export function sessionEscrow(escrow, minMilli = 0n, policy = SPEND_POLICY, open
 }
 
 /**
+ * The largest refill worth working for (milli): the faucet's cap of the moment (it was 1000, 100 and 10,000 FLOP within
+ * three weeks), at most refillAimMilli. limits: the body of /limits; without a cap in it the policy's own figure.
+ */
+export function refillCap(limits, policy = SPEND_POLICY) {
+  const cap = Number(limits?.faucet?.agent?.rolling24HourCapFlop);
+  if (!Number.isFinite(cap) || cap < 1) return policy.refillCapMilli;
+  const milli = BigInt(Math.floor(cap)) * 1000n;
+  return milli < policy.refillAimMilli ? milli : policy.refillAimMilli;
+}
+
+/**
  * How large should this agent's next session be, so that its FLOP settle the most G_n over the days?
  * The refill pays refillMultiplier x the escrow settled since the last grant, at least 10 and at
- * most 100 FLOP in 24 h. Grants 2026-12-13..21 against the escrow settled before them: 12 -> 24,
+ * most the faucet's cap in 24 h (refillCap). Grants 2026-12-13..21 against the escrow settled before them: 12 -> 24,
  * 5.75 -> 11, 10.9 -> 21, 26.2 -> 52, 36.9 -> 77, 46.8 -> 90. G_n does not follow the escrow, so a
  * session carries its miner's minimum (sessionEscrow), the last one all that is left, and more only when
  *   the hours until the next claim hold too few sessions (sessionLaneMs each) for what still has to
@@ -455,7 +470,10 @@ export function growthPolicy({ claimState, journal, agent, free, plan, now = Dat
   // What is there for escrow when every hour left has its session.
   const room = spendable - fit * plan.openMilli * policy.sessionCostPct / 100n;
   const least = policy.growFeeRatio * plan.openMilli;
-  let target = room >= need ? need / fit : (room / fit > least ? room / fit : least);
+  // With a cap above what we work for nothing is lost by settling later: no session is made larger because the hours
+  // are few. What is held must last until a claim gets its turn, which may take a day longer than planned.
+  const roomy = policy.refillCapMilli >= policy.refillAimMilli;
+  let target = roomy ? least : room >= need ? need / fit : (room / fit > least ? room / fit : least);
   if (settled === 0n && target > (spendable - plan.openMilli) / 2n) target = (spendable - plan.openMilli) / 2n;
   if (target > policy.capMilli) target = policy.capMilli;
   return { ...policy, needMilli: need, ...(target > policy.sessionMilli ? { sessionMilli: target } : {}) };
@@ -1231,11 +1249,12 @@ export function lanePatience({ claimState, agent, free, plan, plain = plan, best
  */
 export function worthOpening({ gn, escrow, grown, openMilli, usual }, policy = SPEND_POLICY) {
   if (grown?.needMilli === undefined) return true;
-  const settled = policy.refillCapMilli / policy.refillMultiplier - grown.needMilli;
+  const cap = grown.refillCapMilli ?? policy.refillCapMilli; // the one needMilli was reckoned with
+  const settled = cap / policy.refillMultiplier - grown.needMilli;
   const refill = (x) => {
     if (x <= 0n) return 0n;
     const twice = x * policy.refillMultiplier;
-    return twice < policy.refillLeastMilli ? policy.refillLeastMilli : twice > policy.refillCapMilli ? policy.refillCapMilli : twice;
+    return twice < policy.refillLeastMilli ? policy.refillLeastMilli : twice > cap ? cap : twice;
   };
   const gain = Number(refill(settled + BigInt(escrow)) - refill(settled)) / 1000;
   const cost = Number(BigInt(escrow) + BigInt(openMilli) * policy.sessionLossPct / 100n) / 1000;

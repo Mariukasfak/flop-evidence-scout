@@ -959,6 +959,28 @@ test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one
   assert.ok(day('scout', 55_000n, 4000n).parts.slice(0, -1).every((x) => x === 4920), 'four open fees, so that the refill still grows');
 });
 
+test('refillCap: the faucet says what a refill may bring, and sessions are not blown up for more than two days of work (2026-12-30)', async () => {
+  const { refillCap, growthPolicy, worthOpening } = await import('../chain/spend-lib.mjs');
+  const limits = (cap) => ({ faucet: { agent: { rolling24HourCapFlop: cap } } });
+  assert.deepEqual([100, 150, 200, 1000, 10000].map((c) => refillCap(limits(c))), [100_000n, 150_000n, 200_000n, 200_000n, 200_000n]);
+  for (const nothing of [null, undefined, {}, limits(null), limits(0), limits('x'), limits(Infinity)]) assert.equal(refillCap(nothing), SPEND_POLICY.refillCapMilli);
+  const now = Date.parse('2026-12-30T12:00:00Z'); const claimState = { scribe: { lastFundedAt: '2026-12-30T10:00:00Z' } }; const plan = feePlan(100, SPEND_POLICY, { via: 'offer' });
+  const paid = (flop) => [{ agent: 'scribe', event: 'settled', at: '2026-12-30T11:00:00Z', maxFlop: String(BigInt(flop) * 1000n * MILLI), minerPaid: '1' }];
+  const at = (cap, settled, free) => { const policy = { ...SPEND_POLICY, refillCapMilli: refillCap(limits(cap)), sessionLaneMs: 125 * 60_000 }; return { policy, grown: growthPolicy({ claimState, journal: paid(settled), agent: 'scribe', free: BigInt(free) * 1000n * MILLI, plan, now }, policy) }; };
+  // 60 FLOP settled: under the old cap the refill was full, under the new one it still grows.
+  assert.equal(at(100, 60, 80).grown.needMilli, 0n); assert.equal(at(10000, 60, 80).grown.needMilli, 40_000n);
+  // Under a cap that is never reached no session grows for want of hours: also not when the claim is late (45 FLOP must last then).
+  const least = SPEND_POLICY.growFeeRatio * plan.openMilli; const late = Date.parse('2026-12-31T14:00:00Z');
+  for (const free of [45, 75, 167, 300]) for (const settled of [0, 1, 50, 90]) {
+    const { policy, grown } = at(10000, settled, free); assert.equal(grown.sessionMilli, least, `${free} free, ${settled} settled`);
+    assert.equal(growthPolicy({ claimState, journal: paid(settled), agent: 'scribe', free: BigInt(free) * 1000n * MILLI, plan, now: late }, policy).sessionMilli, least);
+  }
+  assert.ok(at(100, 1, 160).grown.sessionMilli < 12_000n && at(100, 1, 45).grown.needMilli === 49_000n, 'the old cap: as before');
+  assert.equal(at(10000, 100, 60).grown.needMilli, 0n, 'two days of work are earned: the least a miner asks');
+  // Reckoned with the cap the plan was made with, not the policy's own: 8 FLOP more settled bring 16 back, however little G_n they carry.
+  const { grown } = at(10000, 60, 80); assert.equal(worthOpening({ gn: 0, escrow: 8000n, grown, openMilli: 1100n, usual: 10_000_000 }), true);
+});
+
 test('growthPolicy: few hours before the claim a session carries its share of all that is left (2026-12-26)', async () => {
   const { growthPolicy } = await import('../chain/spend-lib.mjs'); const plan = feePlan(100, SPEND_POLICY, { via: 'offer' }); const funded = Date.parse('2026-12-26T12:00:00Z');
   const size = (free, hoursLeft) => growthPolicy({ claimState: { scout: { lastFundedAt: new Date(funded).toISOString() } }, journal: [], agent: 'scout', free: free * MILLI, plan, now: funded + (24 - hoursLeft) * 3600_000 }).sessionMilli;

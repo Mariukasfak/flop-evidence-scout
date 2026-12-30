@@ -52,7 +52,7 @@ import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { readKept, writeKept } from './kept-json.mjs';
-import { operatorHome, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -122,7 +122,9 @@ const NODE_MS = 5 * 60_000;       // a look at the chain that takes longer never
 const FETCH_MS = 12 * 60_000;     // a slow source holds no session longer than that: what is there is read
 // The day is planned with sessions of this length, and one without a result may still be running that long.
 // A start without a result holds its agent until a run that finds it older than LOCK_MS has closed it (cutOffRow below), and no run is longer than this one.
-const POLICY = Object.freeze({ ...SPEND_POLICY, sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS + RUN_MS });
+// What a refill may bring is the faucet's to say, and it changes: asked once a run.
+const faucetLimits = await getJson(`${cfg.faucet}/limits`, 10_000).then((r) => r?.body, () => null);
+const POLICY = Object.freeze({ ...SPEND_POLICY, refillCapMilli: refillCap(faucetLimits), sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS + RUN_MS });
 // A run that waits for a better lane ends before the task starts the next one, which goes on looking.
 const LANE_WATCH_MS = 9 * 60_000;
 const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
