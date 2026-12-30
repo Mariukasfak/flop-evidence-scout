@@ -1463,6 +1463,37 @@ test('promiseKept: a miner counts for what it gave of what we planned with (edge
   const rich = bestLanes(LIST, 12000n, new Set(), { ...about, kept: new Map([[`${M91} force`, 2.9]]) }); assert.equal(rich[0].miner, M91, 'three places where one was planned');
 });
 
+test('severalKept: what the edges gave of what was planned with weighs the next choice (2026-12-30)', async () => {
+  const { severalKept, bestLanes, plainRefusals } = await import('../chain/spend-lib.mjs'); const now = Date.parse('2026-12-30T10:00:00Z'); let n = 0;
+  const visit = (at, plan, got, o = {}) => ({ at: `2026-12-${at}:00Z`, event: got === null ? 'failed' : 'settled', minerPaid: '1', aggregateGn: String((got ?? 0) * 1e6), planGn: plan * 1e6, via: 'force', operator: 'tensormesh', miner: `m${++n}`, endpoint: 'https://edge-69.f.tensornet.app', channelId: `0x${n}`, ...o });
+  const day = [visit('29T13:28', 189, 43.7), visit('29T15:26', 206, 104.8), visit('30T08:26', 265, null), visit('30T09:06', 272, null)];
+  assert.ok(Math.abs(severalKept(day, now) - 148.5 / 932) < 1e-6); assert.equal(severalKept(day.slice(0, 2), now), 1, 'two say nothing');
+  assert.equal(severalKept(day, now + 86_400_000), 1, 'a day later they are tried again');
+  const others = [visit('30T09:10', 100, null, { endpoint: 'https://gc-49.tensornet.app' }), visit('30T09:10', 100, null, { via: 'offer' }), visit('30T09:10', 100, null, { channelId: null }), visit('30T09:10', 100, 1, { turnsEnded: 'nothing unread is left' }), visit('30T09:10', 100, 1, { minerPaid: null })];
+  assert.equal(severalKept([...day, ...others], now), severalKept(day, now), 'a gc miner, an offer, an open nobody took, our own lack of texts, a forced settle');
+  assert.ok(severalKept([...day, { ...day[3], event: 'settled', aggregateGn: '272000000' }], now) > 0.4, 'a channel found settled later counts as the settle alone');
+  assert.equal(severalKept([1, 2, 3].map(() => visit('30T09:00', 100, 300)), now), 1); assert.equal(severalKept([1, 2, 3].map(() => visit('30T09:00', 100, null)), now), 0.1);
+  assert.equal(severalKept([...day, ...[1, 2, 3, 4, 5, 6].map(() => visit('30T09:30', 200, 200))], now), 1, 'the last six');
+  // As the program writes them: a killed session names no route and no plan, a settle found later no plan, and a refused open leaves the balance as it was.
+  const start = (at, plan, o = {}) => ({ ...visit(at, plan, null, o), event: 'start', agent: 'scout', channelId: undefined, minerPaid: undefined, aggregateGn: undefined });
+  const killed = (at, id) => ({ at: `2026-12-${at}:00Z`, agent: 'scout', event: 'failed', miner: 'k', maxFlop: '1', error: 'direct-session killed after 125 min without a result', channelId: id, freeAfter: null });
+  const three = [start('30T01:00', 200), killed('30T03:00', '0xa'), start('30T03:10', 200), killed('30T05:00', '0xb'), start('30T05:10', 200), killed('30T07:00', '0xc')];
+  assert.equal(severalKept(three, now), 0.1, 'three killed ones');
+  const found = { at: '2026-12-30T08:00:00Z', failedAt: '2026-12-30T07:00:00Z', agent: 'scout', event: 'settled', miner: 'k', minerPaid: '1', aggregateGn: '150000000', channelId: '0xC' };
+  assert.equal(severalKept([...three, found], now), 0.25, 'one of them had settled');
+  const free = [1, 2, 3].flatMap((i) => [start('30T09:00', 200, { freeBefore: '7' }), visit('30T09:01', 200, null, { agent: 'scout', freeAfter: '7', channelId: `0xf${i}` })]);
+  assert.equal(severalKept(free, now), 1, 'opens that cost nothing'); assert.equal(severalKept(free.map((e) => (e.freeAfter ? { ...e, freeAfter: '5' } : e)), now), 0.1);
+  // Weighed so, the edges stand behind; offers and gc miners keep their worth.
+  const about = { blockSeconds: 2.1, seconds: 7320, openMilli: 1230n, forceMilli: 930n, known: new Set() }; const lanes = (several) => new Map(bestLanes(LIST, 12_000n, new Set(), { ...about, several }).map((l) => [`${l.endpoint} ${l.via}`, l.value]));
+  const [all, less] = [lanes(1), lanes(0.16)]; assert.ok([...all.keys()].some((k) => /edge.*force/.test(k))); let lower = 0;
+  for (const [k, v] of all) if (/edge.*force/.test(k)) { assert.ok(less.get(k) < v); lower++; } else assert.equal(less.get(k), v);
+  assert.ok(lower > 0);
+  // The library's own words may hide the reason: it stands among the causes.
+  const hidden = visit('30T09:06', 272, null, { miner: 'x', error: 'direct session failed; on-chain recovery failed', causes: ['miner acknowledgement timed out | Transaction outcome unconfirmed'] });
+  const told = visit('30T08:26', 265, null, { miner: 'y', error: 'miner acknowledgement timed out' });
+  assert.deepEqual([...plainRefusals([told, hidden], now).kinds], ['several']);
+});
+
 test('feePlan via offer: an open on a signed offer costs a third more than a force open (12-20..22: 1.160-1.167 beside the escrow at 100x)', () => {
   const force = feePlan(100); const offer = feePlan(100, SPEND_POLICY, { via: 'offer' });
   assert.equal(force.openMilli, 930n); assert.equal(offer.openMilli, 1230n);

@@ -52,7 +52,7 @@ import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { readKept, writeKept } from './kept-json.mjs';
-import { operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
+import { operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, severalKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -378,7 +378,9 @@ try {
     const refusedAt = new Map(); // an offer is asked for again only after two minutes
     const known = new Set([...minerRecords(j)].filter(([, r]) => r.settled > 0).map(([m]) => m));
     // What the miners gave of what they promised, and who left an open without an offer unanswered.
-    const kept = promiseKept(j); const refused = plainRefusals(j);
+    const kept = promiseKept(j); const several = severalKept(j); const refused = plainRefusals(j);
+    const weighed = `${a}: our last visits to miners with several places brought ${several.toFixed(2)} of what was planned; the next is weighed so`;
+    if (several < 1 && told[`${a} several`] !== weighed) console.log(told[`${a} several`] = weighed);
     // Sessions that were settled as soon as the allowance held their work let the next ones carry more.
     const early = settlesEarly(j);
     // A lane costs what is sent, which may be more than the miner's minimum (bestLanes, sizeOf).
@@ -386,7 +388,7 @@ try {
     // What the agent holds for the route without an offer, and how many sessions the hours until its next grant hold (an unknown grant: one).
     const held = BigInt(free[a]) / MILLI_TO_PLANCK - plain.reserveMilli; const funded = Date.parse(claimState()?.[a]?.lastFundedAt ?? '');
     const purse = { milli: held, openMilli: plain.openMilli, fit: Number.isFinite(funded) ? Math.floor((funded + POLICY.refillEveryMs - Date.now() + POLICY.betweenMs) / (POLICY.sessionLaneMs + POLICY.betweenMs)) : 1 };
-    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse, early });
+    const about = () => ({ openMilli: plan.openMilli, forceMilli: plain.openMilli, forceEscrow, known, kept, several, refused, blockSeconds: now.blockSeconds, seconds: windowSeconds(), purse, early });
     /** What a session on this offer carries: the list's figures of the miner, the offer's turns and window. */
     const offerLoad = (miner, c) => sessionLoad({ ...(listed?.data ?? []).find((m) => m?.miner === miner), maxTurns: c.maxTurns, maxDurationBlocks: c.maxDurationBlocks }, about());
     // Beside the other agent's session the look begins anew then, as long as one more session fits into the run: the

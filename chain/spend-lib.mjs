@@ -165,6 +165,10 @@ export const SPEND_POLICY = Object.freeze({
   placeLoss: 0.5,
   calmFree: 6,
   rushedPlaces: 4,
+  // Our last visits to the miners that sell several places, for what the next one is worth (severalKept).
+  severalLast: 6,
+  severalLeast: 3,
+  severalMs: 24 * 3600_000,
   // How many places a wait hopes for (bestLanes, busy).
   hopePlaces: 4,
   // Unread text kept waiting for the turns: a session of 110 reads 4.5 million tokens, and two agents side by
@@ -1019,7 +1023,7 @@ export function listCandidates(body, escrow, avoid = new Set(), max = 4) {
  * at the most, wherever they are bought, so in sessions of four hours 24 of 90 small edges came to the same value with five places free
  * and the order of the list took one of 191 minutes before one of 149 (2026-12-29).
  */
-export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), refused = null, busy = false, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
+export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, forceMilli = openMilli, forceEscrow = escrow, known = new Set(), kept = new Map(), several = 1, refused = null, busy = false, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   const room = policy.hopePlaces + policy.placeLoss;
   const emptied = (m) => ({ ...m, acceptingNow: true, capacity_fits: true, capacity_free_slots: Math.max(Number(m.capacity_free_slots) || 0, Math.min(room, Number(m.places) || room)), in_progress: Math.min(Number(m.in_progress) || 0, Math.max(0, (Number(m.places) || Infinity) - room)) });
   const list = (Array.isArray(body?.data) ? body.data : []).map((m) => (busy && m ? emptied(m) : m));
@@ -1030,7 +1034,7 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
     return listCandidates({ data: some }, most, avoid, Infinity).filter((c) => c.model === 'qwen/qwen3-14b').map((c) => ({ ...c, via, row: rows.get(c.miner) }));
   })
     .filter(({ row }) => row.capacity_fits !== false && !(Number(row.capacity_free_slots) < 2))
-    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) }; })
+    .map((c) => { const load = sessionLoad(c.row, time); return { ...c, load, value: laneValue(c, load, c.floor, { openMilli, forceMilli, known, kept, several, sizeOf }, policy) }; })
     .sort((x, y) => y.value - x.value);
   const near = lanes.filter((l) => l.value >= policy.laneTie * lanes[0].value);
   return [...near.sort((x, y) => soon(x) - soon(y)), ...lanes.slice(near.length)];
@@ -1039,8 +1043,8 @@ const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
 const laneEscrow = (floor, sizeOf, via) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)), via)) / 1000) : floor);
 /** G_n per FLOP a session costs: its escrow, the open and a share of the failed ones. A miner with so many places may not settle in time (crowdSettles). */
-const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
-  * (Number(lane.row?.places) >= TURN_POLICY.crowd ? policy.crowdSettles : 1)
+const laneValue = (lane, load, floor, { openMilli, forceMilli, known, kept, several = 1, sizeOf }, policy) => load.gn * (kept.get(laneKey(lane)) ?? (known.has(lane.miner) ? 1 : policy.unknownShare))
+  * Math.min(Number(lane.row?.places) >= TURN_POLICY.crowd ? policy.crowdSettles : 1, lane.via === 'force' && plainKind(lane.endpoint, policy) === 'several' ? several : 1)
   / (laneEscrow(floor, sizeOf, lane.via) + Number(BigInt(lane.via === 'force' ? forceMilli : openMilli) * policy.sessionLossPct / 100n) / 1000);
 
 /**
@@ -1123,6 +1127,36 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
 }
 
 /**
+ * What our own last visits without an offer brought at the miners that sell several places (the edges), as a share of what was
+ * planned with: 0.1 to 1, over the last severalLast of severalMs, or 1 when there were fewer than severalLeast. promiseKept
+ * judges one miner and takes missing places for chance the first time; the next visit goes to another of 90 edges, so
+ * the whole kind could fail us for days unseen. 2026-12-29 11:36 to 12-30 09:06 UTC: 189, 206, 265 and 272M G_n planned,
+ * 44, 105, 0 and 0 settled, while gc miners that sell one place for two thirds of the FLOP stood free and were waited past.
+ * An open the miner never acknowledged and a channel that was never paid count as nothing; what cost nothing does not
+ * count. A miner with TURN_POLICY.crowd places counts for the lesser of this and crowdSettles.
+ * When the visits have left the time span the edges are tried again at their word.
+ */
+export function severalKept(journal, now = Date.now(), policy = SPEND_POLICY) {
+  // One entry a channel, in the order of the results. A session that was killed or cut off names neither route nor plan: its start does.
+  // A settle found on the chain later (settle-reconcile, failedAt) takes the place of its failure and has the plan from there.
+  const visits = new Map(); const started = {};
+  for (const e of journal) {
+    if (e?.event === 'start') { started[e.agent] = e; continue; }
+    if (!['settled', 'failed'].includes(e?.event) || !e.channelId) continue;
+    const key = channelKey(e); const start = visits.get(key) ?? (e.failedAt ? null : started[e.agent]);
+    if (!e.failedAt) delete started[e.agent];
+    if (e.event === 'failed' ? visits.get(key)?.got > 0 || costNothing(journal, e) : !isPaidSettle(e)) continue;
+    const of = (k) => e[k] ?? start?.[k];
+    visits.set(key, { via: of('via'), operator: of('operator'), endpoint: of('endpoint'), planGn: Number(of('planGn')), ended: String(e.turnsEnded), t: Date.parse(e.failedAt ?? e.at), got: e.event === 'settled' ? Number(e.aggregateGn ?? 0) : 0 });
+  }
+  const last = [...visits.values()].filter((v) => v.via === 'force' && v.operator === 'tensormesh' && v.planGn > 0 && v.endpoint && plainKind(v.endpoint, policy) === 'several'
+    && now - v.t < policy.severalMs && !/nothing unread/.test(v.ended)).slice(-policy.severalLast);
+  if (last.length < policy.severalLeast) return 1;
+  const sum = (f) => last.reduce((n, v) => n + f(v), 0);
+  return Math.max(0.1, sum((v) => Math.min(v.got, v.planGn)) / sum((v) => v.planGn));
+}
+
+/**
  * Is a session whose settlement went to the miner ahead of the allowance settled as soon as that holds its work? By our own last
  * four of them at this operator's miners in two days (the journal's close: the blocks at which it was handed over, covered and settled):
  * two at least, and each within half of the part of the window a session keeps for it then (multi-turn earlyShare). One that came later
@@ -1150,7 +1184,7 @@ const plainKind = (endpoint, policy) => (policy.onePlace.test(String(endpoint)) 
 export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) {
   const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0); const kind = (e) => plainKind(e.endpoint, policy);
   const recent = (t) => now - t < 72 * 3600_000;
-  const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test(String(e.error))).map((e) => ({ miner: e.miner, kind: kind(e), t: Date.parse(e.failedAt ?? e.at) }));
+  const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test([e.error, ...(e.causes ?? [])].join(' '))).map((e) => ({ miner: e.miner, kind: kind(e), t: Date.parse(e.failedAt ?? e.at) }));
   const strikes = (k) => { const since = Math.max(0, ...ours.filter((e) => kind(e) === k && isPaidSettle(e)).map((e) => Date.parse(e.at))); return lost.filter((x) => x.kind === k && x.t > since && now - x.t < policy.plainRestMs).length; };
   const paid = (miner) => ours.filter((e) => e.miner === miner && isPaidSettle(e) && recent(Date.parse(e.at))).length;
   const proven = (miner) => paid(miner) >= policy.plainProven * lost.filter((x) => x.miner === miner && recent(x.t)).length;
@@ -1169,7 +1203,7 @@ export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) 
  * what is signed already, and at most `most` of them. A lane via 'force' has its terms on the list.
  * Returns { best: the lane with the offer's minMilli, floor, load and value, or null; why }.
  */
-export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), most = SPEND_POLICY.laneOffers, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
+export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli = openMilli, known = new Set(), kept = new Map(), several = 1, most = SPEND_POLICY.laneOffers, sizeOf = null, ...time } = {}, policy = SPEND_POLICY) {
   let best = null; const why = [];
   for (const lane of lanes.slice(0, most)) {
     if (best && best.value >= policy.laneTie * lane.value) break;
@@ -1177,7 +1211,7 @@ export async function laneByOffer(lanes, offer, { openMilli = 930n, forceMilli =
     if (!o.ok) { why.push(`${laneName(lane)}: ${o.why}`); continue; }
     const floor = Number(o.minMilli) / 1000;
     const load = sessionLoad({ ...lane.row, ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.maxDurationBlocks ? { maxDurationBlocks: o.maxDurationBlocks } : {}) }, time);
-    const value = laneValue(lane, load, floor, { openMilli, forceMilli, known, kept, sizeOf }, policy);
+    const value = laneValue(lane, load, floor, { openMilli, forceMilli, known, kept, several, sizeOf }, policy);
     if (!best || value > best.value) best = { ...lane, floor, minMilli: o.minMilli, load, value };
   }
   return { best, why: why.join('; ') };
