@@ -28,7 +28,9 @@ const now = () => v0 + (Real.now() - r0) * K; import fs from 'node:fs'; const { 
 fs.readFileSync = (f, ...a) => { if (busy && String(f).endsWith('flop-direct-sessions.jsonl')) { busy = false; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); } return readFileSync(f, ...a); };
 fs.rmSync = (f, o) => { if (process.env.T_HELD && f.endsWith('auto-spend.lock')) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }); return rmSync(f, o); };
 globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(now()); } static now() { return now(); } };
-globalThis.setTimeout = (f, ms = 0, ...a) => later(f, ms / K, ...a);\n`;
+globalThis.setTimeout = (f, ms = 0, ...a) => later(f, ms / K, ...a);
+// Nobody outside is asked: a real answer's seconds would count as minutes here.
+globalThis.fetch = async () => { throw new Error('no network in this test'); };\n`;
 const WORLD = `import fs from 'node:fs'; import path from 'node:path';
 export const DIR = process.env.T_DIR; export const world = JSON.parse(fs.readFileSync(path.join(DIR, 'world.json'), 'utf8'));
 export const minute = () => (Date.now() - ${START}) / 60_000;
@@ -227,6 +229,19 @@ test('a wait counts the time in which somebody looked and could have opened (202
   const half = [[0, [good(0), row(POOR, 'edge-53', { ...small, session_gflops: 200, in_progress: 10, capacity_free_slots: 15 })]]]; const since = (r, a = 'scribe') => { const s = JSON.parse(fs.readFileSync(path.join(r.home, 'data/local/lane-looks.json'), 'utf8')).since[a]; return s ? (Date.parse(s) - START) / 60_000 : null; };
   const [goesOn, back] = await Promise.all([{ since: { scribe: at(0) }, seen: { scribe: at(4) } }, { since: { scribe: at(200) }, seen: { scribe: at(205) } }].map((s) => spendRun(t, { ...one, list: half, after: 70, speed: SLOW, looks: { hours: {}, ...s } })));
   for (const [r, from] of [[goesOn, 63], [back, 70]]) { assert.equal(r.of('scribe', 'begin').length, 0, r.out); assert.ok(since(r) > from && since(r) < from + 3, `${since(r)}`); }
+});
+
+test('patience ends late in a full hour: the run is over before the next start, and a grant with its settle asks no other operator (2026-12-31)', async (t) => {
+  const full = [[0, [row(NEXT, 'edge-69', { minEscrowFlop: '6', session_gflops: 400, cap_gflops: 10_000, places: 25, in_progress: 25, capacity_free_slots: 0, acceptingNow: false, capacity_fits: false })]]];
+  const at = (m) => new Date(START + m * 60_000).toISOString(); const world = { grants: { scribe: rich.scribe }, store: 900, list: full, speed: SLOW };
+  const paid = [[0.5, { event: 'settled', channelId: '0x2', minerPaid: '7', aggregateGn: '5000000' }]];
+  const [late, spent] = await Promise.all([
+    spendRun(t, { ...world, looks: { hours: {}, since: { scribe: at(-48) }, seen: { scribe: at(-1) } } }),
+    spendRun(t, { ...world, journal: paid, looks: { hours: {}, since: { scribe: at(-300) }, seen: { scribe: at(-1) } } })
+  ]);
+  for (const r of [late, spent]) { assert.equal(r.of('scribe', 'begin').length, 0, r.out); assert.match(r.out, /no usable miner/); assert.ok(r.took < 11, `${r.took}: ${r.out}`); }
+  assert.match(late.out, /the next run goes on looking/); assert.match(late.out, /network#3278/, 'a grant without a settle asks everybody');
+  assert.match(spent.out, /other operators: not asked/); assert.doesNotMatch(spent.out, /network#3278/);
 });
 
 test('the list of miners stays away: nothing poor is opened for the good FLOP, for an hour (2026-12-28)', async (t) => {

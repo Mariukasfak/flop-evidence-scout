@@ -52,6 +52,7 @@ import { workQueue, shelfOf, stock, refill } from './work-queue.mjs';
 import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { readKept, writeKept } from './kept-json.mjs';
+import { spentSince } from './faucet-lib.mjs';
 import { operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, severalKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -127,6 +128,7 @@ const faucetLimits = await getJson(`${cfg.faucet}/limits`, 10_000).then((r) => r
 const POLICY = Object.freeze({ ...SPEND_POLICY, refillCapMilli: refillCap(faucetLimits), sessionLaneMs: SESSION_KILL_MS, inflightMs: LOCK_MS + RUN_MS });
 // A run that waits for a better lane ends before the task starts the next one, which goes on looking.
 const LANE_WATCH_MS = 9 * 60_000;
+const TASK_EVERY_MS = 10 * 60_000; // FLOP-auto-spend starts this often
 const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
 const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
 const LOOK_GAP_MS = 3 * 60_000;   // time in which nobody looks counts for no more than this in a wait
@@ -441,7 +443,10 @@ try {
     // tensormesh first; when it has nothing usable (2026-12-08: force opens only from 30 FLOP),
     // an operator who invited outside agents publicly (spend-lib FALLBACK_MINERS), after its
     // free readiness proof and its signed mailbox offer both check out.
+    // Not while the list answers and this grant has its paid settle: such a session settles about 0.9M G_n and holds the
+    // agent for 20 to 30 minutes, a place at one of the list's miners 30M to 100M (2026-12-31: Scout went there in a full hour, lost the open and stood still for half an hour).
     const askFallback = async () => {
+      if (listed && Number.isFinite(funded) && spentSince(j, a, funded).length > 0) { why.push('other operators: not asked, this grant has its settle'); return null; }
       for (const op of FALLBACK_MINERS) {
         try {
           const res = await fetch(`${op.endpoint}/session/info-proof`, {
@@ -493,6 +498,9 @@ try {
       const soft = lastResortAvoid(j, Date.now(), SPEND_POLICY);
       for (const m of shut) soft.add(m);
       for (let t = 1; t <= SPEND_POLICY.listTries; t++) {
+        // With nobody at work the run ends before the task's next start (every ten minutes, so also late in a long run), which goes on looking: a run that lasted longer
+        // cost that start, and nobody looked for up to eight minutes (2026-12-31 15:52 UTC, two places came free in them).
+        if (!beside(a, 'session') && (Date.now() - RUN_STARTED) % TASK_EVERY_MS > LANE_WATCH_MS) { why.push('the next run goes on looking'); return null; }
         try {
           const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
           // Every listed minimum is above what we have: no use watching (2026-12-23, Scout, 5 minutes a run).
