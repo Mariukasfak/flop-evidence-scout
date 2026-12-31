@@ -165,10 +165,12 @@ export const SPEND_POLICY = Object.freeze({
   placeLoss: 0.5,
   calmFree: 6,
   rushedPlaces: 4,
-  // Our last visits to the miners that sell several places, for what the next one is worth (severalKept).
+  // Our last visits to the miners that sell several places, for what the next one is worth (severalKept). Three days, as promiseKept:
+  // with one day (until 2026-12-31) the weight of 0.10 jumped back to 1 at 09:06 UTC, and both agents waited nearly an hour for edges
+  // that promised 300M G_n. Of 15 others who paid eleven of them 8.5 to 11.5 FLOP in those 24 hours none was given more than one place.
   severalLast: 6,
   severalLeast: 3,
-  severalMs: 24 * 3600_000,
+  severalMs: 72 * 3600_000,
   // How many places a wait hopes for (bestLanes, busy).
   hopePlaces: 4,
   // Unread text kept waiting for the turns: a session of 110 reads 4.5 million tokens, and two agents side by
@@ -1137,7 +1139,7 @@ export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000)
  * 44, 105, 0 and 0 settled, while gc miners that sell one place for two thirds of the FLOP stood free and were waited past.
  * An open the miner never acknowledged and a channel that was never paid count as nothing; what cost nothing does not
  * count. A miner with TURN_POLICY.crowd places counts for the lesser of this and crowdSettles.
- * When the visits have left the time span the edges are tried again at their word.
+ * When all but two of the visits have left the time span the edges are tried again at their word; a bad visit then ends that until the next old one leaves.
  */
 export function severalKept(journal, now = Date.now(), policy = SPEND_POLICY) {
   // One entry a channel, in the order of the results. A session that was killed or cut off names neither route nor plan: its start does.

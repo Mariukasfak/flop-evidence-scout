@@ -1468,7 +1468,9 @@ test('severalKept: what the edges gave of what was planned with weighs the next 
   const visit = (at, plan, got, o = {}) => ({ at: `2026-12-${at}:00Z`, event: got === null ? 'failed' : 'settled', minerPaid: '1', aggregateGn: String((got ?? 0) * 1e6), planGn: plan * 1e6, via: 'force', operator: 'tensormesh', miner: `m${++n}`, endpoint: 'https://edge-69.f.tensornet.app', channelId: `0x${n}`, ...o });
   const day = [visit('29T13:28', 189, 43.7), visit('29T15:26', 206, 104.8), visit('30T08:26', 265, null), visit('30T09:06', 272, null)];
   assert.ok(Math.abs(severalKept(day, now) - 148.5 / 932) < 1e-6); assert.equal(severalKept(day.slice(0, 2), now), 1, 'two say nothing');
-  assert.equal(severalKept(day, now + 86_400_000), 1, 'a day later they are tried again');
+  assert.ok(severalKept(day, now + 86_400_000) < 0.2, 'a day later nothing is forgotten (2026-12-31)'); assert.equal(severalKept(day, now + 3 * 86_400_000), 1, 'three days later they are tried again');
+  const two = now + 2.3 * 86_400_000; assert.equal(severalKept(day, two), 1, 'two remembered say nothing');
+  assert.ok(severalKept([...day, visit('31T22:00', 300, 30)], two) < 0.2, 'one more bad visit is enough then');
   const others = [visit('30T09:10', 100, null, { endpoint: 'https://gc-49.tensornet.app' }), visit('30T09:10', 100, null, { via: 'offer' }), visit('30T09:10', 100, null, { channelId: null }), visit('30T09:10', 100, 1, { turnsEnded: 'nothing unread is left' }), visit('30T09:10', 100, 1, { minerPaid: null })];
   assert.equal(severalKept([...day, ...others], now), severalKept(day, now), 'a gc miner, an offer, an open nobody took, our own lack of texts, a forced settle');
   assert.ok(severalKept([...day, { ...day[3], event: 'settled', aggregateGn: '272000000' }], now) > 0.4, 'a channel found settled later counts as the settle alone');
