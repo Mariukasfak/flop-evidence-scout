@@ -204,6 +204,9 @@ export const SPEND_POLICY = Object.freeze({
   // about 0.5 FLOP, 5% of a grant, where a day without a spend costs the whole next 10 FLOP
   // grant (0.42 FLOP an hour).
   buyerFeeBaseMilli: 30n,
+  // What our tip (session-runtime TOP_TIP, 0.15 since 2026-12-31) costs beside the fees below, kept once: the reserve
+  // then holds an open and a refund with it. At 100x a force open costs 0.851 FLOP without a tip, an open on an offer 1.167 (30 sessions, 12-28 to 12-31).
+  buyerTipMilli: 120n,        // with the 30 above the whole tip, so that it holds at low multipliers too
   buyerOpenFeePerMult: 9,     // milli-FLOP per 1x, forceOpen (measured 7.7-8.7)
   buyerOfferFeePerMult: 12,   // milli-FLOP per 1x, openChannelWithOffer (measured 11.1-11.7: 1.16 beside the escrow at 100x)
   buyerRefundFeePerMult: 16,  // milli-FLOP per 1x, computeChannel.timeout (measured 14.6)
@@ -373,8 +376,8 @@ export function feePlan(chainMult, policy = SPEND_POLICY, { overdue = false, lat
   // more (journal 12-14: Scribe 0.752 at 88.7x and 0.788 at 92.8x, picker 0.6 at 84x; the model
   // here gives 0.83 / 0.87 / 0.79) and direct-session signs nothing above planMult.
   const need = overdue
-    ? policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * perOpen))
-    : 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (perOpen + (refundLater ? 0 : policy.buyerRefundFeePerMult))));
+    ? policy.buyerTipMilli + policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * perOpen))
+    : policy.buyerTipMilli + 2n * policy.buyerFeeBaseMilli + BigInt(Math.ceil(planMult * (perOpen + (refundLater ? 0 : policy.buyerRefundFeePerMult))));
   return { ok: true, why: `chain fees ${m.toFixed(1)}x${overdue || refundLater ? ` (${overdue ? 'overdue grant' : 'next grant soon'}: open fee reserved, refund not)` : ''}`, planMult, openMilli: open, reserveMilli: need > policy.reserveMilli ? need : policy.reserveMilli };
 }
 

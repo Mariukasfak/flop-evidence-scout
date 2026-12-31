@@ -213,8 +213,11 @@ const FLOP = 10n ** 18n;
  * of them in the last three blocks of their life. Until then we offered up to 0.15 and lived 32 blocks.
  * 2026-12-28 11:20 UTC, blocks fuller still: 48% of the 837 calls that were their account's only one got in, all in
  * the last block of their life, the same share from 0.045 FLOP of tip to 0.4.
+ * Since runtime 1014062 (2026-12-31 03:33 UTC, "scaled tip priority") there is no such top: more tip goes in first, and
+ * within two to five blocks. 2026-12-31 07:55-08:00 UTC, two counts of the pool, opens by their tip: under 0.07 FLOP
+ * none of 40 got in, 0.07 to 0.09 49 of 68, 0.09 to 0.13 86 of 98, 0.13 to 0.2 172 of 174, above that all but 5 of 1,292.
  */
-const TOP_TIP = (8n * FLOP) / 100n;
+const TOP_TIP = (15n * FLOP) / 100n;
 
 /** The block a call is signed on (its life starts there): the freshest that several looks find, or the one so many blocks before it. */
 export async function signingBlock(api, { looks = 3, maxLag = 5, back = 0 } = {}) {
@@ -266,9 +269,9 @@ export function quickSigner(api, signer, { era = 32, life = era, sameTip = 2, ev
     return (await (await api.at(head)).query.system.account(signer.address)).nonce.toNumber() > nonce;
   };
   const prepare = async (tx) => {
-    // The top moves with a runtime's weights: after sameTip calls that were not taken the next offers twice as much.
+    // What gets in moves with the crowd: after sameTip calls that were not taken the next offers twice as much.
     const last = prepare.dead;
-    const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - sameTip + 1, 0), 2));
+    const tip = TOP_TIP * 2n ** BigInt(Math.min(Math.max(missed - sameTip + 1, 0), 1));
     const born = await signingBlock(api, { back: era - life });
     await tx.signAsync(signer, { era: api.registry.createType('ExtrinsicEra', { current: born.number, period: era }), blockHash: born.hash, tip, ...(last ? { nonce: last.nonce } : {}) });
     // Not earlier: when the node gives no answer above, nothing new was signed and the old call is as dead as before.

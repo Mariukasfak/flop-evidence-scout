@@ -189,7 +189,7 @@ test('a small balance goes into as many good sessions as it holds, not into one 
   // What is left pays for the second one, in the next run.
   const next = await spendRun(t, { list, store: 1400, grants: { scout: [[0, 19_600]] }, dir: two.home, after: 140 }); const y = next.of('scout', 'begin')[1]; assert.ok(y?.turns >= 90 && y.escrow <= 19_600 - 2 * 790 - x.escrow, next.out);
   // One session: no more answers than the balance holds; and what was noted about the lanes may be damaged.
-  const [z] = one.of('scout', 'begin'); assert.ok(z?.turns >= 80 && z.turns < 90 && z.escrow === 6000 + 20 * z.turns, one.out);
+  const [z] = one.of('scout', 'begin'); assert.ok(z?.turns >= 78 && z.turns < 90 && z.escrow === 6000 + 20 * z.turns, one.out);
 });
 
 test('a small edge without places is waited for some minutes; when none comes free the next best is taken (2026-12-28)', async (t) => {

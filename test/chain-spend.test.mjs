@@ -98,17 +98,17 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   const calm = feePlan(1.0);
   assert.equal(calm.ok, true);
   assert.equal(calm.planMult, 11);
-  assert.equal(calm.reserveMilli, 335n, 'calm fees: close to the old 0.3 reserve');
-  assert.equal(escrowMilli(10_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 10024n);
-  assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 1024n, 'a 1 FLOP starter grant still fits in calm fees');
+  assert.equal(calm.reserveMilli, 455n, 'calm fees: close to the old 0.3 reserve, and the tip');
+  assert.equal(escrowMilli(10_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 9904n);
+  assert.equal(escrowMilli(1_359n * MILLI, SPEND_POLICY, calm.reserveMilli), 904n, 'a 1 FLOP starter grant still fits in calm fees');
   const p20 = feePlan(20.26);
   assert.equal(p20.ok, true);
   assert.equal(p20.openMilli, 213n);
   assert.ok(Math.abs(p20.planMult - 30.26) < 0.001);
-  assert.equal(p20.reserveMilli, 817n);
+  assert.equal(p20.reserveMilli, 937n);
   // The reserve pays a forceOpen and a timeout at the measured prices even if fees rise by 30%.
   assert.ok(Number(p20.reserveMilli) >= (0.176 + 1.470 * 20.26 / 100.66) * 1.3 * 1000);
-  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9205n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p20.reserveMilli), 9085n);
   // Just under the ceiling the slack is cut at the ceiling, and both agents still clear tensormesh's 8 FLOP minimum.
   // auto-spend enters at 110x or lower (2026-12-14: the refill pays 2 x spend, so an idle grant
   // costs more than a 100x open; the chain sat at 60-100x all day): the plan a third above that
@@ -119,7 +119,7 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   assert.equal(enter.planMult, 143);
   assert.ok(enter.planMult <= SPEND_POLICY.maxChainMultiplier);
   assert.equal(enter.openMilli, 1020n);
-  assert.equal(enter.reserveMilli, 3635n);
+  assert.equal(enter.reserveMilli, 3755n);
   // Scribe's 13.905 FLOP on 12-14 at 96x still opens a session of about 10 FLOP.
   const p96 = feePlan(96.3);
   assert.equal(p96.ok, true);
@@ -127,9 +127,9 @@ test('feePlan: our own open fee grows with the chain multiplier; reserve covers 
   const p39 = feePlan(144.9);
   assert.equal(p39.ok, true);
   assert.equal(p39.planMult, 145);
-  assert.equal(p39.reserveMilli, 3685n);
-  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p39.reserveMilli), 6337n);
-  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p39.reserveMilli), 6674n);
+  assert.equal(p39.reserveMilli, 3805n);
+  assert.equal(escrowMilli(10_022_806_672_861_724_806n, SPEND_POLICY, p39.reserveMilli), 6217n);
+  assert.equal(escrowMilli(10_359_154_134_725_000_000n, SPEND_POLICY, p39.reserveMilli), 6554n);
   // 09:20 UTC that day the chain stood at 188.24x: nothing is signed, and the log says what an open would burn.
   const high = feePlan(188.241676);
   assert.equal(high.ok, false);
@@ -167,11 +167,11 @@ test('grantOverdue and feePlan overdue: a grant unspent for 6 h accepts raised f
   assert.equal(p200.ok, true);
   assert.equal(p200.planMult, 260);
   assert.equal(p200.openMilli, 1830n);
-  assert.equal(p200.reserveMilli, 30n + 2340n);
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p200.reserveMilli), 8567n);
+  assert.equal(p200.reserveMilli, 120n + 30n + 2340n);
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p200.reserveMilli), 8447n);
   const pEnter = feePlan(SPEND_POLICY.urgentEnterMultiplier, SPEND_POLICY, { overdue: true });
   assert.equal(pEnter.planMult, 325);
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, pEnter.reserveMilli), 7982n, 'still above tensormesh minimums of 6-8 FLOP seen on 12-05/06');
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, pEnter.reserveMilli), 7862n, 'still above tensormesh minimums of 6-8 FLOP seen on 12-05/06');
   const pTop = feePlan(320, SPEND_POLICY, { overdue: true });
   assert.equal(pTop.planMult, SPEND_POLICY.urgentMaxMultiplier, 'slack cut at the overdue ceiling');
   assert.equal(feePlan(331, SPEND_POLICY, { overdue: true }).ok, false);
@@ -183,9 +183,9 @@ test('feePlan overdue: Scout 2026-12-15, 1.718 free, opens the 0.6 minimum up to
   const free = 1_717_940_688_681_892_813n;
   // 03:00 UTC dip to 67.4x: the old open + 0.3 base reserve left 598 milli, 2 under the minimum
   const dip = feePlan(67.4, SPEND_POLICY, { overdue: true });
-  assert.equal(dip.reserveMilli, 30n + 789n);
+  assert.equal(dip.reserveMilli, 120n + 30n + 789n);
   assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli + 300n), null, 'old reserve: nothing to spend');
-  assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli), 898n);
+  assert.equal(escrowMilli(free, SPEND_POLICY, dip.reserveMilli), 778n);
   // the escrow plus the open at the planned multiplier never exceeds the free balance
   for (const m of [60, 77.7, 84, 92, 99.9]) {
     const p = feePlan(m, SPEND_POLICY, { overdue: true });
@@ -216,9 +216,9 @@ test('grantOverdue late and feePlan late: after 30 h unspent the entry rises to 
   const p = feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { overdue: true, late: true });
   assert.equal(p.ok, true);
   assert.equal(p.planMult, SPEND_POLICY.lateMaxMultiplier, 'slack cut at the late ceiling');
-  assert.equal(p.reserveMilli, 30n + 4050n);
+  assert.equal(p.reserveMilli, 120n + 30n + 4050n);
   // Scout's 10.94 FLOP leaves 6.86 FLOP of escrow, above the picker's 5.4 FLOP minimum at 417x (12-06 15:20 UTC).
-  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p.reserveMilli), 6857n);
+  assert.equal(escrowMilli(10_937_535_311_097_285_563n, SPEND_POLICY, p.reserveMilli), 6737n);
   assert.equal(feePlan(451, SPEND_POLICY, { overdue: true, late: true }).ok, false);
   assert.equal(feePlan(SPEND_POLICY.lateEnterMultiplier, SPEND_POLICY, { late: true }).ok, false, 'late alone without overdue keeps the normal ceiling');
 });
@@ -611,8 +611,8 @@ test('refundPlan and refundCandidates: a forced settlement is finalized after it
 test('feePlan: no reserve for fees above the chain cap of 100x', () => {
   const p = feePlan(99.9);
   assert.equal(p.planMult, 101);
-  assert.equal(p.reserveMilli, 2585n);
-  assert.equal(escrowMilli(4_340_300_000_000_000_000n, SPEND_POLICY, p.reserveMilli), 1755n, 'Scout 2026-12-19');
+  assert.equal(p.reserveMilli, 2705n);
+  assert.equal(escrowMilli(4_340_300_000_000_000_000n, SPEND_POLICY, p.reserveMilli), 1635n, 'Scout 2026-12-19');
   assert.equal(feePlan(110).planMult, 143, 'a reading above the cap: the old rule');
 });
 
@@ -874,7 +874,7 @@ test('growthPolicy: sessions sized so the next refill reaches the 100 FLOP cap (
   assert.equal(e, 48_140n / 21n); assert.ok(83_400n - 21n * (e + 1_001n) > 0n, 'all 21 are paid for');
   // Scout, 12.4 free, no full refill in reach: four open fees a session, the rest after it
   assert.equal(size('scout', 12.4, []), 3720n);
-  assert.equal(size('scout', 7.0, [settle('scout', 4.4)]), 4415n);
+  assert.equal(size('scout', 7.0, [settle('scout', 4.4)]), 4295n);
   // rows before the grant do not count
   assert.equal(size('scout', 12.4, [{ ...settle('scout', 40), at: '2026-12-21T01:00:00Z' }]), 3720n);
   // a full refill earned: the smallest sessions, whatever the fee
@@ -954,7 +954,7 @@ test('a 100 FLOP grant goes out in sessions of the miner\'s minimum, a small one
   // 2026-12-26: 32.6 FLOP would have gone out as 12 + 12 with 5.9 idle, 55 as four of 12. A session settles
   // the same G_n whatever its escrow, so they go in more of them, for about the same refill.
   const sum = (x) => x.reduce((n, y) => n + y, 0); const check = (parts, n, least) => { assert.equal(parts.length, n, `${parts}`); assert.ok(sum(parts) > least, `${parts}`); };
-  check(day('scout', 32_572n, 6600n, 1001n).parts, 4, 26_000); // without an offer, whose open is cheaper
+  check(day('scout', 32_572n, 6600n, 1001n).parts, 3, 25_000); check(day('scout', 32_700n, 6600n, 1001n).parts, 4, 26_000); // without an offer, whose open is cheaper
   check(day('scout', 32_572n, 4000n).parts, 5, 24_000); check(day('scout', 55_000n, 4000n).parts, 8, 43_000);
   assert.ok(day('scout', 55_000n, 4000n).parts.slice(0, -1).every((x) => x === 4920), 'four open fees, so that the refill still grows');
 });
@@ -1438,10 +1438,10 @@ test('grantSoon: the last FLOP before the next grant is used, the fee of a refun
   // Scribe had 8.437 FLOP free at 14:00 UTC, five hours before its grant: with the refund fee held back no session of 7.2 fitted.
   const free = 8_436_561_000_000_000_000n; const far = { ...SPEND_POLICY, capMilli: SPEND_POLICY.farMilli };
   const held = feePlan(100); assert.ok(escrowMilli(free, far, held.reserveMilli) < 7200n);
-  const [plain, offer] = ['force', 'offer'].map((via) => feePlan(100, SPEND_POLICY, { via, refundLater: true })); assert.equal(plain.reserveMilli, 60n + 909n); assert.equal(offer.reserveMilli, 60n + 1212n); assert.match(plain.why, /next grant soon: open fee reserved, refund not/);
+  const [plain, offer] = ['force', 'offer'].map((via) => feePlan(100, SPEND_POLICY, { via, refundLater: true })); assert.equal(plain.reserveMilli, 120n + 60n + 909n); assert.equal(offer.reserveMilli, 120n + 60n + 1212n); assert.match(plain.why, /next grant soon: open fee reserved, refund not/);
   const [mine, theirs] = [plain, offer].map((p) => escrowMilli(free, far, p.reserveMilli)); assert.ok(mine >= 7200n && theirs < 7200n);
   const about = { blockSeconds: 2.1, seconds: 7320, openMilli: offer.openMilli, forceMilli: plain.openMilli, purse: { milli: mine, openMilli: plain.openMilli, fit: 1 } }; const last = { data: [evening(69, 6)] }; const lane = bestLanes(last, theirs, new Set(), { ...about, forceEscrow: mine })[0];
-  assert.equal(lane.via, 'force'); assert.equal(lane.floor, 7.46); assert.ok(bestLanes(last, theirs, new Set(), about).every((l) => l.via === 'offer'));
+  assert.equal(lane.via, 'force'); assert.equal(lane.floor, 7.34); assert.ok(bestLanes(last, theirs, new Set(), about).every((l) => l.via === 'offer'));
   const sent = sizeSession({ escrow: theirs, reach: theirs, minMilli: 7200n, grown: { ...SPEND_POLICY }, openMilli: offer.openMilli }); assert.equal(sent, 7200n); assert.ok(BigInt(free) / MILLI - sent - 791n > 300n, 'what the open cost on 12-23');
 });
 
@@ -1498,11 +1498,17 @@ test('feePlan via offer: an open on a signed offer costs a third more than a for
   const force = feePlan(100); const offer = feePlan(100, SPEND_POLICY, { via: 'offer' });
   assert.equal(force.openMilli, 930n); assert.equal(offer.openMilli, 1230n);
   assert.ok(Number(offer.openMilli) >= 1167 * 1.03, 'what the dearest one cost, and some room');
-  assert.equal(offer.reserveMilli, 60n + 101n * 28n);
+  assert.equal(offer.reserveMilli, 120n + 60n + 101n * 28n);
   assert.equal(offer.planMult, force.planMult);
   // Scribe, 2026-12-23 06:43 UTC: 13.156 free still pays a 10 FLOP session on an offer.
-  assert.equal(escrowMilli(13_156n * MILLI, SPEND_POLICY, offer.reserveMilli), 10_268n);
-  assert.equal(feePlan(100, SPEND_POLICY, { overdue: true, via: 'offer' }).reserveMilli, 30n + 1212n);
+  assert.equal(escrowMilli(13_156n * MILLI, SPEND_POLICY, offer.reserveMilli), 10_148n);
+  assert.equal(feePlan(100, SPEND_POLICY, { overdue: true, via: 'offer' }).reserveMilli, 120n + 30n + 1212n);
+  // With the tip of 0.15 (2026-12-31): whatever is kept back holds the open at the highest multiplier it may be signed at,
+  // 0.851 FLOP at 100x (force) or 1.167 (offer) and the tip, also when the fees fall.
+  for (const m of [5, 20, 40, 60, 80, 100]) for (const [via, at100] of [['force', 851], ['offer', 1167]]) for (const how of [{ overdue: true }, { refundLater: true }, {}]) {
+    const p = feePlan(m, SPEND_POLICY, { via, ...how }); const cost = 150 + at100 * p.planMult / 100 + (how.overdue || how.refundLater ? 0 : (m >= 60 ? 150 : 0) + 1452 * p.planMult / 100); // the tip of a refund from 60x on
+    assert.ok(Number(p.reserveMilli) >= cost, `${via} at ${m}x ${JSON.stringify(how)}: ${p.reserveMilli} < ${cost}`);
+  }
 });
 
 test('laneByOffer: the offer decides, one miner is asked at a time, and no more than needed (2026-12-23)', async () => {
