@@ -58,6 +58,8 @@ export const connect = async () => { let known = false; return { api: { query: {
   rpc: { chain: { getHeader: async () => head, getBlockHash: async () => 'then' } }, at: async (h) => ({ query: { timestamp: { now: async () => ({ toNumber: () => (h === 'now' ? 525_000 : 0) }) } } }), disconnect: async () => {} } }; };
 // world.badGateway: the list's server answers, but not with a list.
 export const getJson = async (url) => { if (url.endsWith('/limits')) return { status: 200, body: world.limits ?? { faucet: { agent: { rolling24HourCapFlop: 10000 } } } }; if (!url.endsWith('/api/miners')) return { status: 404, body: { error: 'not in this test' } }; if (during(world.badGateway)) { event({ what: 'bad gateway' }); return { status: 502, body: { error: 'bad gateway' } }; } return { status: 200, body: { data: list() } }; };\n`;
+// world.rooms: [[minute, places free at every miner of the second model]], each at a third of edge-58's speed: a session then reads some 3 million tokens, not ten.
+const ROOMS = `import { world, at } from './world.mjs'; export const deepRooms = async (api, miners) => { const n = at(world.rooms ?? [[0, 0]]); return new Map(miners.map((m) => [m.miner, { cap: 640000n, rate: 40000n, places: 16, places_free: n }])); };\n`;
 const FEED = `import { world, event, minute } from './world.mjs';
 // Each page holds texts nobody gave out before and takes world.page minutes; so many pages an hour. world.slowFrom: from that minute on it takes 20.
 export const githubGet = () => null;
@@ -77,7 +79,7 @@ const row = (e) => fs.appendFileSync(path.join(DIR, 'data/local/flop-direct-sess
 // A look at the chain's fees comes first: above those the caller planned with it signs nothing and leaves no row.
 if (kind === 'refused' || !(fees() <= Number(opt('max-fee-mult')))) { event({ agent, what: 'refused' }); console.log('chain fee multiplier ' + fees() + ' is above the allowed ' + opt('max-fee-mult') + ': nothing signed'); process.exit(1); }
 if (!args.includes('--work') || !args.includes('--shelf')) { console.log('nothing to read'); process.exit(1); }
-const freeBefore = String(free(agent)); event({ agent, what: 'begin', miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), cover: Number(opt('cover-share')), turns: Number(opt('max-turns')), blocks: Number(opt('lifetime')), window: Number(opt('window')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
+const freeBefore = String(free(agent)); event({ agent, what: 'begin', model: opt('model'), tokens: Number(opt('turn-tokens')), miner: opt('miner'), seconds: Number(opt('time-limit')), escrow, share: Number(opt('close-share')), cover: Number(opt('cover-share')), turns: Number(opt('max-turns')), blocks: Number(opt('lifetime')), window: Number(opt('window')) }); row({ event: 'start', freeBefore }); if (kind === 'crash') throw new Error('Cannot read properties of null');
 if (kind === 'gone') { await pause(60_000); event({ agent, what: 'open', cost: escrow + 790 }); throw new Error('Cannot read properties of null'); }
 const failed = (error, more = {}) => { row({ event: 'failed', error, causes: [], channelId: null, freeAfter: String(free(agent)), ...more }); console.log('FAILED ' + error); event({ agent, what: 'failed' }); process.exit(2); };
 if (kind === 'nothing') { await pause(30_000); failed('the offer expired. No channel was submitted'); }
@@ -110,7 +112,7 @@ async function spendRun(t, { args = [], journal = [], claims = null, store = 400
     t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
     fs.mkdirSync(path.join(local, 'work'), { recursive: true });
     for (const f of ['auto-spend.mjs', 'spend-lib.mjs', 'faucet-lib.mjs', 'multi-turn.mjs', 'work-queue.mjs', 'kept-json.mjs']) fs.copyFileSync(path.join(CHAIN, f), path.join(home, f));
-    for (const [f, text] of Object.entries({ 'clock.mjs': CLOCK, 'world.mjs': WORLD, 'net.mjs': NET, 'issue-feed.mjs': FEED, 'direct-session.mjs': SESSION, 'channel-timeout.mjs': '', 'settle-reconcile.mjs': '',
+    for (const [f, text] of Object.entries({ 'clock.mjs': CLOCK, 'world.mjs': WORLD, 'net.mjs': NET, 'issue-feed.mjs': FEED, 'deep-rooms.mjs': ROOMS, 'direct-session.mjs': SESSION, 'channel-timeout.mjs': '', 'settle-reconcile.mjs': '',
       'channel-opened.mjs': "import { event, world } from './world.mjs'; event({ what: 'searched', args: process.argv.slice(2) }); console.log(world.found ?? 'CHANNEL none');\n" })) fs.writeFileSync(path.join(home, f), text);
     const old = (h, e) => ({ at: new Date(START - h * 3600_000).toISOString(), agent: 'scribe', miner: BEST, via: 'force', operator: 'tensormesh', maxFlop: '7000000000000000000', planGn: 5_000_000, ...e });
     fs.writeFileSync(path.join(local, 'flop-direct-sessions.jsonl'), [old(4, { event: 'settled', channelId: '0x1', minerPaid: '7', aggregateGn: '5000000' }), ...journal.map(([h, e]) => old(h, e))].map((e) => `${JSON.stringify(e)}\n`).join(''));
@@ -154,6 +156,17 @@ test('both agents have FLOP: two long sessions at the same time, each with texts
   const [x, y] = r.events.filter((e) => e.what === 'begin'); const first = r.of(x.agent, 'first answer')[0]; assert.deepEqual([x.share, y.share], [5, 5], 'a fifth of the window is kept for the settle');
   assert.ok(first.t < y.t && y.t < first.t + 15, `the second opens soon after the first answer: ${first.t}, ${y.t}`); assert.doesNotMatch(r.out, /too little left/, 'no look that comes to nothing');
   assert.ok(y.t < r.of(x.agent, 'settled')[0].t - 60, 'side by side'); assert.ok(r.took > 100);
+});
+
+test('a place at the miner of the second model, seen on chain between two looks at a list that shows none, is asked for at once (2026-12-31)', async (t) => {
+  const deep = row(BEST, 'edge-58', { model: 'deepseek-ai/deepseek-v4.1-flash-1017', minEscrowFlop: '7.5', maxTurns: 85, session_gflops: 2028936, places: 1, in_progress: 14, acceptingNow: false, capacity_free_slots: 0, capacity_fits: false, opening: 'request', withoutSignedOffer: { otherwise: { baseFlop: '7.5', perAnswerFlop: '0', maxTurns: 85, maxDurationBlocks: 3600 } } });
+  const [r, none] = await Promise.all([[[0, 0], [4, 1], [5, 0]], [[0, 0]]].map((rooms) => spendRun(t, { grants: { scout: [[0, 100_000]] }, store: 2000, speed: SLOW, sessions: { scout: ['short'] }, list: [[0, [deep]]], rooms })));
+  const [x] = r.of('scout', 'begin'); assert.deepEqual([x?.miner, x?.model, x?.escrow, x?.turns, x?.blocks, x?.tokens], [BEST, deep.model, 7500, 85, 3600, 117_500], r.out); assert.ok(x.t >= 4, r.out); assert.match(r.out, /a place at edge-58 without an offer, deepseek-v4\.1-flash-1017/);
+  assert.equal(none.events.filter((e) => e.what === 'begin').length, 0, none.out); assert.ok(none.took < 12, 'a run that finds none ends before the next start');
+  // Races lost before anything was signed do not end the looking, and what the unread text cannot fill is passed by.
+  const [raced, poor] = await Promise.all([{ store: 2000, sessions: { scout: ['full', 'full', 'full', 'short'] }, speed: 100 }, { store: 20, speed: SLOW }].map((o) => spendRun(t, { grants: { scout: [[0, 100_000]] }, list: [[0, [deep]]], rooms: [[0, 1]], pages: 0, ...o })));
+  assert.equal(raced.of('scout', 'begin').length, 4, raced.out); 
+  assert.equal(poor.of('scout', 'begin').length, 0, poor.out); assert.match(poor.out, /is passed by: \d+M unread tokens/);
 });
 
 test('all free places of a small edge: 24 answers for each at the listed price, and the second agent finds what the first one left', async (t) => {

@@ -829,3 +829,23 @@ test('quickSigner: our calls carry a tip and die before the offer does (2026-12-
     assert.deepEqual(seen, [{ isFinalized: true }]); assert.equal(w.quick.dead, null); (await stop)(); assert.equal(w.stopped, 1);
   }
 });
+
+test('the second model: a question of 117,500 tokens counts what the settled ones there count (2026-12-31)', async () => {
+  const { turnsFor, promptGn, tokensFor, sharesOf, DEEP_MODEL, DEEP_TURNS, TURN_POLICY } = await import('../chain/multi-turn.mjs');
+  assert.equal(turnsFor(DEEP_MODEL), DEEP_TURNS); assert.equal(turnsFor('qwen/qwen3-14b'), TURN_POLICY); assert.equal(sharesOf(5, 8, DEEP_TURNS).mostTokens, 117_500);
+  // The SDK's reference work with 300 answer tokens.
+  for (const [tokens, gn] of [[16_000, 563_253], [60_000, 2_156_610], [118_000, 4_415_683]]) assert.ok(Math.abs(promptGn(tokens, DEEP_TURNS) / gn - 1) < 0.02, `${tokens}: ${promptGn(tokens, DEEP_TURNS)}`);
+  assert.ok(Math.abs(tokensFor(promptGn(100_000, DEEP_TURNS), DEEP_TURNS) - 100_000) < 3); assert.ok(Math.abs(promptGn(117_500, DEEP_TURNS) / (373_997_942 / 85) - 1) < 0.01);
+});
+
+test('a model with two decode policies: the pinned one, as long as the registry holds it (2026-12-31)', async () => {
+  const { pinnedIdentity } = await import('../chain/session-runtime.mjs'); const { DEEP_PIN, DEEP_MODEL } = await import('../chain/multi-turn.mjs'); const { computeChannel } = await import('../chain/node_modules/@flop-labs/sdk/dist/index.js');
+  const some = (v) => ({ isSome: v !== null, unwrap: () => v }); const hex = (h) => ({ toHex: () => h }); const asked = [];
+  const api = (o = {}) => { const w = { status: 'Verified', policies: [`0x40${'e6'.repeat(31)}`, DEEP_PIN.policy], precisions: ['BF16'], root: DEEP_PIN.modelHash, ...o };
+    return { rpc: { chain: { getFinalizedHead: async () => 'final' } }, at: async (h) => { asked.push(h); return { query: { modelRegistry: { models: async (m) => some(m === DEEP_PIN.modelHash ? { status: w.status, modelName: `0x${Buffer.from('deepseek-ai/DeepSeek-V4.1-Flash-1017').toString('hex')}`, version: '1', supportedPrecisions: w.precisions } : null),
+      allowedDecodePolicies: async () => some(w.policies.map(hex)), measuredRoots: async (m, p) => some(p === 'BF16' && w.root ? hex(w.root) : null) } } }; } }; };
+  const id = await pinnedIdentity(api(), DEEP_MODEL, DEEP_PIN, computeChannel); const back = (u) => `0x${Buffer.from(u).toString('hex')}`;
+  assert.deepEqual([id.requestedSlug, id.registryModel, id.registryVersion, back(id.modelHash), back(id.measuredRoot), back(id.decodePolicyHash), id.precision], [DEEP_MODEL, 'deepseek-ai/DeepSeek-V4.1-Flash-1017', '1', DEEP_PIN.modelHash, DEEP_PIN.modelHash, DEEP_PIN.policy, computeChannel.modelPrecisionCode('BF16')]);
+  assert.deepEqual(asked, ['final']);
+  for (const o of [{ status: 'Pending' }, { policies: [`0x40${'e6'.repeat(31)}`] }, { precisions: ['BF16', 'FP16'] }, { root: null }]) await assert.rejects(pinnedIdentity(api(o), DEEP_MODEL, DEEP_PIN, computeChannel), /No channel was submitted/);
+});

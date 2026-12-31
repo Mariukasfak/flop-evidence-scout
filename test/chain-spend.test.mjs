@@ -1589,3 +1589,37 @@ test('operatorHome: the present home, the old one only while the new does not an
   assert.equal(await operatorHome(async (u) => (u.startsWith(now) ? { status: 502, body: { raw: '<html>' } } : list)), old);
   assert.equal(await operatorHome(async () => { throw new Error('down'); }), now, 'each later call then says why itself');
 });
+
+test('the second model: a miner whose own reservation is above its capacity still has room for one more session of the usual size (2026-12-31)', async () => {
+  const { roomOf, deepLanes, deepRests, promiseKept, severalKept, plainRefusals, killedSessionRow, cutOffRow, SPEND_POLICY } = await import('../chain/spend-lib.mjs'); const { DEEP_MODEL } = await import('../chain/multi-turn.mjs');
+  // edge-58 at block 2,247,904: 13 of 16 places taken, the rate of a direct open four times the capacity.
+  const state = { block: 100n, maxReservations: 64, reservations: [...Array.from({ length: 13 }, () => ({ rateGnPerSec: 126_808n, lapsesAt: 200n })), { rateGnPerSec: 5n, lapsesAt: 99n }, { rateGnPerSec: 5n, lapsesAt: 200n }] };
+  const seen = { cap: 2_028_936n, rate: 8_115_744n, reserved: 1_648_504n, free: 380_432n, fits: false, reason: 'fully_reserved' }; const room = roomOf(state, seen, 2_028_936);
+  assert.deepEqual([room.rate, room.places, room.places_free, room.fits], [126_808n, 16, 3, true]);
+  assert.equal(roomOf(state, seen), seen, 'an open on an offer reserves its place by itself: the word of the chain stands');
+  assert.equal(roomOf(state, { ...seen, free: 126_807n }, 126_808).fits, false); assert.equal(roomOf({ ...state, maxReservations: 14 }, seen, 126_808).fits, false); assert.equal(roomOf(state, { ...seen, cap: 0n }, 126_808).fits, false);
+  const usual = { cap: 100n, rate: 10n, free: 9n, fits: false, reason: 'fully_reserved' }; assert.deepEqual([roomOf(state, usual, 5).fits, roomOf(state, usual, 5).rate], [false, 10n], 'a miner that names its usual rate is judged by that one');
+
+  const id = (c) => `5${c.repeat(47)}`; const m = (c, name, o = {}) => ({ miner: id(c), endpoint: `https://${name}.f.tensornet.app`, model: DEEP_MODEL, ready: true, acceptingNow: false, capacity_free_slots: 0, capacity_fits: false, session_gflops: 2_028_936, cap_gflops: 2_028_936, places: 1, in_progress: 14,
+    withoutSignedOffer: { otherwise: { baseFlop: '7.5', perAnswerFlop: '0', maxTurns: 85, maxDurationBlocks: 3600 } }, ...o });
+  const body = { data: [m('A', 'edge-58'), m('B', 'edge-124'), m('C', 'edge-02', { model: 'qwen/qwen3-14b' }), m('D', 'edge-99', { endpoint: 'https://evil.example' })] };
+  const rooms = new Map([[id('A'), room], [id('B'), { ...room, places: 2, places_free: 1 }], [id('C'), room], [id('D'), room]]); const time = { blockSeconds: 1.9, seconds: 7320 };
+  const [lane, ...more] = deepLanes(body, 60_000n, rooms, new Set(), time); assert.equal(more.length, 0);
+  assert.deepEqual([lane.miner, lane.via, lane.minMilli, lane.load.turns, lane.load.window, lane.load.growTokens, lane.load.rate], [id('A'), 'force', 7500n, 85, 3600, 117_500, 126_808]);
+  assert.ok(lane.load.gn > 300e6 && lane.load.gn < 375e6, `${lane.load.gn}`); assert.ok(lane.load.tokens > 8e6 && lane.load.tokens + 2 * lane.load.growTokens < SPEND_POLICY.shelfTokens, `${lane.load.tokens}`);
+  assert.equal(deepLanes(body, 7499n, rooms, new Set(), time).length, 0); assert.equal(deepLanes(body, 60_000n, rooms, new Set([id('A')]), time).length, 0); assert.equal(deepLanes(body, 60_000n, new Map(), new Set(), time).length, 0); assert.equal(deepLanes({ error: 'busy' }, 60_000n, rooms).length, 0);
+
+  const now = Date.parse('2026-12-31T22:00:00Z'); const at = (min) => new Date(now - min * 60_000).toISOString();
+  const row = (min, o) => ({ at: at(min), agent: 'scout', miner: id('A'), endpoint: body.data[0].endpoint, model: DEEP_MODEL, via: 'force', operator: 'tensormesh', planGn: 340e6, channelId: `0x${min}`, ...o });
+  const lost = (min, o) => row(min, { event: 'failed', error: 'miner acknowledgement timed out (channel 0x1)', ...o }); const paid = (min) => row(min, { event: 'settled', minerPaid: '7', aggregateGn: '300000000' });
+  assert.deepEqual([deepRests([lost(29)], now).miners.has(id('A')), deepRests([lost(31)], now).miners.size, deepRests([lost(80), lost(50)], now).all], [true, 0, false]);
+  assert.equal(deepRests([lost(120), lost(80), lost(50)], now).all, true); assert.equal(deepRests([lost(150), lost(120), lost(91)], now).all, false); assert.equal(deepRests([lost(120), paid(80), lost(50)], now).all, false);
+  assert.equal(deepLanes(body, 60_000n, rooms, new Set(), time, { miners: new Set(), all: true }).length, 0); assert.equal(deepLanes(body, 60_000n, rooms, new Set(), time, deepRests([lost(10)], now)).length, 0);
+  const broke = row(300, { event: 'failed', error: 'miner /session/info model identity mismatch or not ready' });
+  assert.deepEqual([deepRests([broke], now).all, deepRests([{ ...broke, turns: 3 }], now).all, deepRests([{ ...broke, channelId: null }], now).all, deepRests([broke, paid(5)], now).all, deepRests([{ ...broke, at: at(721) }], now).all], [true, false, false, false, false]);
+  assert.equal(deepRests([paid(900), broke], now).all, false, 'a session has settled there: one that broke off is no sign that ours do not fit');
+  const begun = [row(140, { event: 'start', channelId: undefined })]; for (const e of [killedSessionRow(begun, 'scout', { miner: id('A'), maxFlop: 1n, ms: 1 }, now), cutOffRow(begun, 'scout', { olderMs: 0, said: '' }, now)]) assert.equal(deepRests([{ ...e, channelId: '0x9' }], now).all, true);
+  // What happens there says nothing about the lanes of qwen3-14b.
+  const three = [lost(120), lost(80), lost(50)]; assert.deepEqual([plainRefusals(three, now).miners.size, plainRefusals(three, now).kinds.size, severalKept(three, now), promiseKept([paid(5)], now).size], [0, 0, 1, 0]);
+  const was = three.map((e) => ({ ...e, model: 'qwen/qwen3-14b' })); assert.equal(plainRefusals(was, now).miners.size, 1); assert.ok(severalKept(was, now) < 1);
+});

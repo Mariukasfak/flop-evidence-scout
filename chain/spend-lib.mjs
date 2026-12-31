@@ -14,7 +14,7 @@
  * computeChannel.timeout on miners edge-03 / edge-04, so answers stay short (384 tokens),
  * a miner that failed us is skipped for 24 h, and an agent stops after two failures a day.
  */
-import { sessionLoad, promptGn, TURN_POLICY } from './multi-turn.mjs';
+import { sessionLoad, promptGn, TURN_POLICY, DEEP_MODEL, DEEP_TURNS } from './multi-turn.mjs';
 import { spentSince } from './faucet-lib.mjs';
 
 export const MILLI = 10n ** 15n;
@@ -173,6 +173,21 @@ export const SPEND_POLICY = Object.freeze({
   severalMs: 72 * 3600_000,
   // How many places a wait hopes for (bestLanes, busy).
   hopePlaces: 4,
+  // Requests at the miners of DEEP_MODEL (deepRests, deepLanes).
+  // deepPlaces: only miners with so many places. In 913 blocks of 2026-12-31 (19:40 to 20:12 UTC) the operator's qwen edges answered 80 of the 146
+  // requests of its busiest buyer that were 200 blocks old and none of the 109 of all others; at the edges of DEEP_MODEL with two places none of three.
+  // edge-58, with 16, answered the one stranger's request in 8 blocks, and one at 19:22; one of 19:35 it left. Few cases: our own count from here on.
+  deepPlaces: 8,
+  // What such a session has to be planned with: more than a gc miner's place brings.
+  deepLeastGn: 100_000_000,
+  deepRestMs: 30 * 60_000,
+  deepStrikes: 3,
+  deepAllMs: 90 * 60_000,
+  deepFaultMs: 12 * 3600_000,
+  // How long before the next look at the list the chain is asked for a free place there, and how often: one is taken within 10 to 70 s.
+  deepPollMs: 2_000,
+  // Unread text on an agent's shelf before it looks for a place: 85 questions of 117,500 tokens, and two to spare.
+  shelfTokens: 10_300_000,
   // Unread text kept waiting for the turns: a session of 110 reads 4.5 million tokens, and two agents side by
   // side read as much in an hour as comes in (issue-feed.mjs), more when arXiv is busy. So the store takes in
   // a night's reading while there is nothing to spend.
@@ -838,7 +853,7 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms, status = 
   const mine = journal.filter((e) => e.agent === agent);
   const last = mine[mine.length - 1];
   if (last?.event !== 'start') return null;
-  return { at: new Date(now).toISOString(), agent, miner, maxFlop: String(maxFlop), event: 'failed', error: status === null ? `direct-session killed after ${Math.round(ms / 60_000)} min without a result` : `direct-session broke off without a result (exit ${status})`, ...(share === null ? {} : { close: { share } }), channelId: null, freeAfter: null };
+  return { at: new Date(now).toISOString(), agent, miner, ...(last.model ? { model: last.model } : {}), maxFlop: String(maxFlop), event: 'failed', error: status === null ? `direct-session killed after ${Math.round(ms / 60_000)} min without a result` : `direct-session broke off without a result (exit ${status})`, ...(share === null ? {} : { close: { share } }), channelId: null, freeAfter: null };
 }
 
 /**
@@ -848,7 +863,7 @@ export function killedSessionRow(journal, agent, { miner, maxFlop, ms, status = 
 export function cutOffRow(journal, agent, { olderMs, said }, now = Date.now()) {
   const start = journal.filter((e) => e.agent === agent).at(-1);
   if (start?.event !== 'start' || !(now - Date.parse(start.at) >= olderMs)) return null;
-  return { at: new Date(now).toISOString(), agent, miner: start.miner, maxFlop: start.maxFlop, event: 'failed', error: 'direct-session was cut off with its run, without a result', channelId: openedId(said), freeAfter: null };
+  return { at: new Date(now).toISOString(), agent, miner: start.miner, ...(start.model ? { model: start.model } : {}), maxFlop: start.maxFlop, event: 'failed', error: 'direct-session was cut off with its run, without a result', channelId: openedId(said), freeAfter: null };
 }
 
 /**
@@ -1044,6 +1059,55 @@ export function bestLanes(body, escrow, avoid = new Set(), { openMilli = 930n, f
   const near = lanes.filter((l) => l.value >= policy.laneTie * lanes[0].value);
   return [...near.sort((x, y) => soon(x) - soon(y)), ...lanes.slice(near.length)];
 }
+/**
+ * What a miner has room for on chain. state: the SDK's readMinerCapacityState, seen: its minerCapacity, one: the G_n a second one session is given
+ * there, by the list, or null. Since the afternoon of 2026-12-31 116 of the operator's 335 miners (all edges but four) name a reservation of four
+ * times their capacity: an open that reserves its place by itself is refused on chain, and "places are given to requests (computeChannel.forceOpen)
+ * in the order they come". The SDK's figure says "fully reserved" there whatever is free, and the list no free place. What counts then is whether
+ * one more session of the usual size fits beside the reservations that live: the middle one of them, or one when that is less. Elsewhere, or with
+ * one null (an open on an offer does reserve its place by itself), the SDK's word stands.
+ */
+export function roomOf(state, seen, one = null) {
+  if (!(one > 0) || !(seen?.cap > 0n) || !(seen.rate > 0n)) return seen;
+  const live = state.reservations.filter((r) => r.lapsesAt > state.block).map((r) => r.rateGnPerSec).sort((x, y) => (x < y ? -1 : 1));
+  const listed = BigInt(Math.floor(one)); const usual = live[live.length >> 1] ?? listed; const rate = seen.rate <= seen.cap ? seen.rate : usual < listed ? usual : listed;
+  const full = live.length >= Number(state.maxReservations ?? Infinity);
+  const free = full || rate <= 0n ? 0 : Number(seen.free / rate);
+  return { ...seen, rate, places: Number(seen.cap / rate), places_free: free, fits: free > 0, ...(free > 0 ? { reason: undefined } : { reason: seen.reason ?? 'fully_reserved' }) };
+}
+
+/** The listed miners of DEEP_MODEL that take an open without an offer: whom to ask the chain about (roomOf). */
+export const deepMiners = (body) => (Array.isArray(body?.data) ? body.data : []).filter((m) => m?.model === DEEP_MODEL && m.ready === true
+  && SS58.test(String(m.miner)) && ENDPOINT.test(String(m.endpoint)) && Number(m.session_gflops) > 0 && Number(m.withoutSignedOffer?.otherwise?.baseFlop) > 0);
+
+/**
+ * Miners of DEEP_MODEL a request just went unanswered at (deepRestMs), and all: whether the last deepStrikes requests anywhere were lost, the
+ * newest within deepAllMs. A lost request costs about 1.9 FLOP of fees and 20 minutes, a served one brings about 300M G_n.
+ * A channel that was opened and brought no answer at all is another matter: something about our session does not fit there, and the next one would
+ * lock its escrow the same way. Then nobody asks for deepFaultMs, so that a person looks first; once a session has settled there it is no longer a question of that.
+ */
+export function deepRests(journal, now = Date.now(), policy = SPEND_POLICY) {
+  const visits = journal.filter((e) => e.model === DEEP_MODEL && e.channelId && (e.event === 'failed' || isPaidSettle(e)));
+  const lost = (e) => e.event === 'failed' && /miner acknowledgement timed out/.test([e.error, ...(e.causes ?? [])].join(' ')); const age = (e) => now - Date.parse(e.failedAt ?? e.at);
+  const last = visits.slice(-policy.deepStrikes); const fault = (e) => e?.event === 'failed' && !lost(e) && !(e.turns > 0) && age(e) < policy.deepFaultMs && !visits.some(isPaidSettle);
+  return { miners: new Set(visits.filter((e) => lost(e) && age(e) < policy.deepRestMs).map((e) => e.miner)), all: fault(last.at(-1)) || (last.length === policy.deepStrikes && last.every(lost) && age(last.at(-1)) < policy.deepAllMs) };
+}
+
+/**
+ * The places at DEEP_MODEL's miners an agent may ask for now, best first. rooms: roomOf by miner. One place there settles 126,808 to 133,956 G_n
+ * a block, four to five times one of qwen3-14b, for 7.5 FLOP and up to 85 answers: 2026-12-31 13:30 to 16:20 UTC six sessions of 7.5 FLOP of one buyer
+ * at edge-58 settled 302 to 311M G_n each in 3,200 to 3,280 blocks. Our best ones on qwen3-14b that day brought 77 to 99M for 6.4 to 11.2.
+ */
+export function deepLanes(body, escrow, rooms, avoid = new Set(), time = {}, rests = { miners: new Set(), all: false }, policy = SPEND_POLICY) {
+  if (rests.all) return [];
+  return deepMiners(body).filter((m) => !avoid.has(m.miner) && !rests.miners.has(m.miner) && rooms.get(m.miner)?.places_free > 0 && rooms.get(m.miner).places >= policy.deepPlaces).map((m) => {
+    const o = m.withoutSignedOffer.otherwise; const room = rooms.get(m.miner);
+    const turns = Math.min(DEEP_TURNS.maxTurns, Number(o.maxTurns) || 0); const floor = Math.ceil((Number(o.baseFlop) + (Number(o.perAnswerFlop) || 0) * turns) * 1000 - 1e-6) / 1000;
+    const row = { ...m, maxTurns: turns, maxDurationBlocks: Math.min(Number(o.maxDurationBlocks) || 0, DEEP_TURNS.mostWindow), session_gflops: Number(room.rate), places: room.places, in_progress: Math.max(0, room.places - room.places_free) };
+    return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'force', floor, minMilli: BigInt(Math.round(floor * 1000)), free: room.places_free, turns, window: row.maxDurationBlocks, load: sessionLoad(row, time, DEEP_TURNS) };
+  }).filter((l) => l.turns > 1 && l.window >= DEEP_TURNS.minWindow && l.minMilli <= BigInt(escrow) && l.load.gn >= policy.deepLeastGn)
+    .sort((x, y) => y.free - x.free || y.load.gn - x.load.gn);
+}
 const laneKey = (x) => `${x.miner} ${x.via ?? 'offer'}`;
 /** What a session costs in escrow: the miner's minimum, or more when we send more (sizeOf). */
 const laneEscrow = (floor, sizeOf, via) => (sizeOf ? Math.max(floor, Number(sizeOf(BigInt(Math.ceil(floor * 1000 - 1e-6)), via)) / 1000) : floor);
@@ -1122,7 +1186,7 @@ export function answersToBuy({ base, each, turns, least, settle }, purse = null)
 export function promiseKept(journal, now = Date.now(), windowMs = 72 * 3600_000) {
   const by = new Map();
   for (const e of journal) {
-    if (!isPaidSettle(e) || !(Number(e.planGn) > 0) || !(now - Date.parse(e.at) < windowMs) || /nothing unread/.test(String(e.turnsEnded))) continue;
+    if (e.model === DEEP_MODEL || !isPaidSettle(e) || !(Number(e.planGn) > 0) || !(now - Date.parse(e.at) < windowMs) || /nothing unread/.test(String(e.turnsEnded))) continue;
     by.set(laneKey(e), [...(by.get(laneKey(e)) ?? []), e].slice(-3));
   }
   const sum = (rows, f) => rows.reduce((n, e) => n + f(e), 0);
@@ -1146,6 +1210,8 @@ export function severalKept(journal, now = Date.now(), policy = SPEND_POLICY) {
   // A settle found on the chain later (settle-reconcile, failedAt) takes the place of its failure and has the plan from there.
   const visits = new Map(); const started = {};
   for (const e of journal) {
+    // One place, on the other model: nothing about what a visit gets where several are sold.
+    if (e?.model === DEEP_MODEL) { delete started[e.agent]; continue; }
     if (e?.event === 'start') { started[e.agent] = e; continue; }
     if (!['settled', 'failed'].includes(e?.event) || !e.channelId) continue;
     const key = channelKey(e); const start = visits.get(key) ?? (e.failedAt ? null : started[e.agent]);
@@ -1187,7 +1253,7 @@ const plainKind = (endpoint, policy) => (policy.onePlace.test(String(endpoint)) 
  * 7 FLOP way (50M G_n) until the next morning, the day its offers rose from 4 to 19 FLOP.
  */
 export function plainRefusals(journal, now = Date.now(), policy = SPEND_POLICY) {
-  const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && Number(e.planGn) > 0); const kind = (e) => plainKind(e.endpoint, policy);
+  const ours = journal.filter((e) => e.via === 'force' && e.operator === 'tensormesh' && e.model !== DEEP_MODEL && Number(e.planGn) > 0); const kind = (e) => plainKind(e.endpoint, policy);
   const recent = (t) => now - t < 72 * 3600_000;
   const lost = ours.filter((e) => e.event === 'failed' && /miner acknowledgement timed out/.test([e.error, ...(e.causes ?? [])].join(' '))).map((e) => ({ miner: e.miner, kind: kind(e), t: Date.parse(e.failedAt ?? e.at) }));
   const strikes = (k) => { const since = Math.max(0, ...ours.filter((e) => kind(e) === k && isPaidSettle(e)).map((e) => Date.parse(e.at))); return lost.filter((x) => x.kind === k && x.t > since && now - x.t < policy.plainRestMs).length; };

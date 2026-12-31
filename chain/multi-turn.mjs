@@ -140,6 +140,17 @@ export const TURN_POLICY = Object.freeze({
   trialPart: 0.85
 });
 
+/** The operator's second model: since 2026-12-31 06:27 UTC nine edges serve it, edge-58 with its 16 places among them. */
+export const DEEP_MODEL = 'deepseek-ai/deepseek-v4.1-flash-1017';
+/**
+ * The same for a session on DEEP_MODEL. Its context is 131,072 tokens and a question of the usual buyer there counts 4.38 to 4.40M G_n, 117,500
+ * tokens by the SDK's own reference work (33.7 G_n a token at 1,000 tokens, 34.5 at 16,000, 37.3 at 118,000).
+ */
+export const DEEP_TURNS = Object.freeze({ ...TURN_POLICY, gnPerToken: 34.1, gnSlope: 2.74e-5, mostTokens: 117_500 });
+/** What the registry calls it, and the one of its two decode policies that every open channel at the operator's edges was served under (16 of 16 on 2026-12-31). */
+export const DEEP_PIN = Object.freeze({ modelHash: '0x7cc5e6b564d0c7ab77e8e0dbfe7a9ee7b1cbd70eb861e1f82bfed9ed398920f9', policy: '0x4b13250fab6b97a8a3ee445aaee5ac3b49bf27831a19a83f1bc8d3376124492c' });
+export const turnsFor = (model) => (model === DEEP_MODEL ? DEEP_TURNS : TURN_POLICY);
+
 const min = (a, b) => (a < b ? a : b);
 /** How long to sleep while a turn has to wait this many blocks (1.3-2.3 s each): the public RPC is asked again every 2-20 s. */
 export const pauseMs = (blocks) => Math.min(20_000, Math.max(2_000, blocks * 1000));

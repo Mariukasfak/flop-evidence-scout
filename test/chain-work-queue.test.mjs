@@ -253,7 +253,7 @@ test('the session program reads from its agent\'s shelf, as the run fills it', (
   assert.match(fs.readFileSync(new URL('../chain/auto-spend.mjs', import.meta.url), 'utf8'), /'--work', '--shelf',/);
   // Its chain calls (session-runtime quickSigner, tuneRuntime): 12 blocks to live, signed on one 20 before the best; an open begins only while the offer lasts for two of them.
   assert.match(src, /const CALL_LIFE = 12;/); assert.match(src, /noRoom, landTries: 12, offerRoom: 2 \* CALL_LIFE,/); assert.match(src, /quickSigner\(api, signer, \{ era: 32, life: CALL_LIFE, sameTip: Infinity,/);
-  assert.match(src, /release: \(job, why, failed\) => queue\.release\(job, why, \{ failed \}\)\s+\}\s+\}, sharesOf\(closeShare, coverShare\)\);/, 'the part of the window the run asked to keep');
+  assert.match(src, /release: \(job, why, failed\) => queue\.release\(job, why, \{ failed \}\)\s+\}\s+\}, sharesOf\(closeShare, coverShare, TURNS\)\);/, 'the part of the window the run asked to keep');
   assert.match(src, /let close = closeShare === null \? null : \{ share: closeShare \};/, 'the journal says it also of a session that ends before its settle'); assert.match(src, /onClose: \(blocks\) => \{ close = \{ \.\.\.close, \.\.\.blocks \}; \}/);
   assert.match(src, /const late = quick\?\.dead && .{0,80} && \(!quick\.dead\.refused \|\| await quick\.gone\(\)\);/, 'refused by every node: never submitted only when its life is over');
   assert.match(src, /const full = late \? noRoomWords\(thrown\) : null;\s+const err = full \? new Error\(full\) : late \?/, 'auto-spend must read why: the place was gone');

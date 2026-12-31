@@ -47,10 +47,10 @@ import { runDirectSession, computeChannel } from '@flop-labs/sdk';
 import { networkConfig, connect, agentSigner, DATA } from './net.mjs';
 import { findTerminal, reconciledRow, withHistory, isPruned } from './settle-find.mjs';
 import { sessionWatch, watchedFetch } from './session-watch.mjs';
-import { tuneRuntime, closeDelivery, quickSigner, noRoomWords } from './session-runtime.mjs';
-import { installExtraTurns, runExtraTurns, pauseMs, sharesOf, TURN_POLICY } from './multi-turn.mjs';
+import { tuneRuntime, closeDelivery, quickSigner, noRoomWords, pinnedIdentity } from './session-runtime.mjs';
+import { installExtraTurns, runExtraTurns, pauseMs, sharesOf, turnsFor, TURN_POLICY, DEEP_MODEL, DEEP_PIN } from './multi-turn.mjs';
 import { workQueue, shelfOf } from './work-queue.mjs';
-import { ENDPOINT as TENSORMESH } from './spend-lib.mjs';
+import { ENDPOINT as TENSORMESH, roomOf } from './spend-lib.mjs';
 
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
@@ -63,6 +63,7 @@ const agent = opt('agent', 'scout');
 const miner = opt('miner');
 const endpoint = opt('endpoint');
 const model = opt('model', 'qwen/qwen2.5-0.5b-instruct');
+const TURNS = turnsFor(model); // how long a question may be and what it counts go by the model
 const via = opt('via', 'auto');
 const milli = BigInt(opt('escrow-milli', '10'));
 const lifetime = opt('lifetime') ? Number(opt('lifetime')) : undefined;
@@ -76,7 +77,7 @@ const sessionLog = path.join(DATA, 'data/local', `session-${agent}.log`);
 const say = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); try { fs.appendFileSync(sessionLog, `${l}\n`); } catch { /* only for looking */ } };
 const maxTurns = Number(opt('max-turns', '1'));
 if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > TURN_POLICY.maxTurns) { console.log(`--max-turns must be 1..${TURN_POLICY.maxTurns}`); process.exit(1); }
-const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > 39_000) { console.log(`--${name} must be 1000..39000`); process.exit(1); } return n; };
+const size = (name, dflt) => { const n = Number(opt(name, String(dflt))); if (!Number.isSafeInteger(n) || n < 1000 || n > TURNS.mostTokens + 500) { console.log(`--${name} must be 1000..${TURNS.mostTokens + 500}`); process.exit(1); } return n; };
 const firstTokens = size('first-tokens', TURN_POLICY.firstTokens);
 const turnTokens = size('turn-tokens', TURN_POLICY.turnTokens);
 const window = opt('window') === undefined ? null : Number(opt('window'));
@@ -167,10 +168,12 @@ try {
   // An open the miner has no room for fails on chain and costs its fee all the same, 1.1 FLOP at
   // 100x (2026-12-19 edge-17, 12-20 edge-38: MinerCapacityFullyReserved): so the chain is asked first.
   // Without an offer the miner could not acknowledge it, which costs the same.
+  // Without an offer by the best block, as the run saw the place (deep-rooms.mjs): the finalized one is some 15 s behind, and by it a place that
+  // has just come free is still taken.
   const noRoom = async (waitMs = 10_000) => {
     if (via !== 'offer' && !TENSORMESH.test(String(endpoint))) return null;
     // Between two signings ten seconds at the most: an offer in the call runs out meanwhile.
-    const room = await Promise.race([computeChannel.readMinerCapacity(api, miner).catch(() => null), new Promise((r) => setTimeout(r, waitMs, null))]);
+    const room = await Promise.race([(via === 'force' ? api.rpc.chain.getBlockHash() : Promise.resolve()).then((best) => computeChannel.readMinerCapacityState(api, miner, best)).then((s) => (s ? roomOf(s, computeChannel.minerCapacity(s), via === 'force' ? planRate : null) : null)).catch(() => null), new Promise((r) => setTimeout(r, waitMs, null))]);
     return room && !room.fits ? `the miner has no room on chain (${room.reason}: ${room.reserved} of ${room.cap} G_n/s reserved, a session takes ${room.rate}). No channel was submitted` : null;
   };
   {
@@ -184,6 +187,7 @@ try {
     maxTurns, log: say, notTaken: () => quick?.dead ?? null, noRoom, landTries: 12, offerRoom: 2 * CALL_LIFE, deliverClose: closeDelivery(endpoint, { notifyMinerClose, signSessionRequest, u8aToHex }),
     findOutcome: (id, from) => findTerminal(api, u8aToHex(id), Number(from), { waitMs: 60_000 }), onClose: (blocks) => { close = { ...close, ...blocks }; }
   });
+  if (model === DEEP_MODEL) rt.resolveIdentity = () => pinnedIdentity(api, model, DEEP_PIN, computeChannel);
   // One tip for all of them: what is kept back for fees (spend-lib feePlan) counts with no more.
   quick = quickSigner(api, signer, { era: 32, life: CALL_LIFE, sameTip: Infinity, everyMs: 2000, log: say }); rt.chain.chain.prepareSigned = quick;
   const answer = (receipt) => new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
@@ -207,7 +211,7 @@ try {
         next: (scale, most) => queue.next({ tokens: Math.round(Math.min(turnTokens, most) / scale) }),
         done: keep, release: (job, why, failed) => queue.release(job, why, { failed })
       }
-    }, sharesOf(closeShare, coverShare)); } finally { rt.closeNow(); }
+    }, sharesOf(closeShare, coverShare, TURNS)); } finally { rt.closeNow(); }
     say(`${live.turnsVerified()} turns, ${live.aggregateGn()} G_n: ${ended}`);
   }, say);
   const session = runDirectSession(options, rt);

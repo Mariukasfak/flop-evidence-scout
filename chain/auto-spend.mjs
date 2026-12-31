@@ -53,7 +53,8 @@ import { feedMore, githubGet } from './issue-feed.mjs';
 import { sessionLoad } from './multi-turn.mjs';
 import { readKept, writeKept } from './kept-json.mjs';
 import { spentSince } from './faucet-lib.mjs';
-import { operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, severalKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
+import { deepRooms } from './deep-rooms.mjs';
+import { deepMiners, deepLanes, deepRests, operatorHome, refillCap, readJournal, escrowMilli, spendGate, avoidMiners, lastResortAvoid, lastResortPick, checkOfferPick, listCandidates, bestLanes, laneByOffer, laneName, promiseKept, severalKept, plainRefusals, settlesEarly, grantSoon, provenMiners, minerRecords, checkFallback, FALLBACK_MINERS, usualLane, recentLane, lanePatience, worthOpening, probeEscrow, sizeSession, sessionTokens, feePlan, grantOverdue, agentOrder, buildPrompt, reviewedPolicy, overdueGatePolicy, killedSessionRow, refundCandidates, dearLooks, reconcileVerdict, growthPolicy, neverOpened, neverServed, nothingSubmitted, fastFail, sessionCeiling, refundHold, openedId, cutOffRow, runMinutes, runTimes, SPEND_POLICY } from './spend-lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -132,6 +133,8 @@ const TASK_EVERY_MS = 10 * 60_000; // FLOP-auto-spend starts this often
 const sessionLimitMs = () => Math.min(SESSION_KILL_MS, runLeft());
 const windowSeconds = () => Math.floor((sessionLimitMs() - AROUND_WINDOW_MS) / 1000);
 const LOOK_GAP_MS = 3 * 60_000;   // time in which nobody looks counts for no more than this in a wait
+const DEEP_ANSWER_MS = 15_000;    // the chain's answer about places: usually 1 to 3 s
+const DEEP_FULL_MS = 20_000;      // a miner of DEEP_MODEL that had no room at the open: a place there frees up every few minutes, at edge-58 every minute
 const LIST_AWAY_MS = 60 * 60_000; // so long the list of miners may stay away before anything else is tried
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** An answer that never comes (its failure went elsewhere) must not hold a lane. */
@@ -397,7 +400,33 @@ try {
     // chain's fees have moved, and a session planned with the old ones refuses to open.
     const looking = Date.now();
     const watched = () => (beside(a, 'session') ? runLeft() < BESIDE_LEAST_MS || Date.now() - looking > LANE_WATCH_MS : Date.now() - RUN_STARTED > LANE_WATCH_MS);
-    // First the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
+    // Before all others a place at a miner of DEEP_MODEL (spend-lib deepLanes): the chain is asked for one while the list is on its
+    // way and between two looks at it, for the list shows none as free and one is gone after 10 to 70 seconds.
+    // Only while the run still looks (watched), and only for what our unread text can fill: else a place is taken for nothing.
+    const rests = deepRests(j); let line = null; let lineDown = 0; const small = new Map(); // small: miners with too few places, looked at again after five minutes
+    const ready = check ? null : shelfOf(WORK, a); let shelved = 0;
+    const hangUp = () => { line?.then((l) => l.api.disconnect()).catch(() => {}); line = null; };
+    const deepLook = async () => {
+      if (rests.all || watched() || Date.now() - lineDown < 30_000) return null;
+      const shutNow = new Set([...avoid, ...rests.miners, ...[...full].filter(([, t]) => Date.now() - t < DEEP_FULL_MS).map(([m]) => m)]);
+      const miners = deepMiners(listed).filter((m) => !shutNow.has(m.miner) && !(Date.now() - small.get(m.miner) < 5 * 60_000)); if (!miners.length) return null;
+      try {
+        line ??= connect(cfg); const { api } = await within(DEEP_ANSWER_MS, line);
+        const rooms = await within(DEEP_ANSWER_MS, deepRooms(api, miners)); for (const [m, r] of rooms) if (!(r.places >= POLICY.deepPlaces)) small.set(m, Date.now());
+        const [m] = deepLanes(listed, forceEscrow, rooms, shutNow, about(), rests); if (!m) return null;
+        const needs = m.load.tokens + 2 * m.load.growTokens;
+        if (work.waiting() + shelved < needs) { tell(`${a} deep`, `a place at ${laneName(m)} is passed by: ${((work.waiting() + shelved) / 1e6).toFixed(0)}M unread tokens for a session of ${(needs / 1e6).toFixed(0)}M`); return null; }
+        console.log(`${a}: a place at ${laneName(m)}, ${m.model.split('/').pop()}: ${(m.load.gn / 1e6).toFixed(1)}M G_n for ${m.floor} FLOP, ${m.load.turns} turns, about ${Math.round(m.load.tokens / 1000)}k tokens to read; ${m.free} free of ${rooms.get(m.miner).places}`);
+        return { best: true, deep: true, miner: m.miner, endpoint: m.endpoint, model: m.model, via: m.via, operator: true, minMilli: m.minMilli, maxTokens: 300, load: m.load };
+      } catch (err) { tell(`${a} deep`, `no look at the chain for places: ${err.message}`); hangUp(); lineDown = Date.now(); return null; }
+    };
+    /** What job brings, as { value }, or { hit } as soon as a place of DEEP_MODEL is seen. */
+    const meanwhile = async (job) => {
+      let over = false; const done = job.then(() => { over = true; }, () => { over = true; });
+      while (!over && !check) { const hit = await deepLook(); if (hit) return { hit }; await Promise.race([done, pause(SPEND_POLICY.deepPollMs)]); }
+      return { value: await job };
+    };
+    // Then the miner where a FLOP settles the most G_n (spend-lib bestLanes, laneByOffer). While
     // only poor lanes are free the list is asked again for a few minutes.
     const askBest = async () => {
       looksOn(a); looksOn('list');
@@ -406,7 +435,9 @@ try {
         const final = check || t >= SPEND_POLICY.laneTries;
         try {
           // Anything but a list (a 502 of its server) is a look that failed, and no reason to end the wait.
-          const body = (await getJson(MINERS, 20_000)).body; if (!(Array.isArray(body?.data) && body.data.length > 0)) throw new Error('the list of miners did not come'); listed = body; if (lanes.since.list) waiting('list', false);
+          const got = await meanwhile(getJson(MINERS, 20_000)); if (got.hit) return got.hit;
+          const { body } = got.value; if (!(Array.isArray(body?.data) && body.data.length > 0)) throw new Error('the list of miners did not come'); listed = body; if (lanes.since.list) waiting('list', false);
+          const place = await deepLook(); if (place) return place;
           const askable = (m) => Date.now() - Math.max(refusedAt.get(lane(m)) ?? 0, full.get(m.miner) ?? 0) >= 120_000;
           const open = bestLanes(body, far, avoid, { ...about(), sizeOf }).filter(askable);
           const every = bestLanes(body, far, avoid, { ...about(), sizeOf, busy: true }); const [top] = every;
@@ -428,7 +459,7 @@ try {
         } catch (err) { last = err.message; }
         if (check || (goal > 0 || (!listed && !due.overdue) ? watched() : final)) break;
         if (goal > 0) waiting(a, true);
-        await pause(SPEND_POLICY.lanePollMs);
+        const { hit } = await meanwhile(pause(SPEND_POLICY.lanePollMs)); if (hit) return hit;
       }
       const m = (x) => (x === null ? 'unknown' : `${(x / 1e6).toFixed(2)}M`);
       if (goal > 0 && last) return { wait: `${last}; a FLOP should settle ${m(goal)} G_n now, at best ${m(best)}, lately ${m(lately())}, ${Math.round(patience(best).budgetMs / 60_000)} min of patience a session` };
@@ -502,19 +533,23 @@ try {
         // cost that start, and nobody looked for up to eight minutes (2026-12-31 15:52 UTC, two places came free in them).
         if (!beside(a, 'session') && (Date.now() - RUN_STARTED) % TASK_EVERY_MS > LANE_WATCH_MS) { why.push('the next run goes on looking'); return null; }
         try {
-          const body = (await getJson(MINERS, 20_000)).body; if (Array.isArray(body?.data)) listed = body;
+          const got = await meanwhile(getJson(MINERS, 20_000)); if (got.hit) return got.hit;
+          const { body } = got.value; if (Array.isArray(body?.data)) listed = body;
           // Every listed minimum is above what we have: no use watching (2026-12-23, Scout, 5 minutes a run).
           if (listed?.data.length && !listed.data.some((x) => Number(x?.minEscrowFlop) * 1000 <= Number(reach))) { why.push(`no listed miner takes ${Number(reach) / 1000} FLOP`); return null; }
           const m = lastResortPick(body, reach, { proven: provenMiners(j), avoid, soft, t });
           const c = m ? checkOfferPick(m, (await getJson(`${TM_OFFERS}?miner=${m.miner}`, 20_000)).body, reach, soft) : { ok: false };
           if (c.ok) return { miner: m.miner, endpoint: m.endpoint, model: m.model, via: 'offer', operator: true, minMilli: c.minMilli, load: offerLoad(m.miner, c) };
         } catch { /* next look */ }
-        if (t < SPEND_POLICY.listTries) await new Promise((ok) => setTimeout(ok, SPEND_POLICY.listPollMs));
+        if (t < SPEND_POLICY.listTries) { const { hit } = await meanwhile(pause(SPEND_POLICY.listPollMs)); if (hit) return hit; }
       }
       why.push(`no edge signed an offer in ${SPEND_POLICY.listTries} looks`);
       return null;
     };
-    const pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast());
+    // What such a session reads lies ready before the look: moving it takes longer than a place stays free.
+    if (!check && !rests.all) shelved = work.waiting() > 2 * POLICY.shelfTokens ? stock(work, ready, POLICY.shelfTokens) : ready.count();
+    let pick;
+    try { pick = (await askBest()) ?? (await askOffer(MODELS)) ?? (await askList()) ?? (await askFallback()) ?? (await askLast()); } finally { hangUp(); }
     if (!pick) { console.log(`${a}: free ${flop(free[a])} FLOP, no usable miner (${why.join('; ')}); nothing signed`); await later(60_000); continue; }
     if (pick.wait) { console.log(`${a}: free ${flop(free[a])} FLOP, waiting for a better lane (${pick.wait}); nothing signed`); if (!pick.blind) waiting(a, true); await later(0); continue; }
     const waited = lanes.since[a]; waiting(a, false);
@@ -536,10 +571,10 @@ try {
     fs.writeFileSync(promptPath, buildPrompt(j));
     const shelf = shelfOf(WORK, a); const need = load.tokens + 2 * load.growTokens;
     // Enough may come in with what the run is reading anyway.
-    const enough = () => work.waiting() + shelf.waiting() >= need;
+    const enough = () => work.waiting() + Math.max(shelved, shelf.waiting()) >= need;
     if (!enough()) { let over = false; readMore(need).then(() => { over = true; }); for (const until = Date.now() + FETCH_MS; !over && !enough() && Date.now() < until;) await pause(2_000); }
     // As much as its turns can hold: a channel may take more than the list promised.
-    const lying = stock(work, shelf, Math.max(need, Math.round(1.2 * load.turns * load.growTokens)));
+    const lying = pick.deep && shelved >= need ? shelved : stock(work, shelf, Math.max(need, Math.round(1.2 * load.turns * load.growTokens)));
     console.log(`${a}: about ${Math.round(lying / 1000)}k tokens on its shelf, ${Math.round(work.waiting() / 1000)}k in the store`);
     // A session costs the same whatever it reads. An overdue grant needs its settle, texts or not.
     if (lying < need / 3 && !due.overdue) { console.log(`${a}: too little unread text for a session of ${Math.round(load.tokens / 1000)}k tokens; more comes in by the hour; nothing signed`); await later(LOOK_AGAIN_MS); continue; }
@@ -580,6 +615,8 @@ try {
       // the crowded chain, not the miner, was the reason). Not even a row: the fees had risen since the look, or the node was away.
       const signedNothing = r.status === 1 && !journal().some((e) => e.agent === a && Date.parse(e.at) >= began);
       if (signedNothing && waited) waiting(a, true, waited);
+      // The race for a place of DEEP_MODEL was lost before anything was signed: that is the usual end of a look there, so it goes on until watched.
+      if (pick.deep && /no room on chain/.test(out.join(' '))) { full.set(pick.miner, Date.now()); waiting(a, true, waited); begun--; queue.unshift(a); continue; }
       if ((signedNothing || nothingSubmitted(journal(), a, began)) && (again[a] ?? 0) < 2) {
         again[a] = (again[a] ?? 0) + 1;
         // Full on chain: the wait for a good lane goes on, with the time it has taken so far.

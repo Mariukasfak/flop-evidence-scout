@@ -44,6 +44,23 @@ export const worthResending = (err) => !/→ (400|404|409|413|422)\b/.test(text(
 
 const hex = (id) => (typeof id === 'string' ? id : `0x${Buffer.from(id).toString('hex')}`);
 
+/**
+ * The registry's identity of a model that allows more than one decode policy: there the SDK gives up ("model must resolve to one verified registry
+ * identity"). pin: { modelHash, policy } as hex. The registry still has to hold all of it: the entry verified, the policy allowed, one precision
+ * with a measured root. sdk: { modelPrecisionCode }.
+ */
+export async function pinnedIdentity(api, slug, pin, { modelPrecisionCode }) {
+  const at = await api.at(await api.rpc.chain.getFinalizedHead()); const registry = at.query.modelRegistry; const raw = (x) => Uint8Array.from(Buffer.from(x.toHex().slice(2), 'hex'));
+  const words = (x) => { const s = x.toString(); return s.startsWith('0x') ? Buffer.from(s.slice(2), 'hex').toString('utf8') : s; };
+  const [found, policies] = await Promise.all([registry.models(pin.modelHash), registry.allowedDecodePolicies(pin.modelHash)]);
+  const entry = found.isSome ? found.unwrap() : null; const policy = policies.isSome ? Array.from(policies.unwrap()).find((p) => p.toHex() === pin.policy) : null;
+  if (!entry || entry.status.toString() !== 'Verified' || !policy) throw new Error(`the registry does not hold ${slug} as it is pinned here. No channel was submitted`);
+  const precisions = Array.from(entry.supportedPrecisions); const root = precisions.length === 1 ? await registry.measuredRoots(pin.modelHash, precisions[0].toString()) : null;
+  if (!root?.isSome) throw new Error(`${slug} has no single measured root in the registry. No channel was submitted`);
+  return { requestedSlug: slug, registryModel: words(entry.get?.('modelName') ?? entry.modelName), registryVersion: words(entry.get?.('version') ?? entry.version),
+    modelHash: Uint8Array.from(Buffer.from(pin.modelHash.slice(2), 'hex')), measuredRoot: raw(root.unwrap()), decodePolicyHash: raw(policy), precision: modelPrecisionCode(precisions[0].toString()) };
+}
+
 /** The words of noRoom (tuneRuntime) in an error the SDK wrapped around them, or null. */
 export function noRoomWords(err) {
   for (let e = err, i = 0; e && i < 6; e = e.cause, i++) if (/^the miner has no room on chain\b/.test(text(e))) return text(e);
